@@ -4,7 +4,7 @@ import discord
 from discord.ext import tasks
 
 # How often KAC Chan changes her activity and status dot
-CHANGE_INTERVAL_MINUTES = 5
+CHANGE_INTERVAL_HOURS = 1
 
 # Paired (status_dot, custom_activity) entries grouped by mood
 PERSONA_PRESENCES = [
@@ -35,7 +35,7 @@ PERSONA_PRESENCES = [
 _last_activity: str | None = None
 
 
-@tasks.loop(minutes=CHANGE_INTERVAL_MINUTES)
+@tasks.loop(hours=CHANGE_INTERVAL_HOURS)
 async def rotate_presence(client: discord.Client):
     global _last_activity
 
