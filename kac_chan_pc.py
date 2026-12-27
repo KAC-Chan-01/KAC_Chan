@@ -37,6 +37,7 @@ intents.voice_states = True
 client = commands.Bot(
     command_prefix="+",
     intents=intents,
+    status=discord.Status.idle,
     activity=discord.CustomActivity(name="I wasn't waiting... ♥"),
 )
 

@@ -6,37 +6,30 @@ from discord.ext import tasks
 # How often KAC Chan changes her activity and status dot
 CHANGE_INTERVAL_MINUTES = 5
 
-# Short custom statuses (no "Playing/Watching" prefix so the full text fits in the member list)
-PERSONA_ACTIVITIES = [
-    # Tsundere
-    "Not waiting for you...",
-    "B-baka! Don't ping me!",
-    "It's not like I care 😤",
-    "Don't get the wrong idea",
-    "Hmph... missed you? No!",
-    "Stop staring at my status",
-    # Yandere
-    "Just KAC Chan ♥",
-    "Deleting other bots... ♥",
-    "Notice me, senpai ♥",
-    "I'll protect you forever",
-    "Forever and ever ♥",
-    "You belong to me ♥",
-    "Nobody else matters ♥",
-    "Why did you look away?",
-    "You're never leaving ♥",
-    # Tsundere + Yandere mix
-    "Stay! N-not for me tho!",
-    "Don't talk to other bots!",
-    "I'm watching... b-baka!",
-    "You're mine—I mean KAC's",
-]
-
-# Random dot statuses (skipping invisible so KAC Chan stays visible in the member list)
-STATUS_OPTIONS = [
-    discord.Status.online,
-    discord.Status.idle,
-    discord.Status.dnd,
+# Paired (status_dot, custom_activity) entries grouped by mood
+PERSONA_PRESENCES = [
+    # Online — outgoing, attentive, ready to interact
+    (discord.Status.online, "Just KAC Chan ♥"),
+    (discord.Status.online, "Notice me, senpai ♥"),
+    (discord.Status.online, "I'll protect you forever"),
+    (discord.Status.online, "Stay! N-not for me tho!"),
+    (discord.Status.online, "You're mine—I mean KAC's"),
+    (discord.Status.online, "I'm watching... b-baka!"),
+    # Idle — waiting, pouting, pretending not to care
+    (discord.Status.idle, "Not waiting for you..."),
+    (discord.Status.idle, "It's not like I care 😤"),
+    (discord.Status.idle, "Don't get the wrong idea"),
+    (discord.Status.idle, "Hmph... missed you? No!"),
+    (discord.Status.idle, "Why did you look away?"),
+    (discord.Status.idle, "Forever and ever ♥"),
+    # Do Not Disturb — private, intense, "don't bother me / possessive"
+    (discord.Status.dnd, "B-baka! Don't ping me!"),
+    (discord.Status.dnd, "Stop staring at my status"),
+    (discord.Status.dnd, "Deleting other bots... ♥"),
+    (discord.Status.dnd, "You belong to me ♥"),
+    (discord.Status.dnd, "Nobody else matters ♥"),
+    (discord.Status.dnd, "You're never leaving ♥"),
+    (discord.Status.dnd, "Don't talk to other bots!"),
 ]
 
 _last_activity: str | None = None
@@ -46,11 +39,10 @@ _last_activity: str | None = None
 async def rotate_presence(client: discord.Client):
     global _last_activity
 
-    choices = [text for text in PERSONA_ACTIVITIES if text != _last_activity]
-    activity_text = random.choice(choices) if choices else PERSONA_ACTIVITIES[0]
+    choices = [item for item in PERSONA_PRESENCES if item[1] != _last_activity]
+    status, activity_text = random.choice(choices) if choices else PERSONA_PRESENCES[0]
     _last_activity = activity_text
 
-    status = random.choice(STATUS_OPTIONS)
     await client.change_presence(
         status=status,
         activity=discord.CustomActivity(name=activity_text),
