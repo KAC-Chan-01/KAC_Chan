@@ -1,2 +1,0 @@
-# KAC-Chan
-KAC Chan
