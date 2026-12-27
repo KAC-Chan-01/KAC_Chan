@@ -17,6 +17,7 @@ from functions.auto_roles import (
     build_remove_anniv_button,
     register_role_views,
 )
+from functions.persona import start_persona_loop
 
 # 1. Load token from .env (or token.env) next to this file
 BASE_DIR = Path(__file__).resolve().parent
@@ -36,7 +37,7 @@ intents.voice_states = True
 client = commands.Bot(
     command_prefix="+",
     intents=intents,
-    activity=discord.Activity(type=discord.ActivityType.watching, name="over KAC"),
+    activity=discord.CustomActivity(name="I wasn't waiting... ♥"),
 )
 
 synced_once = False
@@ -48,6 +49,7 @@ async def on_ready():
     global synced_once
     if not synced_once:
         register_role_views(client)
+        start_persona_loop(client)
         if GUILD_ID.isdigit():
             guild = discord.Object(id=int(GUILD_ID))
             client.tree.copy_global_to(guild=guild)
