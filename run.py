@@ -4,11 +4,13 @@ import sys
 import time
 from pathlib import Path
 
+PIP_FLAGS = ["--break-system-packages"] if sys.platform != "win32" and sys.prefix == sys.base_prefix else []
+
 try:
     import psutil
 except ImportError:
     print("[INIT] 'psutil' not found. Installing...")
-    subprocess.check_call([sys.executable, "-m", "pip", "install", "psutil"])
+    subprocess.check_call([sys.executable, "-m", "pip", "install", *PIP_FLAGS, "psutil"])
     import psutil
 
 REPO_DIR = Path(__file__).resolve().parent
@@ -60,7 +62,7 @@ def pull_latest(old_commit: str, new_commit: str) -> bool:
     if diff_code == 0 and "requirements.txt" in changed_files.splitlines():
         print("[UPDATE] requirements.txt changed. Installing updated dependencies...")
         subprocess.run(
-            [sys.executable, "-m", "pip", "install", "-r", str(REPO_DIR / "requirements.txt")],
+            [sys.executable, "-m", "pip", "install", *PIP_FLAGS, "-r", str(REPO_DIR / "requirements.txt")],
             cwd=REPO_DIR,
         )
     return True
