@@ -1,0 +1,69 @@
+import discord
+from pymongo import AsyncMongoClient
+
+DB_ALERT_CHANNEL_ID = 722466252815073350
+
+_mongo_client: AsyncMongoClient | None = None
+_db = None
+
+
+async def connect_db(uri: str, db_name: str = "kac_chan") -> tuple[str, str | None]:
+    """Connect to MongoDB and verify with a ping. Returns (status, error_reason)."""
+    global _mongo_client, _db
+
+    if not uri or uri == "your_mongodb_connection_string_here":
+        print("[DB] MONGO_URI not set in env file — MongoDB connection is missing.")
+        return "missing", "MONGO_URI is not set in the env file."
+
+    try:
+        _mongo_client = AsyncMongoClient(uri, serverSelectionTimeoutMS=5000)
+        await _mongo_client.admin.command("ping")
+        _db = _mongo_client[db_name]
+        print(f"[DB] Connected to MongoDB ({db_name})")
+        return "connected", None
+    except Exception as e:
+        print(f"[DB] MongoDB connection is down: {e}")
+        if _mongo_client is not None:
+            await _mongo_client.close()
+        _mongo_client = None
+        _db = None
+        return "down", str(e)
+
+
+async def check_db_on_startup(
+    client: discord.Client,
+    uri: str,
+    db_name: str = "kac_chan",
+    alert_channel_id: int = DB_ALERT_CHANNEL_ID,
+) -> bool:
+    """First startup job: verify MongoDB is reachable and alert Discord if missing or down."""
+    status, reason = await connect_db(uri, db_name)
+    if status == "connected":
+        return True
+
+    if status == "missing":
+        alert_text = "⚠️ **Database Alert:** MongoDB connection is **missing** (`MONGO_URI` is not set)."
+    else:
+        alert_text = f"⚠️ **Database Alert:** MongoDB connection is **down**.\n```{reason}```"
+
+    try:
+        channel = client.get_channel(alert_channel_id) or await client.fetch_channel(alert_channel_id)
+        await channel.send(alert_text)
+    except Exception as e:
+        print(f"[DB] Could not send DB alert to channel {alert_channel_id}: {e}")
+
+    return False
+
+
+def get_db():
+    """Return the active MongoDB database handle (or None if not connected)."""
+    return _db
+
+
+async def close_db():
+    """Close the MongoDB client cleanly."""
+    global _mongo_client, _db
+    if _mongo_client is not None:
+        await _mongo_client.close()
+        _mongo_client = None
+        _db = None

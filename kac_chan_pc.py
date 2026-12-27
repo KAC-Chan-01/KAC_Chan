@@ -17,6 +17,7 @@ from functions.auto_roles import (
     build_remove_anniv_button,
     register_role_views,
 )
+from functions.database import check_db_on_startup
 from functions.persona import start_persona_loop
 
 # 1. Load token from .env (or token.env) next to this file
@@ -26,6 +27,8 @@ load_dotenv(env_file)
 
 TOKEN = os.getenv("BOT_TOKEN", "").strip()
 GUILD_ID = os.getenv("GUILD_ID", "").strip()
+MONGO_URI = os.getenv("MONGO_URI", "").strip()
+MONGO_DB = os.getenv("MONGO_DB", "kac_chan").strip() or "kac_chan"
 
 if not TOKEN or TOKEN == "paste_your_discord_bot_token_here":
     raise SystemExit(f"BOT_TOKEN is missing. Add it to {env_file}")
@@ -49,6 +52,7 @@ synced_once = False
 async def on_ready():
     global synced_once
     if not synced_once:
+        await check_db_on_startup(client, MONGO_URI, MONGO_DB)
         register_role_views(client)
         start_persona_loop(client)
         if GUILD_ID.isdigit():
