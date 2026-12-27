@@ -12,7 +12,7 @@ except ImportError:
     import psutil
 
 REPO_DIR = Path(__file__).resolve().parent
-TARGET_SCRIPT = "kac_chan.py"
+TARGET_SCRIPT = "kac_chan_pc.py"
 CHECK_INTERVAL = 60  # seconds (60/hour, 1,440/day)
 
 
