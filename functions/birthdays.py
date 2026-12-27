@@ -2,7 +2,9 @@ import asyncio
 import calendar
 import random
 import time
+import urllib.request
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 
 import discord
 import ntplib
@@ -12,7 +14,17 @@ from functions.database import get_db
 
 # India Standard Time (UTC+5:30)
 IST = timezone(timedelta(hours=5, minutes=30))
-NTP_SERVER = "pool.ntp.org"
+NTP_SERVERS = [
+    "time.google.com",
+    "time.cloudflare.com",
+    "in.pool.ntp.org",
+    "pool.ntp.org",
+    "time.windows.com",
+]
+HTTPS_TIME_URLS = [
+    "https://www.google.com",
+    "https://www.cloudflare.com",
+]
 NTP_RESYNC_SECONDS = 3600  # Re-sync internet clock once per hour
 
 COLLECTION_NAME = "birthday"
@@ -35,24 +47,42 @@ _last_ntp_sync: float = 0.0
 # NTP INTERNET TIME (IST)
 # ==============================================================================
 
-def _fetch_ntp_timestamp() -> float:
+def _fetch_internet_timestamp() -> tuple[float, str]:
     ntp_client = ntplib.NTPClient()
-    response = ntp_client.request(NTP_SERVER, version=3, timeout=5)
-    return response.tx_time
+    for server in NTP_SERVERS:
+        try:
+            response = ntp_client.request(server, version=3, timeout=3)
+            return response.tx_time, f"NTP ({server})"
+        except Exception:
+            continue
+
+    # Fallback if UDP port 123 (NTP) is blocked by ISP/firewall: read HTTPS Date header
+    for url in HTTPS_TIME_URLS:
+        try:
+            req = urllib.request.Request(url, method="HEAD")
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                date_header = resp.headers.get("Date")
+                if date_header:
+                    dt = parsedate_to_datetime(date_header)
+                    return dt.timestamp(), f"HTTPS ({url})"
+        except Exception:
+            continue
+
+    raise RuntimeError("All NTP and HTTPS time sources failed.")
 
 
 async def sync_ntp_time() -> bool:
-    """Sync time offset against internet NTP server without blocking the bot."""
+    """Sync time offset against internet NTP (with HTTPS fallback) without blocking the bot."""
     global _ntp_offset, _last_ntp_sync
     try:
-        ntp_time = await asyncio.to_thread(_fetch_ntp_timestamp)
-        _ntp_offset = ntp_time - time.time()
+        net_time, source = await asyncio.to_thread(_fetch_internet_timestamp)
+        _ntp_offset = net_time - time.time()
         _last_ntp_sync = time.time()
         now_ist = datetime.fromtimestamp(time.time() + _ntp_offset, tz=IST)
-        print(f"[BDAY] Synced IST time via NTP: {now_ist.strftime('%Y-%m-%d %H:%M:%S IST')}")
+        print(f"[BDAY] Synced IST time via {source}: {now_ist.strftime('%Y-%m-%d %H:%M:%S IST')}")
         return True
     except Exception as e:
-        print(f"[BDAY] NTP sync failed (using system clock in IST): {e}")
+        print(f"[BDAY] Internet time sync failed (using system clock in IST): {e}")
         _last_ntp_sync = time.time()
         return False
 
