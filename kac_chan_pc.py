@@ -17,6 +17,21 @@ from functions.auto_roles import (
     build_remove_anniv_button,
     register_role_views,
 )
+from functions.birthdays import (
+    add_birthday_message,
+    add_user_birthday,
+    build_test_birthday_message,
+    ensure_birthday_sections,
+    list_birthday_messages,
+    list_birthdays,
+    remove_birthday_message,
+    remove_user_birthday,
+    set_birthday_channel,
+    set_birthday_role,
+    set_birthday_time,
+    start_birthday_loop,
+    sync_ntp_time,
+)
 from functions.database import check_db_on_startup
 from functions.persona import start_persona_loop
 
@@ -52,7 +67,11 @@ synced_once = False
 async def on_ready():
     global synced_once
     if not synced_once:
-        await check_db_on_startup(client, MONGO_URI, MONGO_DB)
+        db_ok = await check_db_on_startup(client, MONGO_URI, MONGO_DB)
+        if db_ok:
+            await ensure_birthday_sections()
+        await sync_ntp_time()
+        start_birthday_loop(client)
         register_role_views(client)
         start_persona_loop(client)
         if GUILD_ID.isdigit():
@@ -107,7 +126,116 @@ async def annivbuttons(interaction: discord.Interaction, channel: discord.TextCh
         await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
 
 
-# 5. Utility & Admin Commands
+# 5. Birthdays (Admin-Only & Ephemeral)
+@client.tree.command(name="bday_add", description="Add or update a member's birthday")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.describe(user="Select member", day="Day (1-31)", month="Month (1-12)", year="Optional birth year (e.g. 2002)")
+async def bday_add(interaction: discord.Interaction, user: discord.Member, day: int, month: int, year: int | None = None):
+    if not interaction.user.guild_permissions.administrator:
+        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
+    _, reply = await add_user_birthday(user.id, day, month, year)
+    await interaction.response.send_message(reply, ephemeral=True)
+
+
+@client.tree.command(name="bday_remove", description="Remove a member's saved birthday")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.describe(user="Select member to remove")
+async def bday_remove(interaction: discord.Interaction, user: discord.Member):
+    if not interaction.user.guild_permissions.administrator:
+        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
+    _, reply = await remove_user_birthday(user.id)
+    await interaction.response.send_message(reply, ephemeral=True)
+
+
+@client.tree.command(name="bday_list", description="List all saved birthdays (upcoming first)")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+async def bday_list(interaction: discord.Interaction):
+    if not interaction.user.guild_permissions.administrator:
+        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
+    _, reply = await list_birthdays()
+    await interaction.response.send_message(reply, ephemeral=True)
+
+
+@client.tree.command(name="bday_set_channel", description="Set the channel for birthday announcements")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.describe(channel="Channel where birthday messages will be sent")
+async def bday_set_channel(interaction: discord.Interaction, channel: discord.TextChannel):
+    if not interaction.user.guild_permissions.administrator:
+        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
+    _, reply = await set_birthday_channel(channel.id)
+    await interaction.response.send_message(reply, ephemeral=True)
+
+
+@client.tree.command(name="bday_set_time", description="Set the daily birthday ping time (24-hour IST)")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.describe(hour="Hour in 24-hour format (0-23)", minute="Minute (0-59)")
+async def bday_set_time(interaction: discord.Interaction, hour: int, minute: int):
+    if not interaction.user.guild_permissions.administrator:
+        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
+    _, reply = await set_birthday_time(hour, minute)
+    await interaction.response.send_message(reply, ephemeral=True)
+
+
+@client.tree.command(name="bday_set_role", description="Set (or clear) the birthday role assigned for the day")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.describe(role="Role to assign on birthdays (leave empty to clear)")
+async def bday_set_role(interaction: discord.Interaction, role: discord.Role | None = None):
+    if not interaction.user.guild_permissions.administrator:
+        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
+    _, reply = await set_birthday_role(role.id if role else None)
+    await interaction.response.send_message(reply, ephemeral=True)
+
+
+@client.tree.command(name="bday_add_message", description="Add a birthday message to the random pool")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.describe(message="Message text (supports {user} and optional {age} placeholders)")
+async def bday_add_message(interaction: discord.Interaction, message: str):
+    if not interaction.user.guild_permissions.administrator:
+        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
+    _, reply = await add_birthday_message(message)
+    await interaction.response.send_message(reply, ephemeral=True)
+
+
+@client.tree.command(name="bday_messages", description="View all saved birthday messages")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+async def bday_messages(interaction: discord.Interaction):
+    if not interaction.user.guild_permissions.administrator:
+        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
+    _, reply = await list_birthday_messages()
+    await interaction.response.send_message(reply, ephemeral=True)
+
+
+@client.tree.command(name="bday_remove_message", description="Remove a saved birthday message by its number")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.describe(number="Message number from /bday_messages")
+async def bday_remove_message(interaction: discord.Interaction, number: int):
+    if not interaction.user.guild_permissions.administrator:
+        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
+    _, reply = await remove_birthday_message(number)
+    await interaction.response.send_message(reply, ephemeral=True)
+
+
+@client.tree.command(name="bday_test", description="Preview a random birthday message for a user")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.describe(user="Member to preview the birthday message for")
+async def bday_test(interaction: discord.Interaction, user: discord.Member):
+    if not interaction.user.guild_permissions.administrator:
+        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
+    _, reply = await build_test_birthday_message(user)
+    await interaction.response.send_message(reply, ephemeral=True)
+
+
+# 6. Utility & Admin Commands
 @client.tree.command(name="ping", description="Check latency")
 async def ping(interaction: discord.Interaction):
     latency_ms = round(client.latency * 1000)
