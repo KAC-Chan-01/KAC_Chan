@@ -113,7 +113,7 @@ def _validate_emoji(emoji: str | None) -> tuple[str | None, str | None]:
 
 
 # ==============================================================================
-# MODAL BUILDER (FOR /role basic set AND /role anniversary set)
+# MODAL BUILDER (FOR /basic set AND /anniversary set)
 # ==============================================================================
 
 def build_role_setup_modal(
@@ -174,7 +174,7 @@ def build_role_setup_modal(
             await col.replace_one({"_id": "roles"}, {"_id": "roles", "list": []}, upsert=True)
             extra = "\nOld roles list was cleared."
 
-        cmd_prefix = "role basic" if collection_name == "basic_roles" else "role anniversary"
+        cmd_prefix = "basic" if collection_name == "basic_roles" else "anniversary"
         await interaction.response.send_message(
             view=v2_success(
                 f"Saved **{meta['title']}** message for {channel.mention} (color `{raw_color}`).{extra}\n"
@@ -533,7 +533,7 @@ async def send_role_post_preview(
     channel_id = config_doc.get("channel_id")
     message_text = (config_doc.get("message") or "").strip()
     roles_list = roles_doc.get("list", [])
-    cmd_prefix = "role basic" if collection_name == "basic_roles" else "role anniversary"
+    cmd_prefix = "basic" if collection_name == "basic_roles" else "anniversary"
 
     if not channel_id or not message_text:
         return await interaction.followup.send(
@@ -923,7 +923,7 @@ async def post_role_menu(
     channel_id = config_doc.get("channel_id")
     message_text = (config_doc.get("message") or "").strip()
     roles_list = roles_doc.get("list", [])
-    cmd_prefix = "role basic" if collection_name == "basic_roles" else "role anniversary"
+    cmd_prefix = "basic" if collection_name == "basic_roles" else "anniversary"
 
     if not channel_id or not message_text:
         return False, f"Run `/{cmd_prefix} set` first to set the channel and message."

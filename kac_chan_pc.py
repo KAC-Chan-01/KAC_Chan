@@ -184,18 +184,22 @@ async def _deny_admin(interaction: discord.Interaction) -> None:
 
 
 # 4. Auto Roles (Admin-Only & Ephemeral, MongoDB-backed)
-role_group = app_commands.Group(
-    name="role",
-    description="Manage Auto Role menus",
+basic_group = app_commands.Group(
+    name="basic",
+    description="Manage Basic Roles dropdown",
     guild_only=True,
     default_permissions=discord.Permissions(administrator=True),
 )
-role_basic_group = app_commands.Group(name="basic", description="Manage Basic Roles dropdown")
-role_anniversary_group = app_commands.Group(name="anniversary", description="Manage Anniversary Roles menu")
+anniversary_group = app_commands.Group(
+    name="anniversary",
+    description="Manage Anniversary Roles menu",
+    guild_only=True,
+    default_permissions=discord.Permissions(administrator=True),
+)
 
 
 # --- Basic Roles (multi-select dropdown) ---
-@role_basic_group.command(name="set", description="Set channel and panel message for Basic Roles")
+@basic_group.command(name="set", description="Set channel and panel message for Basic Roles")
 @app_commands.describe(channel="Channel to post Basic Roles in", reset_roles="Clear existing Basic Roles list too?")
 async def basic_role_set(interaction: discord.Interaction, channel: discord.TextChannel, reset_roles: bool = False):
     if not interaction.user.guild_permissions.administrator:
@@ -203,7 +207,7 @@ async def basic_role_set(interaction: discord.Interaction, channel: discord.Text
     await interaction.response.send_modal(build_role_setup_modal("basic_roles", channel, reset_roles))
 
 
-@role_basic_group.command(name="modify", description="Add, update, or remove roles in the Basic Roles dropdown")
+@basic_group.command(name="modify", description="Add, update, or remove roles in the Basic Roles dropdown")
 async def basic_role_modify(interaction: discord.Interaction):
     if not interaction.user.guild_permissions.administrator:
         return await _deny_admin(interaction)
@@ -216,7 +220,7 @@ async def basic_role_modify(interaction: discord.Interaction):
         await interaction.response.send_message(view=v2_error(result), ephemeral=True)
 
 
-@role_basic_group.command(name="post", description="Preview Basic Roles panel ephemerally, then confirm to post")
+@basic_group.command(name="post", description="Preview Basic Roles panel ephemerally, then confirm to post")
 async def basic_role_post(interaction: discord.Interaction):
     if not interaction.user.guild_permissions.administrator:
         return await _deny_admin(interaction)
@@ -225,7 +229,7 @@ async def basic_role_post(interaction: discord.Interaction):
 
 
 # --- Anniversary Roles (single-select buttons) ---
-@role_anniversary_group.command(name="set", description="Set channel and panel message for Anniversary Roles")
+@anniversary_group.command(name="set", description="Set channel and panel message for Anniversary Roles")
 @app_commands.describe(channel="Channel to post Anniversary Roles in", reset_roles="Clear existing Anniversary Roles list too?")
 async def anniversary_role_set(interaction: discord.Interaction, channel: discord.TextChannel, reset_roles: bool = False):
     if not interaction.user.guild_permissions.administrator:
@@ -233,7 +237,7 @@ async def anniversary_role_set(interaction: discord.Interaction, channel: discor
     await interaction.response.send_modal(build_role_setup_modal("anniv_roles", channel, reset_roles))
 
 
-@role_anniversary_group.command(name="modify", description="Add, update, or remove roles in the Anniversary Roles menu")
+@anniversary_group.command(name="modify", description="Add, update, or remove roles in the Anniversary Roles menu")
 async def anniversary_role_modify(interaction: discord.Interaction):
     if not interaction.user.guild_permissions.administrator:
         return await _deny_admin(interaction)
@@ -246,7 +250,7 @@ async def anniversary_role_modify(interaction: discord.Interaction):
         await interaction.response.send_message(view=v2_error(result), ephemeral=True)
 
 
-@role_anniversary_group.command(name="post", description="Preview Anniversary Roles panel ephemerally, then confirm to post")
+@anniversary_group.command(name="post", description="Preview Anniversary Roles panel ephemerally, then confirm to post")
 async def anniversary_role_post(interaction: discord.Interaction):
     if not interaction.user.guild_permissions.administrator:
         return await _deny_admin(interaction)
@@ -254,9 +258,8 @@ async def anniversary_role_post(interaction: discord.Interaction):
     await send_role_post_preview(client, interaction, "anniv_roles")
 
 
-role_group.add_command(role_basic_group)
-role_group.add_command(role_anniversary_group)
-client.tree.add_command(role_group)
+client.tree.add_command(basic_group)
+client.tree.add_command(anniversary_group)
 
 
 # 5. Birthdays (Member Self-Service + Admin)
@@ -266,7 +269,7 @@ birthday_group = app_commands.Group(
     guild_only=True,
 )
 bday_admin_group = app_commands.Group(
-    name="bday-admin",
+    name="bday",
     description="Configure server birthday announcements and messages",
     guild_only=True,
     default_permissions=discord.Permissions(administrator=True),
@@ -362,7 +365,7 @@ async def birthday_messages(interaction: discord.Interaction):
 
 
 @bday_admin_message_group.command(name="remove", description="Remove a saved birthday message by its number")
-@app_commands.describe(number="Message number from /bday-admin message list")
+@app_commands.describe(number="Message number from /bday message list")
 async def birthday_remove_message(interaction: discord.Interaction, number: int):
     if not interaction.user.guild_permissions.administrator:
         return await _deny_admin(interaction)
@@ -936,9 +939,9 @@ async def help_cmd(interaction: discord.Interaction):
                 "**🎭 Auto Roles**\n"
                 "User: *Use the posted role dropdown/buttons & remove button*\n"
                 "Admin:\n"
-                f"{_row('/role basic set', '/role basic modify', '/role basic post')}\n"
-                f"{_row('/role anniversary set', '/role anniversary modify')}\n"
-                f"{_row('/role anniversary post')}"
+                f"{_row('/basic set', '/basic modify', '/basic post')}\n"
+                f"{_row('/anniversary set', '/anniversary modify')}\n"
+                f"{_row('/anniversary post')}"
             ),
             (
                 "**🎂 Birthdays**\n"
@@ -946,9 +949,9 @@ async def help_cmd(interaction: discord.Interaction):
                 f"{_row('/birthday view', '/calendar')}\n"
                 f"{_row('/birthday modify', '/birthday remove')}\n"
                 "Admin:\n"
-                f"{_row('/bday-admin set', '/bday-admin test')}\n"
-                f"{_row('/bday-admin message add', '/bday-admin message list')}\n"
-                f"{_row('/bday-admin message remove')}"
+                f"{_row('/bday set', '/bday test')}\n"
+                f"{_row('/bday message add', '/bday message list')}\n"
+                f"{_row('/bday message remove')}"
             ),
             (
                 "**📈 Leveling, XP & Role Rewards**\n"
