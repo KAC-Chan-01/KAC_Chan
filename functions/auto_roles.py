@@ -113,7 +113,7 @@ def _validate_emoji(emoji: str | None) -> tuple[str | None, str | None]:
 
 
 # ==============================================================================
-# MODAL BUILDER (FOR /basic_role_set AND /anniversary_role_set)
+# MODAL BUILDER (FOR /role basic set AND /role anniversary set)
 # ==============================================================================
 
 def build_role_setup_modal(
@@ -174,11 +174,11 @@ def build_role_setup_modal(
             await col.replace_one({"_id": "roles"}, {"_id": "roles", "list": []}, upsert=True)
             extra = "\nOld roles list was cleared."
 
-        cmd_prefix = "basic_role" if collection_name == "basic_roles" else "anniversary_role"
+        cmd_prefix = "role basic" if collection_name == "basic_roles" else "role anniversary"
         await interaction.response.send_message(
             view=v2_success(
                 f"Saved **{meta['title']}** message for {channel.mention} (color `{raw_color}`).{extra}\n"
-                f"Use `/{cmd_prefix}_modify` to add or remove roles, then `/{cmd_prefix}_post` to publish.",
+                f"Use `/{cmd_prefix} modify` to add or remove roles, then `/{cmd_prefix} post` to publish.",
                 title=f"{meta['title']} Saved",
             ),
             ephemeral=True,
@@ -533,16 +533,16 @@ async def send_role_post_preview(
     channel_id = config_doc.get("channel_id")
     message_text = (config_doc.get("message") or "").strip()
     roles_list = roles_doc.get("list", [])
-    cmd_prefix = "basic_role" if collection_name == "basic_roles" else "anniversary_role"
+    cmd_prefix = "role basic" if collection_name == "basic_roles" else "role anniversary"
 
     if not channel_id or not message_text:
         return await interaction.followup.send(
-            view=v2_warning(f"Run `/{cmd_prefix}_set` first to set the channel and message."),
+            view=v2_warning(f"Run `/{cmd_prefix} set` first to set the channel and message."),
             ephemeral=True,
         )
     if not roles_list:
         return await interaction.followup.send(
-            view=v2_warning(f"Add at least one role with `/{cmd_prefix}_modify` before posting."),
+            view=v2_warning(f"Add at least one role with `/{cmd_prefix} modify` before posting."),
             ephemeral=True,
         )
 
@@ -923,12 +923,12 @@ async def post_role_menu(
     channel_id = config_doc.get("channel_id")
     message_text = (config_doc.get("message") or "").strip()
     roles_list = roles_doc.get("list", [])
-    cmd_prefix = "basic_role" if collection_name == "basic_roles" else "anniversary_role"
+    cmd_prefix = "role basic" if collection_name == "basic_roles" else "role anniversary"
 
     if not channel_id or not message_text:
-        return False, f"Run `/{cmd_prefix}_set` first to set the channel and message."
+        return False, f"Run `/{cmd_prefix} set` first to set the channel and message."
     if not roles_list:
-        return False, f"Add at least one role with `/{cmd_prefix}_modify` before posting."
+        return False, f"Add at least one role with `/{cmd_prefix} modify` before posting."
 
     try:
         channel = client.get_channel(channel_id) or await client.fetch_channel(channel_id)

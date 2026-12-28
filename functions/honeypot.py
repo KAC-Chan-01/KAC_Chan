@@ -527,7 +527,7 @@ async def create_honeypot_channel(
 
 
 def build_honeypot_create_view(admin_user_id: int) -> discord.ui.LayoutView:
-    """Build the ephemeral Components V2 category-selection panel for /honeypot_create."""
+    """Build the ephemeral Components V2 category-selection panel for /honeypot create."""
     view = OwnedLayoutView(owner_id=admin_user_id, timeout=180)
     container = discord.ui.Container(accent_color=ACCENT_PRIMARY)
     container.add_item(
@@ -562,7 +562,7 @@ def build_honeypot_create_view(admin_user_id: int) -> discord.ui.LayoutView:
             view.disable_all()
             view.stop()
             return await interaction.response.edit_message(
-                view=v2_error("The selected category no longer exists. Please run `/honeypot_create` again."),
+                view=v2_error("The selected category no longer exists. Please run `/honeypot create` again."),
             )
 
         view._locked = True

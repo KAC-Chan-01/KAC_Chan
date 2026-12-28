@@ -26,7 +26,7 @@ Restrained semantic accent colors applied via `Container(accent_color=...)`:
 | **Danger / Alert** | `ACCENT_DANGER` | `discord.Color.red()` | Errors, permission denials, honeypot kick logs, DB alerts |
 | **Neutral / Muted** | `ACCENT_MUTED` | `discord.Color.light_grey()` | Cancelled/exited panels, empty states |
 | **Highlight / Gold** | `ACCENT_GOLD` | `discord.Color.gold()` | `/leaderboard` |
-| **System / Config** | `ACCENT_TEAL` | `discord.Color.teal()` | `/status`, `/xp_config` |
+| **System / Config** | `ACCENT_TEAL` | `discord.Color.teal()` | `/status`, `/xp config` |
 | **Celebration** | `ACCENT_BIRTHDAY` | `discord.Color.magenta()` | `/calendar`, `/birthday`, birthday announcements |
 
 Feature-specific custom colors (such as admin-configured hex colors in Basic Roles and Anniversary Roles) are preserved on their respective `Container(accent_color=...)`.
@@ -86,7 +86,7 @@ Feature-specific emojis (such as custom emojis on Anniversary Role buttons and `
 - **Pagination** (`/leaderboard`): `◀ Previous` (Secondary), disabled `Page X / Y` indicator (Secondary), `Next ▶` (Secondary), updating the existing message in place.
 
 ### Confirmations
-- Require confirmation (`Exit` [Red] + `Confirm` [Green]) for consequential or destructive actions: posting public role menus (`*_post`), removing birthdays (`/birthday_remove`), modifying role lists (`*_modify`), and saving multi-field config panels (`/birthday_set`, `/birthday_modify`).
+- Require confirmation (`Exit` [Red] + `Confirm` [Green]) for consequential or destructive actions: posting public role menus (`/role ... post`), removing birthdays (`/birthday-remove`), modifying role lists (`/role ... modify`), and saving multi-field config panels (`/birthday-set`, `/birthday-modify`).
 - Do not add unnecessary confirmations for routine read-only or simple single-step operations.
 
 ---
@@ -106,5 +106,5 @@ Feature-specific emojis (such as custom emojis on Anniversary Role buttons and `
 ## 7. Documented Exceptions to Components V2
 
 1. **`/say`**: Intentionally sends raw plain text (`channel.send(message)`) so admins can speak naturally as KAC Chan without card chrome.
-2. **Discord Modals** (`discord.ui.Modal`): Native Discord popup form response required for free-text inputs (`/basic_role_set`, `/anniversary_role_set`, and the `Enter Description` modal inside `*_modify`).
-3. **Rank Cards (`/rank`, `/rankcard_set`, `/rankcard_bg`, `/rankcard_reset` in `functions/rank_card.py`)**: Intentionally left untouched per user instruction; may be migrated to Components V2 (`Container` + `MediaGallery`) in a future pass.
+2. **Discord Modals** (`discord.ui.Modal`): Native Discord popup form response required for free-text inputs (`/role basic set`, `/role anniversary set`, and the `Enter Description` modal inside `/role ... modify`).
+3. **Rank Cards (`/rank`, `/rankcard set`, `/rankcard bg`, `/rankcard reset` in `functions/rank_card.py`)**: Intentionally left untouched per user instruction; may be migrated to Components V2 (`Container` + `MediaGallery`) in a future pass.

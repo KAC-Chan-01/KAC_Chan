@@ -184,10 +184,18 @@ async def _deny_admin(interaction: discord.Interaction) -> None:
 
 
 # 4. Auto Roles (Admin-Only & Ephemeral, MongoDB-backed)
+role_group = app_commands.Group(
+    name="role",
+    description="Manage Auto Role menus",
+    guild_only=True,
+    default_permissions=discord.Permissions(administrator=True),
+)
+role_basic_group = app_commands.Group(name="basic", description="Manage Basic Roles dropdown")
+role_anniversary_group = app_commands.Group(name="anniversary", description="Manage Anniversary Roles menu")
+
+
 # --- Basic Roles (multi-select dropdown) ---
-@client.tree.command(name="basic_role_set", description="Set channel and panel message for Basic Roles")
-@app_commands.guild_only()
-@app_commands.default_permissions(administrator=True)
+@role_basic_group.command(name="set", description="Set channel and panel message for Basic Roles")
 @app_commands.describe(channel="Channel to post Basic Roles in", reset_roles="Clear existing Basic Roles list too?")
 async def basic_role_set(interaction: discord.Interaction, channel: discord.TextChannel, reset_roles: bool = False):
     if not interaction.user.guild_permissions.administrator:
@@ -195,9 +203,7 @@ async def basic_role_set(interaction: discord.Interaction, channel: discord.Text
     await interaction.response.send_modal(build_role_setup_modal("basic_roles", channel, reset_roles))
 
 
-@client.tree.command(name="basic_role_modify", description="Add, update, or remove roles in the Basic Roles dropdown")
-@app_commands.guild_only()
-@app_commands.default_permissions(administrator=True)
+@role_basic_group.command(name="modify", description="Add, update, or remove roles in the Basic Roles dropdown")
 async def basic_role_modify(interaction: discord.Interaction):
     if not interaction.user.guild_permissions.administrator:
         return await _deny_admin(interaction)
@@ -210,9 +216,7 @@ async def basic_role_modify(interaction: discord.Interaction):
         await interaction.response.send_message(view=v2_error(result), ephemeral=True)
 
 
-@client.tree.command(name="basic_role_post", description="Preview Basic Roles panel ephemerally, then confirm to post")
-@app_commands.guild_only()
-@app_commands.default_permissions(administrator=True)
+@role_basic_group.command(name="post", description="Preview Basic Roles panel ephemerally, then confirm to post")
 async def basic_role_post(interaction: discord.Interaction):
     if not interaction.user.guild_permissions.administrator:
         return await _deny_admin(interaction)
@@ -221,9 +225,7 @@ async def basic_role_post(interaction: discord.Interaction):
 
 
 # --- Anniversary Roles (single-select buttons) ---
-@client.tree.command(name="anniversary_role_set", description="Set channel and panel message for Anniversary Roles")
-@app_commands.guild_only()
-@app_commands.default_permissions(administrator=True)
+@role_anniversary_group.command(name="set", description="Set channel and panel message for Anniversary Roles")
 @app_commands.describe(channel="Channel to post Anniversary Roles in", reset_roles="Clear existing Anniversary Roles list too?")
 async def anniversary_role_set(interaction: discord.Interaction, channel: discord.TextChannel, reset_roles: bool = False):
     if not interaction.user.guild_permissions.administrator:
@@ -231,9 +233,7 @@ async def anniversary_role_set(interaction: discord.Interaction, channel: discor
     await interaction.response.send_modal(build_role_setup_modal("anniv_roles", channel, reset_roles))
 
 
-@client.tree.command(name="anniversary_role_modify", description="Add, update, or remove roles in the Anniversary Roles menu")
-@app_commands.guild_only()
-@app_commands.default_permissions(administrator=True)
+@role_anniversary_group.command(name="modify", description="Add, update, or remove roles in the Anniversary Roles menu")
 async def anniversary_role_modify(interaction: discord.Interaction):
     if not interaction.user.guild_permissions.administrator:
         return await _deny_admin(interaction)
@@ -246,14 +246,17 @@ async def anniversary_role_modify(interaction: discord.Interaction):
         await interaction.response.send_message(view=v2_error(result), ephemeral=True)
 
 
-@client.tree.command(name="anniversary_role_post", description="Preview Anniversary Roles panel ephemerally, then confirm to post")
-@app_commands.guild_only()
-@app_commands.default_permissions(administrator=True)
+@role_anniversary_group.command(name="post", description="Preview Anniversary Roles panel ephemerally, then confirm to post")
 async def anniversary_role_post(interaction: discord.Interaction):
     if not interaction.user.guild_permissions.administrator:
         return await _deny_admin(interaction)
     await interaction.response.defer(ephemeral=True)
     await send_role_post_preview(client, interaction, "anniv_roles")
+
+
+role_group.add_command(role_basic_group)
+role_group.add_command(role_anniversary_group)
+client.tree.add_command(role_group)
 
 
 # 5. Birthdays (Member Self-Service + Admin)
@@ -267,7 +270,7 @@ async def birthday_self(interaction: discord.Interaction, user: discord.Member |
     await interaction.response.send_message(view=view, ephemeral=True)
 
 
-@client.tree.command(name="birthday_modify", description="Add or modify your birthday and privacy setting")
+@client.tree.command(name="birthday-modify", description="Add or modify your birthday and privacy setting")
 @app_commands.guild_only()
 async def birthday_modify(interaction: discord.Interaction):
     is_admin = isinstance(interaction.user, discord.Member) and interaction.user.guild_permissions.administrator
@@ -280,7 +283,7 @@ async def birthday_modify(interaction: discord.Interaction):
         await interaction.response.send_message(view=v2_error(result), ephemeral=True)
 
 
-@client.tree.command(name="birthday_remove", description="Remove your saved birthday (admins can also remove another member's)")
+@client.tree.command(name="birthday-remove", description="Remove your saved birthday (admins can also remove another member's)")
 @app_commands.guild_only()
 @app_commands.describe(users="Optional member to remove (admins only; non-admins always remove their own)")
 async def birthday_remove(interaction: discord.Interaction, users: discord.Member | None = None):
@@ -313,7 +316,7 @@ async def birthday_calendar(interaction: discord.Interaction, days: app_commands
         await interaction.response.send_message(view=v2_error(result), ephemeral=True)
 
 
-@client.tree.command(name="birthday_set", description="Configure birthday announcement channel, role, and ping time")
+@client.tree.command(name="birthday-set", description="Configure birthday announcement channel, role, and ping time")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
 async def birthday_set(interaction: discord.Interaction):
@@ -328,7 +331,7 @@ async def birthday_set(interaction: discord.Interaction):
         await interaction.response.send_message(view=v2_error(result), ephemeral=True)
 
 
-@client.tree.command(name="birthday_add_message", description="Add a birthday message to the random pool")
+@client.tree.command(name="birthday-add-message", description="Add a birthday message to the random pool")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
 @app_commands.describe(message="Message text (supports {user} and optional {age} placeholders)")
@@ -339,7 +342,7 @@ async def birthday_add_message(interaction: discord.Interaction, message: str):
     await interaction.response.send_message(view=v2_result(ok, reply), ephemeral=True)
 
 
-@client.tree.command(name="birthday_messages", description="View all saved birthday messages")
+@client.tree.command(name="birthday-messages", description="View all saved birthday messages")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
 async def birthday_messages(interaction: discord.Interaction):
@@ -350,10 +353,10 @@ async def birthday_messages(interaction: discord.Interaction):
     await interaction.response.send_message(view=view, ephemeral=True)
 
 
-@client.tree.command(name="birthday_remove_message", description="Remove a saved birthday message by its number")
+@client.tree.command(name="birthday-remove-message", description="Remove a saved birthday message by its number")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
-@app_commands.describe(number="Message number from /birthday_messages")
+@app_commands.describe(number="Message number from /birthday-messages")
 async def birthday_remove_message(interaction: discord.Interaction, number: int):
     if not interaction.user.guild_permissions.administrator:
         return await _deny_admin(interaction)
@@ -361,7 +364,7 @@ async def birthday_remove_message(interaction: discord.Interaction, number: int)
     await interaction.response.send_message(view=v2_result(ok, reply), ephemeral=True)
 
 
-@client.tree.command(name="birthday_test", description="Preview a random birthday message for a user")
+@client.tree.command(name="birthday-test", description="Preview a random birthday message for a user")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
 @app_commands.describe(user="Member to preview the birthday message for")
@@ -414,9 +417,18 @@ async def leaderboard_cmd(interaction: discord.Interaction, category: str = "tot
         await interaction.response.send_message(view=v2_error(result), ephemeral=True)
 
 
-@client.tree.command(name="xp_give", description="Give Chat or Voice XP to a member")
-@app_commands.guild_only()
-@app_commands.default_permissions(administrator=True)
+xp_group = app_commands.Group(
+    name="xp",
+    description="Manage server XP, leveling, and rewards",
+    guild_only=True,
+    default_permissions=discord.Permissions(administrator=True),
+)
+xp_set_group = app_commands.Group(name="set", description="Configure XP rates and curves")
+xp_mult_group = app_commands.Group(name="mult", description="Configure XP multipliers")
+xp_reward_group = app_commands.Group(name="reward", description="Configure level reward roles")
+
+
+@xp_group.command(name="give", description="Give Chat or Voice XP to a member")
 @app_commands.describe(user="Target member", category="XP category", amount="Amount of XP to add")
 @app_commands.choices(
     category=[
@@ -431,9 +443,7 @@ async def xp_give(interaction: discord.Interaction, user: discord.Member, catego
     await interaction.response.send_message(view=v2_result(ok, reply), ephemeral=True)
 
 
-@client.tree.command(name="xp_remove", description="Remove Chat or Voice XP from a member")
-@app_commands.guild_only()
-@app_commands.default_permissions(administrator=True)
+@xp_group.command(name="remove", description="Remove Chat or Voice XP from a member")
 @app_commands.describe(user="Target member", category="XP category", amount="Amount of XP to remove")
 @app_commands.choices(
     category=[
@@ -448,9 +458,7 @@ async def xp_remove(interaction: discord.Interaction, user: discord.Member, cate
     await interaction.response.send_message(view=v2_result(ok, reply), ephemeral=True)
 
 
-@client.tree.command(name="xp_reset", description="Reset a member's Chat, Voice, or all XP")
-@app_commands.guild_only()
-@app_commands.default_permissions(administrator=True)
+@xp_group.command(name="reset", description="Reset a member's Chat, Voice, or all XP")
 @app_commands.describe(user="Target member", category="Which XP stats to reset")
 @app_commands.choices(
     category=[
@@ -466,9 +474,7 @@ async def xp_reset(interaction: discord.Interaction, user: discord.Member, categ
     await interaction.response.send_message(view=v2_result(ok, reply), ephemeral=True)
 
 
-@client.tree.command(name="xp_config", description="View current leveling rates, curves, exclusions, multipliers, and rewards")
-@app_commands.guild_only()
-@app_commands.default_permissions(administrator=True)
+@xp_group.command(name="config", description="View current leveling rates, curves, exclusions, multipliers, and rewards")
 async def xp_config(interaction: discord.Interaction):
     if not interaction.user.guild_permissions.administrator:
         return await _deny_admin(interaction)
@@ -479,9 +485,7 @@ async def xp_config(interaction: discord.Interaction):
         await interaction.response.send_message(view=v2_error(result), ephemeral=True)
 
 
-@client.tree.command(name="xp_set_rates", description="Configure Chat and Voice XP rates and anti-spam rules")
-@app_commands.guild_only()
-@app_commands.default_permissions(administrator=True)
+@xp_set_group.command(name="rates", description="Configure Chat and Voice XP rates and anti-spam rules")
 @app_commands.describe(
     chat_enabled="Enable/disable Chat XP",
     chat_min="Minimum XP per eligible message",
@@ -521,9 +525,7 @@ async def xp_set_rates(
     await interaction.response.send_message(view=v2_result(ok, reply), ephemeral=True)
 
 
-@client.tree.command(name="xp_set_curve", description="Set XP curve (polynomial, linear, exponential, or custom formula)")
-@app_commands.guild_only()
-@app_commands.default_permissions(administrator=True)
+@xp_set_group.command(name="curve", description="Set XP curve (polynomial, linear, exponential, or custom formula)")
 @app_commands.describe(
     category="Which curve to update",
     curve_type="Curve formula type",
@@ -564,9 +566,7 @@ async def xp_set_curve(
     await interaction.followup.send(view=v2_result(ok, reply), ephemeral=True)
 
 
-@client.tree.command(name="xp_exclude", description="Add or remove excluded channels/roles from earning XP")
-@app_commands.guild_only()
-@app_commands.default_permissions(administrator=True)
+@xp_group.command(name="exclude", description="Add or remove excluded channels/roles from earning XP")
 @app_commands.describe(target="Chat, Voice, or Both", action="Add or Remove", channel="Channel to exclude", role="Role to exclude")
 @app_commands.choices(
     target=[
@@ -597,9 +597,7 @@ async def xp_exclude(
     await interaction.response.send_message(view=v2_result(ok, reply), ephemeral=True)
 
 
-@client.tree.command(name="xp_mult_role", description="Set or remove a role XP multiplier (or change stacking policy)")
-@app_commands.guild_only()
-@app_commands.default_permissions(administrator=True)
+@xp_mult_group.command(name="role", description="Set or remove a role XP multiplier (or change stacking policy)")
 @app_commands.describe(
     action="Set or Remove role multiplier",
     role="Role to boost",
@@ -638,9 +636,7 @@ async def xp_mult_role(
     await interaction.response.send_message(view=v2_result(ok, reply), ephemeral=True)
 
 
-@client.tree.command(name="xp_mult_event", description="Add or remove a scheduled IST XP multiplier event")
-@app_commands.guild_only()
-@app_commands.default_permissions(administrator=True)
+@xp_mult_group.command(name="event", description="Add or remove a scheduled IST XP multiplier event")
 @app_commands.describe(
     action="Add or Remove an event",
     name="Event name (e.g. Weekend 2x)",
@@ -689,9 +685,7 @@ async def xp_mult_event(
     await interaction.response.send_message(view=v2_result(ok, reply), ephemeral=True)
 
 
-@client.tree.command(name="xp_reward_set", description="Add/remove a level reward role or switch Stackable vs Progressive mode")
-@app_commands.guild_only()
-@app_commands.default_permissions(administrator=True)
+@xp_reward_group.command(name="set", description="Add/remove a level reward role or switch Stackable vs Progressive mode")
 @app_commands.describe(
     action="Add/Remove a milestone role, or only update Settings",
     category="Which level track unlocks this role",
@@ -731,15 +725,19 @@ async def xp_reward_set(
     await interaction.response.send_message(view=v2_result(ok, reply), ephemeral=True)
 
 
-@client.tree.command(name="xp_reward_sync", description="Bulk-sync level reward roles across all server members")
-@app_commands.guild_only()
-@app_commands.default_permissions(administrator=True)
+@xp_reward_group.command(name="sync", description="Bulk-sync level reward roles across all server members")
 async def xp_reward_sync(interaction: discord.Interaction):
     if not interaction.user.guild_permissions.administrator:
         return await _deny_admin(interaction)
     await interaction.response.defer(ephemeral=True)
     ok, reply = await sync_all_rewards(interaction.guild)
     await interaction.followup.send(view=v2_result(ok, reply), ephemeral=True)
+
+
+xp_group.add_command(xp_set_group)
+xp_group.add_command(xp_mult_group)
+xp_group.add_command(xp_reward_group)
+client.tree.add_command(xp_group)
 
 
 # --- Rank Cards (Pillow PNG) ---
@@ -764,8 +762,14 @@ async def rank_cmd(interaction: discord.Interaction, user: discord.Member | None
         await interaction.followup.send(result, ephemeral=True)
 
 
-@client.tree.command(name="rankcard_set", description="Customize your PNG rank card theme, colors, bar style, and stats")
-@app_commands.guild_only()
+rankcard_group = app_commands.Group(
+    name="rankcard",
+    description="Customize your PNG rank card",
+    guild_only=True,
+)
+
+
+@rankcard_group.command(name="set", description="Customize your PNG rank card theme, colors, bar style, and stats")
 @app_commands.describe(
     theme="Preset theme (or Custom to use your own hex colors)",
     bar_style="Progress bar appearance",
@@ -814,8 +818,7 @@ async def rankcard_set(
     await interaction.response.send_message(reply, ephemeral=True)
 
 
-@client.tree.command(name="rankcard_bg", description="Upload a custom background image for your rank card (or leave empty to remove)")
-@app_commands.guild_only()
+@rankcard_group.command(name="bg", description="Upload a custom background image for your rank card (or leave empty to remove)")
 @app_commands.describe(image="PNG, JPG, or WebP image (under 5 MB; leave empty to clear)")
 async def rankcard_bg(interaction: discord.Interaction, image: discord.Attachment | None = None):
     await interaction.response.defer(ephemeral=True)
@@ -823,17 +826,25 @@ async def rankcard_bg(interaction: discord.Interaction, image: discord.Attachmen
     await interaction.followup.send(reply, ephemeral=True)
 
 
-@client.tree.command(name="rankcard_reset", description="Reset your rank card theme, colors, and background to defaults")
-@app_commands.guild_only()
+@rankcard_group.command(name="reset", description="Reset your rank card theme, colors, and background to defaults")
 async def rankcard_reset(interaction: discord.Interaction):
     _, reply = await reset_card_prefs(interaction.user.id)
     await interaction.response.send_message(reply, ephemeral=True)
 
 
+client.tree.add_command(rankcard_group)
+
+
 # 7. Honeypot (Admin-Only & Ephemeral, MongoDB-backed)
-@client.tree.command(name="honeypot_create", description="Create an inconspicuous honeypot channel under a chosen category")
-@app_commands.guild_only()
-@app_commands.default_permissions(administrator=True)
+honeypot_group = app_commands.Group(
+    name="honeypot",
+    description="Manage anti-spam honeypot channels",
+    guild_only=True,
+    default_permissions=discord.Permissions(administrator=True),
+)
+
+
+@honeypot_group.command(name="create", description="Create an inconspicuous honeypot channel under a chosen category")
 async def honeypot_create(interaction: discord.Interaction):
     if not isinstance(interaction.user, discord.Member) or not interaction.user.guild_permissions.administrator:
         return await _deny_admin(interaction)
@@ -856,7 +867,7 @@ async def honeypot_create(interaction: discord.Interaction):
         )
     if not interaction.guild.categories:
         return await interaction.response.send_message(
-            view=v2_error("This server has no channel categories. Create a category first, then run `/honeypot_create`."),
+            view=v2_error("This server has no channel categories. Create a category first, then run `/honeypot create`."),
             ephemeral=True,
         )
 
@@ -866,9 +877,7 @@ async def honeypot_create(interaction: discord.Interaction):
         view.message = await interaction.original_response()
 
 
-@client.tree.command(name="honeypot_list", description="List all active registered honeypot channels")
-@app_commands.guild_only()
-@app_commands.default_permissions(administrator=True)
+@honeypot_group.command(name="list", description="List all active registered honeypot channels")
 async def honeypot_list(interaction: discord.Interaction):
     if not isinstance(interaction.user, discord.Member) or not interaction.user.guild_permissions.administrator:
         return await _deny_admin(interaction)
@@ -876,15 +885,16 @@ async def honeypot_list(interaction: discord.Interaction):
     await interaction.response.send_message(view=view, ephemeral=True)
 
 
-@client.tree.command(name="honeypot_log", description="Set or clear the private admin log channel for honeypot kicks")
-@app_commands.guild_only()
-@app_commands.default_permissions(administrator=True)
+@honeypot_group.command(name="log", description="Set or clear the private admin log channel for honeypot kicks")
 @app_commands.describe(channel="Admin-only channel for honeypot kick logs (leave empty to clear)")
 async def honeypot_log(interaction: discord.Interaction, channel: discord.TextChannel | None = None):
     if not isinstance(interaction.user, discord.Member) or not interaction.user.guild_permissions.administrator:
         return await _deny_admin(interaction)
     ok, reply = await set_honeypot_log_channel(channel)
     await interaction.response.send_message(view=v2_result(ok, reply), ephemeral=True)
+
+
+client.tree.add_command(honeypot_group)
 
 
 # 8. Utility & Admin Commands
@@ -914,25 +924,25 @@ async def help_cmd(interaction: discord.Interaction):
             (
                 "**🎭 Auto Roles**\n"
                 "User: *Use the posted role dropdown/buttons & remove button*\n"
-                "Admin: `/basic_role_set`, `/basic_role_modify`, `/basic_role_post`, "
-                "`/anniversary_role_set`, `/anniversary_role_modify`, `/anniversary_role_post`"
+                "Admin: `/role basic set`, `/role basic modify`, `/role basic post`, "
+                "`/role anniversary set`, `/role anniversary modify`, `/role anniversary post`"
             ),
             (
                 "**🎂 Birthdays**\n"
-                "User: `/birthday`, `/birthday_modify`, `/birthday_remove`, `/calendar`\n"
-                "Admin: `/birthday_set`, `/birthday_add_message`, `/birthday_messages`, "
-                "`/birthday_remove_message`, `/birthday_test`"
+                "User: `/birthday`, `/birthday-modify`, `/birthday-remove`, `/calendar`\n"
+                "Admin: `/birthday-set`, `/birthday-add-message`, `/birthday-messages`, "
+                "`/birthday-remove-message`, `/birthday-test`"
             ),
             (
                 "**📈 Leveling, XP & Role Rewards**\n"
                 "User: `/level`, `/leaderboard`\n"
-                "Admin: `/xp_give`, `/xp_remove`, `/xp_reset`, `/xp_config`, `/xp_set_rates`, "
-                "`/xp_set_curve`, `/xp_exclude`, `/xp_mult_role`, `/xp_mult_event`, "
-                "`/xp_reward_set`, `/xp_reward_sync`"
+                "Admin: `/xp give`, `/xp remove`, `/xp reset`, `/xp config`, `/xp set rates`, "
+                "`/xp set curve`, `/xp exclude`, `/xp mult role`, `/xp mult event`, "
+                "`/xp reward set`, `/xp reward sync`"
             ),
             (
                 "**🖼️ Rank Cards (PNG)**\n"
-                "User: `/rank`, `/rankcard_set`, `/rankcard_bg`, `/rankcard_reset`"
+                "User: `/rank`, `/rankcard set`, `/rankcard bg`, `/rankcard reset`"
             ),
             (
                 "**🛠️ Utility & Admin Tools**\n"
@@ -941,16 +951,16 @@ async def help_cmd(interaction: discord.Interaction):
             ),
             (
                 "**🛡️ Honeypot**\n"
-                "Admin: `/honeypot_create`, `/honeypot_list`, `/honeypot_log`"
+                "Admin: `/honeypot create`, `/honeypot list`, `/honeypot log`"
             ),
         ]
         footer = "43 total commands • 13 User | 30 Admin"
     else:
         sections = [
             "**🎭 Auto Roles**\n*Use the posted role dropdown/buttons & remove button*",
-            "**🎂 Birthdays**\n`/birthday`, `/birthday_modify`, `/birthday_remove`, `/calendar`",
+            "**🎂 Birthdays**\n`/birthday`, `/birthday-modify`, `/birthday-remove`, `/calendar`",
             "**📈 Leveling & XP**\n`/level`, `/leaderboard`",
-            "**🖼️ Rank Cards (PNG)**\n`/rank`, `/rankcard_set`, `/rankcard_bg`, `/rankcard_reset`",
+            "**🖼️ Rank Cards (PNG)**\n`/rank`, `/rankcard set`, `/rankcard bg`, `/rankcard reset`",
             "**🛠️ Utility**\n`/ping`, `/toss`, `/help`",
         ]
         footer = "13 user commands"

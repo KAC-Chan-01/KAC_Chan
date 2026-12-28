@@ -1190,7 +1190,7 @@ async def update_xp_rates(
 
     await col.replace_one({"_id": "config"}, cfg, upsert=True)
     await reload_leveling_cache()
-    return True, "Updated leveling rates in MongoDB. Use `/xp_config` to review."
+    return True, "Updated leveling rates in MongoDB. Use `/xp config` to review."
 
 
 async def update_xp_curve(
@@ -1572,7 +1572,7 @@ async def update_level_reward(
 
     await col.replace_one({"_id": "rewards"}, rew, upsert=True)
     await reload_leveling_cache()
-    return True, " ".join(parts) + "\nRun `/xp_reward_sync` to apply changes to existing members."
+    return True, " ".join(parts) + "\nRun `/xp reward sync` to apply changes to existing members."
 
 
 async def sync_all_rewards(guild: discord.Guild) -> tuple[bool, str]:
