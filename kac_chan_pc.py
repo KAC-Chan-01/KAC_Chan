@@ -8,8 +8,7 @@ from discord.ext import commands
 from dotenv import load_dotenv
 
 from functions.auto_roles import (
-    build_role_add_panel,
-    build_role_remove_panel,
+    build_role_modify_panel,
     build_role_setup_modal,
     ensure_role_sections,
     register_role_views,
@@ -178,27 +177,13 @@ async def basic_role_set(interaction: discord.Interaction, channel: discord.Text
     await interaction.response.send_modal(build_role_setup_modal("basic_roles", channel, reset_roles))
 
 
-@client.tree.command(name="basic_role_add", description="Add or update a role in the Basic Roles dropdown")
+@client.tree.command(name="basic_role_modify", description="Add, update, or remove roles in the Basic Roles dropdown")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
-async def basic_role_add(interaction: discord.Interaction):
+async def basic_role_modify(interaction: discord.Interaction):
     if not interaction.user.guild_permissions.administrator:
         return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
-    ok, result = await build_role_add_panel("basic_roles")
-    if ok:
-        embed, view = result
-        await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
-    else:
-        await interaction.response.send_message(result, ephemeral=True)
-
-
-@client.tree.command(name="basic_role_remove", description="Remove one or more roles from the Basic Roles dropdown")
-@app_commands.guild_only()
-@app_commands.default_permissions(administrator=True)
-async def basic_role_remove(interaction: discord.Interaction):
-    if not interaction.user.guild_permissions.administrator:
-        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
-    ok, result = await build_role_remove_panel("basic_roles")
+    ok, result = await build_role_modify_panel("basic_roles")
     if ok:
         embed, view = result
         await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
@@ -227,27 +212,13 @@ async def anniversary_role_set(interaction: discord.Interaction, channel: discor
     await interaction.response.send_modal(build_role_setup_modal("anniv_roles", channel, reset_roles))
 
 
-@client.tree.command(name="anniversary_role_add", description="Add or update a role in the Anniversary Roles menu")
+@client.tree.command(name="anniversary_role_modify", description="Add, update, or remove roles in the Anniversary Roles menu")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
-async def anniversary_role_add(interaction: discord.Interaction):
+async def anniversary_role_modify(interaction: discord.Interaction):
     if not interaction.user.guild_permissions.administrator:
         return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
-    ok, result = await build_role_add_panel("anniv_roles")
-    if ok:
-        embed, view = result
-        await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
-    else:
-        await interaction.response.send_message(result, ephemeral=True)
-
-
-@client.tree.command(name="anniversary_role_remove", description="Remove one or more roles from the Anniversary Roles menu")
-@app_commands.guild_only()
-@app_commands.default_permissions(administrator=True)
-async def anniversary_role_remove(interaction: discord.Interaction):
-    if not interaction.user.guild_permissions.administrator:
-        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
-    ok, result = await build_role_remove_panel("anniv_roles")
+    ok, result = await build_role_modify_panel("anniv_roles")
     if ok:
         embed, view = result
         await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
@@ -940,8 +911,8 @@ async def help_cmd(interaction: discord.Interaction):
         "### User Commands\n"
         "*Use the posted role dropdown/buttons & 🚫 button*\n"
         "### Admin Commands\n"
-        "`/basic_role_set`, `/basic_role_add`, `/basic_role_remove`, `/basic_role_post`\n"
-        "`/anniversary_role_set`, `/anniversary_role_add`, `/anniversary_role_remove`, `/anniversary_role_post`\n\n"
+        "`/basic_role_set`, `/basic_role_modify`, `/basic_role_post`\n"
+        "`/anniversary_role_set`, `/anniversary_role_modify`, `/anniversary_role_post`\n\n"
 
         "# 🎂 Birthdays\n"
         "### User Commands\n"
@@ -983,7 +954,7 @@ async def help_cmd(interaction: discord.Interaction):
         description=description,
         color=discord.Color.blurple(),
     )
-    footer = "47 total commands • 13 User | 34 Admin" if is_admin else "44 total commands • 13 User | 31 Admin"
+    footer = "45 total commands • 13 User | 32 Admin" if is_admin else "42 total commands • 13 User | 29 Admin"
     embed.set_footer(text=footer)
     await interaction.response.send_message(embed=embed, ephemeral=True)
 

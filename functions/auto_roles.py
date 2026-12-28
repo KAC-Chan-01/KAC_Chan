@@ -151,7 +151,7 @@ def build_role_setup_modal(
         cmd_prefix = "basic_role" if collection_name == "basic_roles" else "anniversary_role"
         await interaction.response.send_message(
             f"Saved **{meta['title']}** message for {channel.mention} (color `{raw_color}`).{extra}\n"
-            f"Use `/{cmd_prefix}_add` to add roles, then `/{cmd_prefix}_post` to publish.",
+            f"Use `/{cmd_prefix}_modify` to add or remove roles, then `/{cmd_prefix}_post` to publish.",
             ephemeral=True,
         )
 
@@ -480,6 +480,299 @@ async def build_role_remove_panel(collection_name: str) -> tuple[bool, tuple[dis
     return True, (_make_embed(), view)
 
 
+async def build_role_modify_panel(collection_name: str) -> tuple[bool, tuple[discord.Embed, discord.ui.View] | str]:
+    """Build an ephemeral dynamic panel combining Add/Update and Remove under a single command."""
+    col = _get_collection(collection_name)
+    if col is None:
+        return False, "Database is not connected."
+
+    await ensure_role_sections()
+    roles_doc = await col.find_one({"_id": "roles"}) or {}
+    roles_list: list[dict] = roles_doc.get("list", [])
+    existing_by_id = {int(item["role_id"]): item for item in roles_list if "role_id" in item}
+    meta = MENU_SETTINGS[collection_name]
+
+    state: dict = {
+        "mode": None,          # None | "add" | "remove"
+        "role": None,          # discord.Role | None (for add)
+        "description": "",     # str (for add)
+        "emoji": None,         # str | None (for add)
+        "selected_ids": [],    # list[int] (for remove)
+    }
+
+    def _make_embed(status_note: str | None = None, color: discord.Color = discord.Color.blurple()) -> discord.Embed:
+        if state["mode"] == "add":
+            role_text = state["role"].mention if state["role"] is not None else "*Not selected*"
+            desc_text = state["description"] if state["description"] else "*Not set*"
+            emoji_text = state["emoji"] if state["emoji"] else "*None*"
+            embed = discord.Embed(
+                title=f"⚙️ Modify {meta['title']} — Add / Update",
+                description="Pick a role from the dropdown, click **Enter Description** to set its description, then click **Confirm** to save.",
+                color=color,
+            )
+            embed.add_field(name="Selected Role", value=role_text, inline=True)
+            embed.add_field(name="Emoji (optional)", value=emoji_text, inline=True)
+            embed.add_field(name="Description", value=desc_text, inline=False)
+        elif state["mode"] == "remove":
+            if not roles_list:
+                embed = discord.Embed(
+                    title=f"⚙️ Modify {meta['title']} — Remove",
+                    description=f"No roles are currently saved in **{meta['title']}** to remove.",
+                    color=color,
+                )
+            else:
+                if state["selected_ids"]:
+                    sel_lines = []
+                    for rid in state["selected_ids"]:
+                        item = existing_by_id.get(rid, {})
+                        desc = item.get("description") or ""
+                        sel_lines.append(f"• <@&{rid}>" + (f" — {desc}" if desc else ""))
+                    selected_text = "\n".join(sel_lines)
+                else:
+                    selected_text = "*None selected*"
+                embed = discord.Embed(
+                    title=f"⚙️ Modify {meta['title']} — Remove",
+                    description="Select the role(s) to remove from the dropdown below, then click **Confirm**.",
+                    color=color,
+                )
+                embed.add_field(name="Selected for Removal", value=selected_text, inline=False)
+        else:
+            embed = discord.Embed(
+                title=f"⚙️ Modify {meta['title']}",
+                description="Choose **Add / Update Role** or **Remove Role(s)** from the dropdown below to continue.",
+                color=color,
+            )
+            embed.add_field(name="Currently Saved Roles", value=f"`{len(roles_list)}` role(s)", inline=True)
+
+        if status_note:
+            embed.set_footer(text=status_note)
+        return embed
+
+    view = discord.ui.View(timeout=300)
+
+    def _rebuild_view():
+        view.clear_items()
+
+        # Row 0: Action mode dropdown
+        mode_select = discord.ui.Select(
+            placeholder="Choose an action (Add or Remove)...",
+            min_values=1,
+            max_values=1,
+            options=[
+                discord.SelectOption(
+                    label="Add / Update Role",
+                    value="add",
+                    description="Add a new role or edit an existing role's description",
+                    emoji="➕",
+                    default=(state["mode"] == "add"),
+                ),
+                discord.SelectOption(
+                    label="Remove Role(s)",
+                    value="remove",
+                    description="Remove one or more saved roles from the list",
+                    emoji="🗑️",
+                    default=(state["mode"] == "remove"),
+                ),
+            ],
+            row=0,
+        )
+
+        async def on_mode_select(interaction: discord.Interaction):
+            state["mode"] = mode_select.values[0]
+            _rebuild_view()
+            await interaction.response.edit_message(embed=_make_embed(), view=view)
+
+        mode_select.callback = on_mode_select
+        view.add_item(mode_select)
+
+        async def on_exit(interaction: discord.Interaction):
+            for item in view.children:
+                item.disabled = True
+            view.stop()
+            await interaction.response.edit_message(
+                embed=_make_embed("Exited without saving changes.", color=discord.Color.light_grey()),
+                view=view,
+            )
+
+        if state["mode"] == "add":
+            # Row 1: Role dropdown
+            role_select = discord.ui.RoleSelect(
+                placeholder="Select a role to add or update...",
+                min_values=1,
+                max_values=1,
+                row=1,
+            )
+
+            async def on_role_select(interaction: discord.Interaction):
+                picked = role_select.values[0]
+                state["role"] = picked
+                if picked.id in existing_by_id:
+                    prev = existing_by_id[picked.id]
+                    state["description"] = prev.get("description", "")
+                    state["emoji"] = prev.get("emoji")
+                    note = "Loaded existing role — edit description or click Confirm."
+                else:
+                    note = "Role selected — click Enter Description, then Confirm."
+                await interaction.response.edit_message(embed=_make_embed(note), view=view)
+
+            role_select.callback = on_role_select
+            view.add_item(role_select)
+
+            # Row 2: Enter Description button
+            desc_btn = discord.ui.Button(label="Enter Description", style=discord.ButtonStyle.secondary, row=2)
+
+            async def on_enter_description(interaction: discord.Interaction):
+                modal = discord.ui.Modal(title=f"{meta['title']} Description")
+                desc_input = discord.ui.TextInput(
+                    label="Role Description",
+                    style=discord.TextStyle.short,
+                    placeholder="Short description shown in the dropdown...",
+                    default=state["description"],
+                    max_length=100,
+                    required=True,
+                )
+                emoji_input = discord.ui.TextInput(
+                    label="Emoji (optional)",
+                    style=discord.TextStyle.short,
+                    placeholder="e.g. 🙂 or <:name:id>",
+                    default=state["emoji"] or "",
+                    max_length=64,
+                    required=False,
+                )
+                modal.add_item(desc_input)
+                modal.add_item(emoji_input)
+
+                async def on_modal_submit(modal_interaction: discord.Interaction):
+                    cleaned_emoji, emoji_err = _validate_emoji(emoji_input.value)
+                    if emoji_err:
+                        return await modal_interaction.response.edit_message(
+                            embed=_make_embed(emoji_err, color=discord.Color.orange()),
+                            view=view,
+                        )
+                    state["description"] = desc_input.value.strip()[:100]
+                    state["emoji"] = cleaned_emoji
+                    await modal_interaction.response.edit_message(
+                        embed=_make_embed("Unsaved changes — click Confirm to save."),
+                        view=view,
+                    )
+
+                modal.on_submit = on_modal_submit
+                await interaction.response.send_modal(modal)
+
+            desc_btn.callback = on_enter_description
+            view.add_item(desc_btn)
+
+            # Row 3: Confirm (green) and Exit (red)
+            confirm_btn = discord.ui.Button(label="Confirm", style=discord.ButtonStyle.success, row=3)
+            exit_btn = discord.ui.Button(label="Exit", style=discord.ButtonStyle.danger, row=3)
+
+            async def on_confirm_add(interaction: discord.Interaction):
+                if state["role"] is None:
+                    return await interaction.response.edit_message(
+                        embed=_make_embed("Please select a role from the dropdown first.", color=discord.Color.orange()),
+                        view=view,
+                    )
+                if not state["description"]:
+                    return await interaction.response.edit_message(
+                        embed=_make_embed("Please click Enter Description first.", color=discord.Color.orange()),
+                        view=view,
+                    )
+                ok, msg = await add_menu_role(collection_name, state["role"], state["description"], state["emoji"])
+                for item in view.children:
+                    item.disabled = True
+                view.stop()
+                color = discord.Color.green() if ok else discord.Color.red()
+                await interaction.response.edit_message(embed=_make_embed(msg, color=color), view=view)
+
+            confirm_btn.callback = on_confirm_add
+            exit_btn.callback = on_exit
+            view.add_item(confirm_btn)
+            view.add_item(exit_btn)
+
+        elif state["mode"] == "remove":
+            if roles_list:
+                # Row 1: Saved roles multi-select dropdown
+                chosen_set = {str(rid) for rid in state["selected_ids"]}
+                options = []
+                for item in roles_list[:MAX_DROPDOWN_OPTIONS]:
+                    val = str(item["role_id"])
+                    opt_kwargs = {
+                        "label": str(item.get("label", item["role_id"]))[:100],
+                        "value": val,
+                        "description": (item.get("description") or "")[:100] or None,
+                        "default": val in chosen_set,
+                    }
+                    emoji_val = item.get("emoji")
+                    if emoji_val:
+                        opt_kwargs["emoji"] = emoji_val
+                    options.append(discord.SelectOption(**opt_kwargs))
+
+                remove_select = discord.ui.Select(
+                    placeholder="Select role(s) to remove...",
+                    min_values=0,
+                    max_values=len(options),
+                    options=options,
+                    row=1,
+                )
+
+                async def on_remove_select(interaction: discord.Interaction):
+                    state["selected_ids"] = [int(v) for v in remove_select.values]
+                    picked_set = set(remove_select.values)
+                    for opt in remove_select.options:
+                        opt.default = opt.value in picked_set
+                    note = f"{len(state['selected_ids'])} role(s) selected — click Confirm to remove." if state["selected_ids"] else None
+                    await interaction.response.edit_message(embed=_make_embed(note), view=view)
+
+                remove_select.callback = on_remove_select
+                view.add_item(remove_select)
+
+                # Row 2: Confirm (green) and Exit (red)
+                confirm_btn = discord.ui.Button(label="Confirm", style=discord.ButtonStyle.success, row=2)
+                exit_btn = discord.ui.Button(label="Exit", style=discord.ButtonStyle.danger, row=2)
+
+                async def on_confirm_remove(interaction: discord.Interaction):
+                    if not state["selected_ids"]:
+                        return await interaction.response.edit_message(
+                            embed=_make_embed("Select at least one role to remove first.", color=discord.Color.orange()),
+                            view=view,
+                        )
+                    remove_set = set(state["selected_ids"])
+                    fresh_doc = await col.find_one({"_id": "roles"}) or {}
+                    fresh_list = fresh_doc.get("list", [])
+                    new_list = [item for item in fresh_list if int(item.get("role_id", -1)) not in remove_set]
+                    removed_count = len(fresh_list) - len(new_list)
+                    await col.update_one({"_id": "roles"}, {"$set": {"list": new_list}})
+
+                    for item in view.children:
+                        item.disabled = True
+                    view.stop()
+                    await interaction.response.edit_message(
+                        embed=_make_embed(
+                            f"Removed {removed_count} role(s) from {meta['title']} ({len(new_list)} remaining).",
+                            color=discord.Color.green(),
+                        ),
+                        view=view,
+                    )
+
+                confirm_btn.callback = on_confirm_remove
+                exit_btn.callback = on_exit
+                view.add_item(confirm_btn)
+                view.add_item(exit_btn)
+            else:
+                exit_btn = discord.ui.Button(label="Exit", style=discord.ButtonStyle.danger, row=1)
+                exit_btn.callback = on_exit
+                view.add_item(exit_btn)
+
+        else:
+            # Initial state: Exit button on Row 1
+            exit_btn = discord.ui.Button(label="Exit", style=discord.ButtonStyle.danger, row=1)
+            exit_btn.callback = on_exit
+            view.add_item(exit_btn)
+
+    _rebuild_view()
+    return True, (_make_embed(), view)
+
+
 async def send_role_post_preview(
     client: discord.Client,
     interaction: discord.Interaction,
@@ -506,7 +799,7 @@ async def send_role_post_preview(
         )
     if not roles_list:
         return await interaction.followup.send(
-            f"Add at least one role with `/{cmd_prefix}_add` before posting.",
+            f"Add at least one role with `/{cmd_prefix}_modify` before posting.",
             ephemeral=True,
         )
 
@@ -522,16 +815,17 @@ async def send_role_post_preview(
 
     embeds = [main_embed]
     extra_info = ""
+    option_lines = []
+    for idx, item in enumerate(roles_list[:MAX_DROPDOWN_OPTIONS], start=1):
+        emoji_prefix = f"{item['emoji']} " if item.get("emoji") else ""
+        role_id = item.get("role_id")
+        desc = (item.get("description") or "").strip()
+        line = f"`{idx}.` {emoji_prefix}<@&{role_id}>"
+        if desc:
+            line += f" — {desc}"
+        option_lines.append(line)
+
     if collection_name == "basic_roles":
-        option_lines = []
-        for idx, item in enumerate(roles_list[:MAX_DROPDOWN_OPTIONS], start=1):
-            emoji_prefix = f"{item['emoji']} " if item.get("emoji") else ""
-            role_id = item.get("role_id")
-            desc = (item.get("description") or "").strip()
-            line = f"`{idx}.` {emoji_prefix}<@&{role_id}>"
-            if desc:
-                line += f" — {desc}"
-            option_lines.append(line)
         embeds.append(
             discord.Embed(
                 title=f"Dropdown Options ({len(option_lines)})",
@@ -551,6 +845,13 @@ async def send_role_post_preview(
                     "-# This will remove your anniversary role, "
                     "but you can reassign yourself a role at any time."
                 ),
+                color=embed_color,
+            )
+        )
+        embeds.append(
+            discord.Embed(
+                title=f"Button Options ({len(option_lines)})",
+                description="\n".join(option_lines),
                 color=embed_color,
             )
         )
@@ -836,7 +1137,7 @@ async def post_role_menu(
     if not channel_id or not message_text:
         return False, f"Run `/{cmd_prefix}_set` first to set the channel and embed message."
     if not roles_list:
-        return False, f"Add at least one role with `/{cmd_prefix}_add` before posting."
+        return False, f"Add at least one role with `/{cmd_prefix}_modify` before posting."
 
     try:
         channel = client.get_channel(channel_id) or await client.fetch_channel(channel_id)
