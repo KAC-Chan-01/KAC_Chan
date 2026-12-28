@@ -20,6 +20,7 @@ from functions.auto_roles import (
 from functions.birthdays import (
     add_birthday_message,
     add_user_birthday,
+    build_birthday_calendar,
     build_test_birthday_message,
     ensure_birthday_sections,
     list_birthday_messages,
@@ -247,7 +248,33 @@ async def anniv_role_post(interaction: discord.Interaction):
     await interaction.followup.send(reply, ephemeral=True)
 
 
-# 5. Birthdays (Admin-Only & Ephemeral)
+# 5. Birthdays (Member Self-Service + Admin)
+@client.tree.command(name="birthday", description="Set or update your own birthday")
+@app_commands.guild_only()
+@app_commands.describe(day="Day (1-31)", month="Month (1-12)", year="Optional birth year (e.g. 2002)")
+async def birthday_self(interaction: discord.Interaction, day: int, month: int, year: int | None = None):
+    _, reply = await add_user_birthday(interaction.user.id, day, month, year)
+    await interaction.response.send_message(reply, ephemeral=True)
+
+
+@client.tree.command(name="remove_birthday", description="Remove your own saved birthday")
+@app_commands.guild_only()
+async def remove_birthday_self(interaction: discord.Interaction):
+    _, reply = await remove_user_birthday(interaction.user.id)
+    await interaction.response.send_message(reply, ephemeral=True)
+
+
+@client.tree.command(name="bday_calendar", description="View upcoming server birthdays (birth years stay hidden)")
+@app_commands.guild_only()
+@app_commands.describe(days="How many days ahead to show (1-365, default 30)")
+async def bday_calendar(interaction: discord.Interaction, days: app_commands.Range[int, 1, 365] = 30):
+    ok, result = await build_birthday_calendar(interaction.guild, days)
+    if ok:
+        await interaction.response.send_message(embed=result)
+    else:
+        await interaction.response.send_message(result, ephemeral=True)
+
+
 @client.tree.command(name="bday_add", description="Add or update a member's birthday")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)

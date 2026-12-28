@@ -126,12 +126,18 @@ async def ensure_birthday_sections() -> bool:
     return True
 
 
-def validate_birthday_date(day: int, month: int, year: int | None, current_year: int) -> str | None:
-    """Return an error string if the date is invalid, or None if valid."""
+MONTH_NAMES = [
+    "", "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
+]
+
+
+def validate_birthday_date(day: int, month: int, year: int | None, today_ist: datetime) -> str | None:
+    """Return an error string if the date is invalid or in the future, or None if valid."""
     if not (1 <= month <= 12):
         return "Month must be between 1 and 12."
-    if year is not None and not (1900 <= year <= current_year):
-        return f"Birth year must be between 1900 and {current_year}."
+    if year is not None and not (1900 <= year <= today_ist.year):
+        return f"Birth year must be between 1900 and {today_ist.year}."
 
     # Use year 2000 (a leap year) when birth year is omitted so Feb 29 is allowed
     check_year = year if year is not None else 2000
@@ -140,7 +146,26 @@ def validate_birthday_date(day: int, month: int, year: int | None, current_year:
     except ValueError:
         return f"`{day:02d}/{month:02d}` is not a valid calendar date."
 
+    if year == today_ist.year and (month, day) > (today_ist.month, today_ist.day):
+        return "That birthday date is in the future."
+
     return None
+
+
+def _effective_date(day: int, month: int, year: int) -> datetime:
+    """Return the date a birthday falls on in `year` (Feb 29 -> Feb 28 in non-leap years)."""
+    if month == 2 and day == 29 and not calendar.isleap(year):
+        return datetime(year, 2, 28, tzinfo=IST)
+    return datetime(year, month, day, tzinfo=IST)
+
+
+def days_until_birthday(day: int, month: int, today_ist: datetime) -> int:
+    """Return days until next occurrence (0 if today), year-rollover safe."""
+    today_floor = datetime(today_ist.year, today_ist.month, today_ist.day, tzinfo=IST)
+    candidate = _effective_date(day, month, today_ist.year)
+    if candidate < today_floor:
+        candidate = _effective_date(day, month, today_ist.year + 1)
+    return (candidate - today_floor).days
 
 
 def is_birthday_today(day: int, month: int, today_ist: datetime) -> bool:
@@ -150,16 +175,44 @@ def is_birthday_today(day: int, month: int, today_ist: datetime) -> bool:
     return today_ist.month == month and today_ist.day == day
 
 
-def format_birthday_message(template: str, user_mention: str, birth_year: int | None, current_year: int) -> str:
+def _pick_birthday_template(messages: list[str], has_year: bool) -> str:
+    """Avoid picking {age}/{birthyear} templates for members who didn't save a birth year."""
+    if not messages:
+        return DEFAULT_MESSAGE
+    if not has_year:
+        safe = [m for m in messages if "{age}" not in m and "{birthyear}" not in m]
+        return random.choice(safe) if safe else DEFAULT_MESSAGE
+    return random.choice(messages)
+
+
+def format_birthday_message(
+    template: str,
+    user_mention: str,
+    birth_year: int | None,
+    current_year: int,
+    username: str = "",
+    server_name: str = "",
+    day: int | None = None,
+    month: int | None = None,
+) -> str:
     age_str = str(current_year - birth_year) if birth_year is not None else ""
-    text = template.replace("{user}", user_mention).replace("{age}", age_str)
+    birthyear_str = str(birth_year) if birth_year is not None else ""
+    date_str = f"{MONTH_NAMES[month]} {day}" if (day and month and 1 <= month <= 12) else ""
+    text = (
+        template.replace("{user}", user_mention)
+        .replace("{username}", username or user_mention)
+        .replace("{server}", server_name or "the server")
+        .replace("{date}", date_str)
+        .replace("{age}", age_str)
+        .replace("{birthyear}", birthyear_str)
+    )
     if user_mention not in text:
         text = f"{user_mention} {text}"
     return text
 
 
 # ==============================================================================
-# ADMIN CRUD FUNCTIONS
+# ADMIN & MEMBER CRUD FUNCTIONS
 # ==============================================================================
 
 async def add_user_birthday(user_id: int, day: int, month: int, year: int | None = None) -> tuple[bool, str]:
@@ -168,17 +221,20 @@ async def add_user_birthday(user_id: int, day: int, month: int, year: int | None
         return False, "Database is not connected."
 
     now_ist = await get_ist_now()
-    error = validate_birthday_date(day, month, year, now_ist.year)
+    error = validate_birthday_date(day, month, year, now_ist)
     if error:
         return False, error
 
     await ensure_birthday_sections()
+    users_doc = await col.find_one({"_id": "users"}) or {}
+    prev = users_doc.get("entries", {}).get(str(user_id), {})
+
     entry = {
         "day": day,
         "month": month,
         "year": year,
-        "last_celebrated_year": None,
-        "has_role": False,
+        "last_celebrated_year": prev.get("last_celebrated_year") if (prev.get("day") == day and prev.get("month") == month) else None,
+        "has_role": bool(prev.get("has_role", False)),
     }
     await col.update_one({"_id": "users"}, {"$set": {f"entries.{user_id}": entry}})
 
@@ -231,6 +287,57 @@ async def list_birthdays() -> tuple[bool, str]:
         lines.append(f"• <@{uid}> — `{date_str}`")
 
     return True, "**Saved Birthdays (upcoming first):**\n" + "\n".join(lines)
+
+
+async def build_birthday_calendar(guild: discord.Guild, within_days: int = 30) -> tuple[bool, discord.Embed | str]:
+    """Public upcoming birthdays embed (never exposes birth years)."""
+    col = _get_collection()
+    if col is None:
+        return False, "Database is not connected."
+
+    await ensure_birthday_sections()
+    users_doc = await col.find_one({"_id": "users"}) or {}
+    entries = users_doc.get("entries", {})
+
+    within_days = max(1, min(365, int(within_days)))
+    now_ist = await get_ist_now()
+
+    upcoming = []
+    for uid_str, data in entries.items():
+        day, month = int(data["day"]), int(data["month"])
+        away = days_until_birthday(day, month, now_ist)
+        if away <= within_days:
+            upcoming.append((away, month, day, int(uid_str)))
+
+    upcoming.sort()
+    embed = discord.Embed(
+        title=f"🎂 Upcoming Birthdays (Next {within_days} Days)",
+        color=discord.Color.magenta(),
+    )
+
+    if not upcoming:
+        embed.description = f"No birthdays in the next **{within_days}** days."
+        return True, embed
+
+    lines = []
+    for away, month, day, uid in upcoming[:25]:
+        member = guild.get_member(uid)
+        who = member.mention if member else f"<@{uid}>"
+        date_label = f"{MONTH_NAMES[month]} {day}"
+        if away == 0:
+            when = "🎉 **Today!**"
+        elif away == 1:
+            when = "Tomorrow"
+        else:
+            when = f"in {away} days"
+        lines.append(f"• {who} — **{date_label}** ({when})")
+
+    embed.description = "\n".join(lines)
+    if len(upcoming) > 25:
+        embed.set_footer(text=f"Showing first 25 of {len(upcoming)} upcoming birthdays")
+    else:
+        embed.set_footer(text=f"{len(upcoming)} upcoming birthday(s)")
+    return True, embed
 
 
 async def set_birthday_channel(channel_id: int) -> tuple[bool, str]:
@@ -321,13 +428,22 @@ async def build_test_birthday_message(user: discord.User | discord.Member) -> tu
     users_doc = await col.find_one({"_id": "users"})
 
     messages = msg_doc.get("list", []) if msg_doc else []
-    template = random.choice(messages) if messages else DEFAULT_MESSAGE
-
     user_entry = (users_doc.get("entries", {}) if users_doc else {}).get(str(user.id), {})
     birth_year = user_entry.get("year")
+    template = _pick_birthday_template(messages, has_year=birth_year is not None)
     now_ist = await get_ist_now()
 
-    preview = format_birthday_message(template, user.mention, birth_year, now_ist.year)
+    server_name = user.guild.name if isinstance(user, discord.Member) and user.guild else "the server"
+    preview = format_birthday_message(
+        template,
+        user.mention,
+        birth_year,
+        now_ist.year,
+        username=user.display_name,
+        server_name=server_name,
+        day=user_entry.get("day", now_ist.day),
+        month=user_entry.get("month", now_ist.month),
+    )
     return True, f"**Birthday Preview:**\n{preview}"
 
 
@@ -395,9 +511,34 @@ async def birthday_check_loop(client: discord.Client):
         if data.get("last_celebrated_year") == now_ist.year:
             continue
 
-        template = random.choice(messages) if messages else DEFAULT_MESSAGE
+        # Atomic claim BEFORE sending so restarts can never double-post
+        claim_res = await col.update_one(
+            {"_id": "users", f"entries.{uid_str}.last_celebrated_year": {"$ne": now_ist.year}},
+            {"$set": {f"entries.{uid_str}.last_celebrated_year": now_ist.year}},
+        )
+        if claim_res.modified_count == 0:
+            continue
+
+        birth_year = data.get("year")
+        template = _pick_birthday_template(messages, has_year=birth_year is not None)
         mention = f"<@{uid_str}>"
-        text = format_birthday_message(template, mention, data.get("year"), now_ist.year)
+        member = None
+        if guild:
+            try:
+                member = guild.get_member(int(uid_str)) or await guild.fetch_member(int(uid_str))
+            except Exception:
+                member = None
+
+        text = format_birthday_message(
+            template,
+            mention,
+            birth_year,
+            now_ist.year,
+            username=member.display_name if member else mention,
+            server_name=guild.name if guild else "the server",
+            day=data["day"],
+            month=data["month"],
+        )
 
         if channel is not None:
             try:
@@ -406,24 +547,16 @@ async def birthday_check_loop(client: discord.Client):
                 print(f"[BDAY] Failed to send birthday message for {uid_str}: {e}")
 
         has_role = False
-        if guild and bday_role:
+        if member and bday_role:
             try:
-                member = guild.get_member(int(uid_str)) or await guild.fetch_member(int(uid_str))
                 if bday_role not in member.roles:
                     await member.add_roles(bday_role, reason="Happy Birthday!")
                 has_role = True
             except Exception as e:
                 print(f"[BDAY] Could not assign birthday role to {uid_str}: {e}")
 
-        await col.update_one(
-            {"_id": "users"},
-            {
-                "$set": {
-                    f"entries.{uid_str}.last_celebrated_year": now_ist.year,
-                    f"entries.{uid_str}.has_role": has_role,
-                }
-            },
-        )
+        if has_role:
+            await col.update_one({"_id": "users"}, {"$set": {f"entries.{uid_str}.has_role": True}})
 
 
 def start_birthday_loop(client: discord.Client):
