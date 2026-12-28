@@ -317,16 +317,36 @@ async def get_user_birthday(target_user_id: int, requester_id: int, is_admin: bo
 
     day, month, year = int(entry["day"]), int(entry["month"]), entry.get("year")
     now_ist = await get_ist_now()
-    away = days_until_birthday(day, month, now_ist)
-    away_text = "Today! 🎉" if away == 0 else ("Tomorrow!" if away == 1 else f"in {away} days")
+    today_floor = datetime(now_ist.year, now_ist.month, now_ist.day, tzinfo=IST)
+    next_bday = _effective_date(day, month, now_ist.year)
+    if next_bday < today_floor:
+        next_bday = _effective_date(day, month, now_ist.year + 1)
+
+    next_ts = int(next_bday.timestamp())
+    is_today = next_bday == today_floor
+    when_line = f"🎉 **Today!** (<t:{next_ts}:D>)" if is_today else f"<t:{next_ts}:D> • <t:{next_ts}:R>"
+
+    lines = [
+        "## 🎂 Birthday Details",
+        f"**Member:** <@{target_user_id}>",
+        f"**Next Birthday:** {when_line}",
+    ]
 
     if is_admin or target_user_id == requester_id:
-        date_str = f"{day:02d}/{month:02d}/{year}" if year else f"{day:02d}/{month:02d}"
-        priv_str = "Private 🔒" if is_private else "Public"
-        return True, f"🎂 <@{target_user_id}>'s birthday: `{date_str}` ({away_text}) • Privacy: **{priv_str}**"
+        if year is not None:
+            year_int = int(year)
+            turning_age = next_bday.year - year_int
+            if year_int >= 1970:
+                birth_ts = int(datetime(year_int, month, day, tzinfo=IST).timestamp())
+                birth_str = f"<t:{birth_ts}:D>"
+            else:
+                birth_str = f"{MONTH_NAMES[month]} {day}, {year_int}"
+            age_note = f" *(turning {turning_age})*" if turning_age > 0 else ""
+            lines.append(f"**Birth Date:** {birth_str}{age_note}")
+        priv_str = "🔒 Private *(hidden from other users)*" if is_private else "👁️ Public"
+        lines.append(f"**Privacy:** {priv_str}")
 
-    date_str = f"{calendar.month_name[month]} {day}"
-    return True, f"🎂 <@{target_user_id}>'s birthday: **{date_str}** ({away_text})"
+    return True, "\n".join(lines)
 
 
 async def list_birthdays(is_admin: bool = False) -> tuple[bool, str]:
