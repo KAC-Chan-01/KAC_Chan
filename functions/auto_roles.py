@@ -347,20 +347,34 @@ async def view_role_menu(collection_name: str, guild: discord.Guild) -> tuple[bo
     summary_embed.add_field(name="Color", value=f"`{color_hex}`", inline=True)
     summary_embed.add_field(name="Mode", value=mode_str, inline=True)
 
+    embeds = [preview_embed, summary_embed]
+
     if roles_list:
         role_lines = []
         for idx, item in enumerate(roles_list, start=1):
             emoji_prefix = f"{item['emoji']} " if item.get("emoji") else ""
             desc = item.get("description") or "*No description*"
             role_lines.append(f"`{idx}.` {emoji_prefix}<@&{item['role_id']}> — {desc}")
-        roles_text = "\n".join(role_lines)
-        if len(roles_text) > 1024:
-            roles_text = roles_text[:1021] + "..."
-    else:
-        roles_text = "*No roles added yet*"
 
-    summary_embed.add_field(name=f"Roles ({len(roles_list)}/{MAX_DROPDOWN_OPTIONS})", value=roles_text, inline=False)
-    return True, [preview_embed, summary_embed]
+        # First 5 roles go into the summary embed; every next 5 get a clean continuation embed
+        first_chunk = role_lines[:5]
+        summary_embed.add_field(
+            name=f"Roles ({len(roles_list)}/{MAX_DROPDOWN_OPTIONS})",
+            value="\n".join(first_chunk),
+            inline=False,
+        )
+
+        for start in range(5, len(role_lines), 5):
+            chunk = role_lines[start : start + 5]
+            embeds.append(discord.Embed(description="\n".join(chunk), color=embed_color))
+    else:
+        summary_embed.add_field(
+            name=f"Roles (0/{MAX_DROPDOWN_OPTIONS})",
+            value="*No roles added yet*",
+            inline=False,
+        )
+
+    return True, embeds
 
 
 # ==============================================================================
