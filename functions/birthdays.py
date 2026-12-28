@@ -5,6 +5,7 @@ import time
 import urllib.request
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 import discord
 import ntplib
@@ -31,8 +32,67 @@ from functions.ui import (
     v2_warning,
 )
 
-# India Standard Time (UTC+5:30)
+# India Standard Time (UTC+5:30) — default fallback timezone
 IST = timezone(timedelta(hours=5, minutes=30))
+DEFAULT_TIMEZONE = "Asia/Kolkata"
+
+# Standard global timezones ordered from UTC+00:00 upward (+page 0) and UTC-01:00 downward (-page 1)
+# Tuple format: (iana_key, label, short_name, fallback_offset_minutes)
+TIMEZONE_POS_CHOICES: list[tuple[str, str, str, int]] = [
+    ("Europe/London", "(UTC+00:00) London, Lisbon, Dublin, UTC", "UTC+00:00", 0),
+    ("Europe/Berlin", "(UTC+01:00) Berlin, Paris, Rome, Madrid", "UTC+01:00", 60),
+    ("Africa/Cairo", "(UTC+02:00) Cairo, Athens, Johannesburg", "UTC+02:00", 120),
+    ("Europe/Moscow", "(UTC+03:00) Moscow, Istanbul, Riyadh", "UTC+03:00", 180),
+    ("Asia/Tehran", "(UTC+03:30) Tehran", "UTC+03:30", 210),
+    ("Asia/Dubai", "(UTC+04:00) Dubai, Abu Dhabi, Muscat", "UTC+04:00", 240),
+    ("Asia/Kabul", "(UTC+04:30) Kabul", "UTC+04:30", 270),
+    ("Asia/Karachi", "(UTC+05:00) Karachi, Islamabad, Tashkent", "UTC+05:00", 300),
+    ("Asia/Kolkata", "(UTC+05:30) Kolkata, Mumbai, New Delhi (IST)", "UTC+05:30 (IST)", 330),
+    ("Asia/Kathmandu", "(UTC+05:45) Kathmandu", "UTC+05:45", 345),
+    ("Asia/Dhaka", "(UTC+06:00) Dhaka, Almaty", "UTC+06:00", 360),
+    ("Asia/Yangon", "(UTC+06:30) Yangon", "UTC+06:30", 390),
+    ("Asia/Bangkok", "(UTC+07:00) Bangkok, Jakarta, Hanoi", "UTC+07:00", 420),
+    ("Asia/Singapore", "(UTC+08:00) Singapore, Beijing, Hong Kong, Manila", "UTC+08:00", 480),
+    ("Asia/Tokyo", "(UTC+09:00) Tokyo, Seoul", "UTC+09:00", 540),
+    ("Australia/Adelaide", "(UTC+09:30) Adelaide, Darwin", "UTC+09:30", 570),
+    ("Australia/Sydney", "(UTC+10:00) Sydney, Melbourne, Brisbane", "UTC+10:00", 600),
+    ("Pacific/Noumea", "(UTC+11:00) Noumea, Solomon Islands", "UTC+11:00", 660),
+    ("Pacific/Auckland", "(UTC+12:00) Auckland, Wellington, Fiji", "UTC+12:00", 720),
+    ("Pacific/Tongatapu", "(UTC+13:00) Nuku'alofa, Samoa", "UTC+13:00", 780),
+    ("Pacific/Kiritimati", "(UTC+14:00) Kiritimati", "UTC+14:00", 840),
+]
+TIMEZONE_NEG_CHOICES: list[tuple[str, str, str, int]] = [
+    ("Atlantic/Azores", "(UTC-01:00) Azores, Cape Verde", "UTC-01:00", -60),
+    ("Atlantic/South_Georgia", "(UTC-02:00) South Georgia", "UTC-02:00", -120),
+    ("America/Sao_Paulo", "(UTC-03:00) Sao Paulo, Buenos Aires", "UTC-03:00", -180),
+    ("America/St_Johns", "(UTC-03:30) Newfoundland", "UTC-03:30", -210),
+    ("America/Halifax", "(UTC-04:00) Halifax, Santiago, Caracas", "UTC-04:00", -240),
+    ("America/New_York", "(UTC-05:00) New York, Toronto, Bogota", "UTC-05:00", -300),
+    ("America/Chicago", "(UTC-06:00) Chicago, Mexico City, Dallas", "UTC-06:00", -360),
+    ("America/Denver", "(UTC-07:00) Denver, Phoenix, Calgary", "UTC-07:00", -420),
+    ("America/Los_Angeles", "(UTC-08:00) Los Angeles, Vancouver, Seattle", "UTC-08:00", -480),
+    ("America/Anchorage", "(UTC-09:00) Anchorage (Alaska)", "UTC-09:00", -540),
+    ("Pacific/Honolulu", "(UTC-10:00) Honolulu (Hawaii)", "UTC-10:00", -600),
+    ("Pacific/Pago_Pago", "(UTC-11:00) Pago Pago, Midway", "UTC-11:00", -660),
+]
+TIMEZONE_CHOICES = TIMEZONE_POS_CHOICES + TIMEZONE_NEG_CHOICES
+_TIMEZONE_BY_KEY = {key: (label, short, offset_min) for key, label, short, offset_min in TIMEZONE_CHOICES}
+_TIMEZONE_NEG_KEYS = {key for key, _, _, _ in TIMEZONE_NEG_CHOICES}
+
+
+def _resolve_tz(tz_key: str | None) -> timezone | ZoneInfo:
+    """Resolve an IANA timezone key with automatic DST via ZoneInfo, falling back to fixed offset."""
+    key = tz_key if tz_key in _TIMEZONE_BY_KEY else DEFAULT_TIMEZONE
+    try:
+        return ZoneInfo(key)
+    except (ZoneInfoNotFoundError, Exception):
+        _, _, offset_min = _TIMEZONE_BY_KEY[key]
+        return timezone(timedelta(minutes=offset_min))
+
+
+def _tz_short_label(tz_key: str | None) -> str:
+    key = tz_key if tz_key in _TIMEZONE_BY_KEY else DEFAULT_TIMEZONE
+    return _TIMEZONE_BY_KEY[key][1]
 NTP_SERVERS = [
     "time.google.com",
     "time.cloudflare.com",
@@ -116,11 +176,16 @@ async def sync_ntp_time() -> bool:
         return False
 
 
-async def get_ist_now() -> datetime:
-    """Return current IST datetime using the cached NTP offset."""
+async def get_utc_now() -> datetime:
+    """Return current UTC datetime using the cached NTP offset."""
     if _last_ntp_sync == 0.0 or (time.time() - _last_ntp_sync) >= NTP_RESYNC_SECONDS:
         await sync_ntp_time()
-    return datetime.fromtimestamp(time.time() + _ntp_offset, tz=IST)
+    return datetime.fromtimestamp(time.time() + _ntp_offset, tz=timezone.utc)
+
+
+async def get_ist_now() -> datetime:
+    """Return current IST datetime using the cached NTP offset."""
+    return (await get_utc_now()).astimezone(IST)
 
 
 # ==============================================================================
@@ -150,14 +215,17 @@ async def ensure_birthday_sections() -> bool:
 
     users_doc = await col.find_one({"_id": "users"}) or {}
     entries = users_doc.get("entries", {})
-    backfill = {
-        f"entries.{uid}.privacy": False
-        for uid, data in entries.items()
-        if isinstance(data, dict) and "privacy" not in data
-    }
+    backfill = {}
+    for uid, data in entries.items():
+        if not isinstance(data, dict):
+            continue
+        if "privacy" not in data:
+            backfill[f"entries.{uid}.privacy"] = False
+        if "timezone" not in data:
+            backfill[f"entries.{uid}.timezone"] = DEFAULT_TIMEZONE
     if backfill:
         await col.update_one({"_id": "users"}, {"$set": backfill})
-        print(f"[BDAY] Backfilled 'privacy: False' on {len(backfill)} existing user(s).")
+        print(f"[BDAY] Backfilled missing privacy/timezone defaults ({len(backfill)} field(s)).")
 
     if created:
         print(f"[BDAY] Created missing birthday DB sub-sections: {', '.join(created)}")
@@ -183,27 +251,28 @@ def validate_birthday_date(day: int, month: int, year: int | None, today_ist: da
     return None
 
 
-def _effective_date(day: int, month: int, year: int) -> datetime:
-    """Return the date a birthday falls on in `year` (Feb 29 -> Feb 28 in non-leap years)."""
+def _effective_date(day: int, month: int, year: int, tz=IST) -> datetime:
+    """Return the date a birthday falls on in `year` in `tz` (Feb 29 -> Feb 28 in non-leap years)."""
     if month == 2 and day == 29 and not calendar.isleap(year):
-        return datetime(year, 2, 28, tzinfo=IST)
-    return datetime(year, month, day, tzinfo=IST)
+        return datetime(year, 2, 28, tzinfo=tz)
+    return datetime(year, month, day, tzinfo=tz)
 
 
-def days_until_birthday(day: int, month: int, today_ist: datetime) -> int:
-    """Return days until next occurrence (0 if today), year-rollover safe."""
-    today_floor = datetime(today_ist.year, today_ist.month, today_ist.day, tzinfo=IST)
-    candidate = _effective_date(day, month, today_ist.year)
+def days_until_birthday(day: int, month: int, today_local: datetime) -> int:
+    """Return days until next occurrence (0 if today) in the user's local timezone."""
+    tz = today_local.tzinfo or IST
+    today_floor = datetime(today_local.year, today_local.month, today_local.day, tzinfo=tz)
+    candidate = _effective_date(day, month, today_local.year, tz=tz)
     if candidate < today_floor:
-        candidate = _effective_date(day, month, today_ist.year + 1)
+        candidate = _effective_date(day, month, today_local.year + 1, tz=tz)
     return (candidate - today_floor).days
 
 
-def is_birthday_today(day: int, month: int, today_ist: datetime) -> bool:
-    """Check if (day, month) matches today in IST, celebrating Feb 29 on Feb 28 in non-leap years."""
-    if month == 2 and day == 29 and not calendar.isleap(today_ist.year):
-        return today_ist.month == 2 and today_ist.day == 28
-    return today_ist.month == month and today_ist.day == day
+def is_birthday_today(day: int, month: int, today_local: datetime) -> bool:
+    """Check if (day, month) matches today in the user's local timezone (Feb 29 -> Feb 28 in non-leap years)."""
+    if month == 2 and day == 29 and not calendar.isleap(today_local.year):
+        return today_local.month == 2 and today_local.day == 28
+    return today_local.month == month and today_local.day == day
 
 
 def _pick_birthday_template(messages: list[str], has_year: bool) -> str:
@@ -262,6 +331,7 @@ async def add_user_birthday(
     month: int,
     year: int | None = None,
     privacy: bool | None = None,
+    tz_key: str | None = None,
 ) -> tuple[bool, str]:
     col = _get_collection()
     if col is None:
@@ -276,11 +346,17 @@ async def add_user_birthday(
     users_doc = await col.find_one({"_id": "users"}) or {}
     prev = users_doc.get("entries", {}).get(str(user_id), {})
     resolved_privacy = bool(prev.get("privacy", False)) if privacy is None else bool(privacy)
+    if tz_key is not None and tz_key in _TIMEZONE_BY_KEY:
+        resolved_tz = tz_key
+    else:
+        prev_tz = prev.get("timezone")
+        resolved_tz = prev_tz if prev_tz in _TIMEZONE_BY_KEY else DEFAULT_TIMEZONE
 
     entry = {
         "day": day,
         "month": month,
         "year": year,
+        "timezone": resolved_tz,
         "privacy": resolved_privacy,
         "last_celebrated_year": prev.get("last_celebrated_year") if (prev.get("day") == day and prev.get("month") == month) else None,
         "has_role": bool(prev.get("has_role", False)),
@@ -288,8 +364,9 @@ async def add_user_birthday(
     await col.update_one({"_id": "users"}, {"$set": {f"entries.{user_id}": entry}})
 
     date_text = f"{day:02d}/{month:02d}/{year}" if year else f"{day:02d}/{month:02d}"
+    tz_note = f" • Time Zone: **{_tz_short_label(resolved_tz)}**"
     privacy_note = f" ({EMOJI_PRIVATE} private — hidden from public user commands)" if resolved_privacy else ""
-    return True, f"Saved birthday `{date_text}` for <@{user_id}>.{privacy_note}"
+    return True, f"Saved birthday `{date_text}` for <@{user_id}>{tz_note}.{privacy_note}"
 
 
 async def remove_user_birthday(user_id: int) -> tuple[bool, str]:
@@ -330,18 +407,20 @@ async def get_user_birthday_view(
         return v2_warning(f"<@{target_user_id}>'s birthday is set to private.")
 
     day, month, year = int(entry["day"]), int(entry["month"]), entry.get("year")
-    now_ist = await get_ist_now()
-    today_floor = datetime(now_ist.year, now_ist.month, now_ist.day, tzinfo=IST)
-    next_bday = _effective_date(day, month, now_ist.year)
+    tz_key = entry.get("timezone", DEFAULT_TIMEZONE)
+    user_tz = _resolve_tz(tz_key)
+    now_local = (await get_utc_now()).astimezone(user_tz)
+    today_floor = datetime(now_local.year, now_local.month, now_local.day, tzinfo=user_tz)
+    next_bday = _effective_date(day, month, now_local.year, tz=user_tz)
     if next_bday < today_floor:
-        next_bday = _effective_date(day, month, now_ist.year + 1)
+        next_bday = _effective_date(day, month, now_local.year + 1, tz=user_tz)
 
     next_ts = int(next_bday.timestamp())
     msg = f"{EMOJI_BIRTHDAY} <@{target_user_id}>'s birthday is on <t:{next_ts}:D> <t:{next_ts}:R>."
 
     if is_admin or target_user_id == requester_id:
         priv_str = f"Private {EMOJI_PRIVATE}" if is_private else "Public"
-        sub = f"-# Privacy: **{priv_str}**"
+        sub = f"-# Privacy: **{priv_str}** • TZ: **{_tz_short_label(tz_key)}**"
         if year is not None:
             sub += f" • Born: **{int(year)}**"
         msg += f"\n{sub}"
@@ -360,16 +439,22 @@ async def build_birthday_calendar(guild: discord.Guild, within_days: int = 30) -
     entries = users_doc.get("entries", {})
 
     within_days = max(1, min(365, int(within_days)))
-    now_ist = await get_ist_now()
+    now_utc = await get_utc_now()
 
     upcoming = []
     for uid_str, data in entries.items():
         if data.get("privacy", False):
             continue
         day, month = int(data["day"]), int(data["month"])
-        away = days_until_birthday(day, month, now_ist)
+        user_tz = _resolve_tz(data.get("timezone"))
+        now_local = now_utc.astimezone(user_tz)
+        away = days_until_birthday(day, month, now_local)
         if away <= within_days:
-            upcoming.append((away, month, day, int(uid_str)))
+            today_floor = datetime(now_local.year, now_local.month, now_local.day, tzinfo=user_tz)
+            next_bday = _effective_date(day, month, now_local.year, tz=user_tz)
+            if next_bday < today_floor:
+                next_bday = _effective_date(day, month, now_local.year + 1, tz=user_tz)
+            upcoming.append((away, int(next_bday.timestamp()), int(uid_str)))
 
     upcoming.sort()
     title = f"## {EMOJI_BIRTHDAY} Upcoming Birthdays (Next {within_days} Days)"
@@ -381,15 +466,10 @@ async def build_birthday_calendar(guild: discord.Guild, within_days: int = 30) -
             accent=ACCENT_BIRTHDAY,
         )
 
-    today_floor = datetime(now_ist.year, now_ist.month, now_ist.day, tzinfo=IST)
     lines = []
-    for away, month, day, uid in upcoming[:25]:
+    for _, next_ts, uid in upcoming[:25]:
         member = guild.get_member(uid)
         who = member.mention if member else f"<@{uid}>"
-        next_bday = _effective_date(day, month, now_ist.year)
-        if next_bday < today_floor:
-            next_bday = _effective_date(day, month, now_ist.year + 1)
-        next_ts = int(next_bday.timestamp())
         lines.append(f"• {who}: <t:{next_ts}:D> <t:{next_ts}:R>")
 
     footer = (
@@ -576,9 +656,11 @@ async def build_birthday_modify_panel(
         "day": None,
         "month": None,
         "year": None,
+        "timezone": DEFAULT_TIMEZONE,
         "privacy": False,
         "day_page": 0,
         "year_page": 0,
+        "tz_page": 0,
     }
 
     def _load_target_into_state(uid: int) -> bool:
@@ -587,6 +669,9 @@ async def build_birthday_modify_panel(
             state["day"] = int(entry["day"])
             state["month"] = int(entry["month"])
             state["year"] = int(entry["year"]) if entry.get("year") is not None else None
+            saved_tz = entry.get("timezone")
+            state["timezone"] = saved_tz if saved_tz in _TIMEZONE_BY_KEY else DEFAULT_TIMEZONE
+            state["tz_page"] = 1 if state["timezone"] in _TIMEZONE_NEG_KEYS else 0
             state["privacy"] = bool(entry.get("privacy", False))
             state["day_page"] = 0 if state["day"] <= 20 else 1
             if state["year"] is not None and 1900 <= state["year"] <= 2027:
@@ -597,6 +682,8 @@ async def build_birthday_modify_panel(
         state["day"] = None
         state["month"] = None
         state["year"] = None
+        state["timezone"] = DEFAULT_TIMEZONE
+        state["tz_page"] = 0
         state["privacy"] = False
         state["day_page"] = 0
         state["year_page"] = 0
@@ -627,12 +714,13 @@ async def build_birthday_modify_panel(
             day_str = f"`{state['day']:02d}`" if state["day"] is not None else "*Not selected*"
             month_str = f"`{MONTH_NAMES[state['month']]}`" if state["month"] is not None else "*Not selected*"
             year_str = f"`{state['year']}`" if state["year"] is not None else "*None (Optional)*"
+            tz_str = f"`{_tz_short_label(state['timezone'])}`"
             priv_str = f"Hide from other users {EMOJI_PRIVATE}" if state["privacy"] else f"Show to other users {EMOJI_PUBLIC}"
             header_text = (
                 f"## {EMOJI_BIRTHDAY} {mode_label}\n"
-                f"Setting birthday for {target_mention}. Select **Day**, **Month**, optional **Year**, and **Privacy**, then click **Confirm**.\n\n"
+                f"Setting birthday for {target_mention}. Select **Day**, **Month**, optional **Year**, **Time Zone**, and **Privacy**, then click **Confirm**.\n\n"
                 f"**Day:** {day_str}  •  **Month:** {month_str}  •  **Year:** {year_str}\n"
-                f"**Privacy:** {priv_str}"
+                f"**Time Zone:** {tz_str}  •  **Privacy:** {priv_str}"
             )
 
         container.add_item(discord.ui.TextDisplay(header_text))
@@ -813,6 +901,49 @@ async def build_birthday_modify_panel(
         year_select.callback = on_year_select
         container.add_item(discord.ui.ActionRow(year_select))
 
+        if state["tz_page"] == 0:
+            tz_options = [
+                discord.SelectOption(label=label, value=key, default=(state["timezone"] == key))
+                for key, label, _, _ in TIMEZONE_POS_CHOICES
+            ]
+            tz_options.append(
+                discord.SelectOption(label="➡️ UTC-01:00 to UTC-11:00 (Americas / Pacific)...", value="__neg__")
+            )
+            tz_placeholder = "Select Time Zone (UTC+00:00 to UTC+14:00)..."
+        else:
+            tz_options = [
+                discord.SelectOption(label="⬅️ UTC+00:00 to UTC+14:00 (Europe / Asia / Oceania)...", value="__pos__")
+            ]
+            tz_options.extend(
+                discord.SelectOption(label=label, value=key, default=(state["timezone"] == key))
+                for key, label, _, _ in TIMEZONE_NEG_CHOICES
+            )
+            tz_placeholder = "Select Time Zone (UTC-01:00 to UTC-11:00)..."
+
+        tz_select = discord.ui.Select(
+            placeholder=tz_placeholder,
+            min_values=1,
+            max_values=1,
+            options=tz_options,
+        )
+
+        async def on_tz_select(interaction: discord.Interaction):
+            val = tz_select.values[0]
+            if val == "__neg__":
+                state["tz_page"] = 1
+                _build_layout("Showing UTC-01:00 to UTC-11:00 time zones.")
+                return await interaction.response.edit_message(view=view)
+            if val == "__pos__":
+                state["tz_page"] = 0
+                _build_layout("Showing UTC+00:00 to UTC+14:00 time zones.")
+                return await interaction.response.edit_message(view=view)
+            state["timezone"] = val
+            _build_layout("Unsaved changes — click Confirm to save.")
+            await interaction.response.edit_message(view=view)
+
+        tz_select.callback = on_tz_select
+        container.add_item(discord.ui.ActionRow(tz_select))
+
         privacy_select = discord.ui.Select(
             placeholder="Select Privacy Setting...",
             min_values=1,
@@ -866,6 +997,7 @@ async def build_birthday_modify_panel(
                 state["month"],
                 state["year"],
                 state["privacy"],
+                state["timezone"],
             )
             if not ok:
                 view._locked = False
@@ -1026,7 +1158,7 @@ async def build_test_birthday_message(user: discord.User | discord.Member) -> tu
 
 
 # ==============================================================================
-# SCHEDULER LOOP (CHECKS EVERY MINUTE IN IST)
+# SCHEDULER LOOP (CHECKS EVERY MINUTE PER USER TIME ZONE)
 # ==============================================================================
 
 @tasks.loop(minutes=1)
@@ -1035,7 +1167,7 @@ async def birthday_check_loop(client: discord.Client):
     if col is None:
         return
 
-    now_ist = await get_ist_now()
+    now_utc = await get_utc_now()
 
     timer_doc = await col.find_one({"_id": "timer"}) or {}
     channel_doc = await col.find_one({"_id": "channel"}) or {}
@@ -1072,9 +1204,10 @@ async def birthday_check_loop(client: discord.Client):
 
     bday_role = guild.get_role(role_id) if (guild and role_id) else None
 
-    # 1. Remove birthday role from anyone whose birthday is no longer today
+    # 1. Remove birthday role from anyone whose birthday is no longer today (in their timezone)
     for uid_str, data in entries.items():
-        if data.get("has_role") and not is_birthday_today(data["day"], data["month"], now_ist):
+        user_now = now_utc.astimezone(_resolve_tz(data.get("timezone")))
+        if data.get("has_role") and not is_birthday_today(data["day"], data["month"], user_now):
             if guild and bday_role:
                 try:
                     member = guild.get_member(int(uid_str)) or await guild.fetch_member(int(uid_str))
@@ -1084,19 +1217,19 @@ async def birthday_check_loop(client: discord.Client):
                     print(f"[BDAY] Could not remove birthday role from {uid_str}: {e}")
             await col.update_one({"_id": "users"}, {"$set": {f"entries.{uid_str}.has_role": False}})
 
-    # 2. Celebrate today's birthdays once the configured IST time is reached
-    if (now_ist.hour, now_ist.minute) < (target_hour, target_minute):
-        return
-
+    # 2. Celebrate each member's birthday once the configured ping time is reached in their timezone
     for uid_str, data in entries.items():
-        if not is_birthday_today(data["day"], data["month"], now_ist):
+        user_now = now_utc.astimezone(_resolve_tz(data.get("timezone")))
+        if (user_now.hour, user_now.minute) < (target_hour, target_minute):
             continue
-        if data.get("last_celebrated_year") == now_ist.year:
+        if not is_birthday_today(data["day"], data["month"], user_now):
+            continue
+        if data.get("last_celebrated_year") == user_now.year:
             continue
 
         claim_res = await col.update_one(
-            {"_id": "users", f"entries.{uid_str}.last_celebrated_year": {"$ne": now_ist.year}},
-            {"$set": {f"entries.{uid_str}.last_celebrated_year": now_ist.year}},
+            {"_id": "users", f"entries.{uid_str}.last_celebrated_year": {"$ne": user_now.year}},
+            {"$set": {f"entries.{uid_str}.last_celebrated_year": user_now.year}},
         )
         if claim_res.modified_count == 0:
             continue
@@ -1115,7 +1248,7 @@ async def birthday_check_loop(client: discord.Client):
             template,
             mention,
             birth_year,
-            now_ist.year,
+            user_now.year,
             username=member.display_name if member else mention,
             server_name=guild.name if guild else "the server",
             day=data["day"],
