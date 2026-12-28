@@ -417,7 +417,7 @@ async def build_birthday_calendar(guild: discord.Guild, within_days: int = 30) -
         if next_bday < today_floor:
             next_bday = _effective_date(day, month, now_ist.year + 1)
         next_ts = int(next_bday.timestamp())
-        lines.append(f"• {who} — <t:{next_ts}:D> <t:{next_ts}:R>")
+        lines.append(f"• {who}: <t:{next_ts}:D> <t:{next_ts}:R>")
 
     embed.description = "\n".join(lines)
     if len(upcoming) > 25:
@@ -915,7 +915,7 @@ async def build_birthday_modify_panel(
                 discord.SelectOption(
                     label="Show to other users",
                     value="show",
-                    description="Visible on public commands like /birthday_calendar",
+                    description="Visible on public commands like /calendar",
                     emoji="👁️",
                     default=(not state["privacy"]),
                 ),

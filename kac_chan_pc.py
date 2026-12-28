@@ -278,7 +278,7 @@ async def birthday_remove(interaction: discord.Interaction, users: discord.Membe
         await interaction.response.send_message(result, ephemeral=True)
 
 
-@client.tree.command(name="birthday_calendar", description="View upcoming server birthdays (birth years stay hidden)")
+@client.tree.command(name="calendar", description="View upcoming server birthdays (birth years stay hidden)")
 @app_commands.guild_only()
 @app_commands.describe(days="How many days ahead to show (1-365, default 30)")
 async def birthday_calendar(interaction: discord.Interaction, days: app_commands.Range[int, 1, 365] = 30):
@@ -885,7 +885,7 @@ async def help_cmd(interaction: discord.Interaction):
 
             "# 🎂 Birthdays\n"
             "### User Commands\n"
-            "`/birthday`, `/birthday_modify`, `/birthday_remove`, `/birthday_calendar`\n"
+            "`/birthday`, `/birthday_modify`, `/birthday_remove`, `/calendar`\n"
             "### Admin Commands\n"
             "`/birthday_set`, `/birthday_add_message`, `/birthday_messages`, `/birthday_remove_message`, `/birthday_test`\n\n"
 
@@ -920,7 +920,7 @@ async def help_cmd(interaction: discord.Interaction):
             "*Use the posted role dropdown/buttons & remove button*\n\n"
 
             "# 🎂 Birthdays\n"
-            "`/birthday`, `/birthday_modify`, `/birthday_remove`, `/birthday_calendar`\n\n"
+            "`/birthday`, `/birthday_modify`, `/birthday_remove`, `/calendar`\n\n"
 
             "# 📈 Leveling & XP\n"
             "`/level`, `/leaderboard`\n\n"
