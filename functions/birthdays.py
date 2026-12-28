@@ -490,7 +490,7 @@ async def save_birthday_config(channel_ids: list[int], role_id: int | None, hour
 
 
 async def build_birthday_config_panel() -> tuple[bool, tuple[discord.Embed, discord.ui.View] | str]:
-    """Build an ephemeral interactive setup panel for birthday channels, role, and daily ping time."""
+    """Build an ephemeral interactive setup panel for birthday channels, role, and ping time."""
     col = _get_collection()
     if col is None:
         return False, "Database is not connected."
@@ -518,12 +518,12 @@ async def build_birthday_config_panel() -> tuple[bool, tuple[discord.Embed, disc
         time_text = f"`{_format_hour_12h(state['hour'])}` (`{state['hour']:02d}:00 IST`)"
         embed = discord.Embed(
             title="🎂 Birthday Settings",
-            description="Choose the announcement channel(s), birthday role, and daily ping time below, then click **Confirm** to save.",
+            description="Choose the announcement channel(s), birthday role, and ping time below, then click **Confirm** to save.",
             color=color,
         )
         embed.add_field(name="Announcement Channel(s)", value=ch_text, inline=False)
         embed.add_field(name="Birthday Role (1 max)", value=role_text, inline=True)
-        embed.add_field(name="Daily Ping Time (IST)", value=time_text, inline=True)
+        embed.add_field(name="Ping Time (IST)", value=time_text, inline=True)
         if status_note:
             embed.set_footer(text=status_note)
         return embed
@@ -586,7 +586,7 @@ async def build_birthday_config_panel() -> tuple[bool, tuple[discord.Embed, disc
         for h in range(24)
     ]
     time_select = discord.ui.Select(
-        placeholder="Select daily birthday ping time (IST)...",
+        placeholder="Select birthday ping time (IST)...",
         min_values=1,
         max_values=1,
         options=time_options,

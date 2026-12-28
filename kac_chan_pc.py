@@ -341,7 +341,7 @@ async def birthday_list(interaction: discord.Interaction):
     await interaction.response.send_message(reply, ephemeral=True)
 
 
-@client.tree.command(name="birthday_set", description="Configure birthday announcement channels, role, and daily ping time")
+@client.tree.command(name="birthday_set", description="Configure birthday announcement channels, role, and ping time")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
 async def birthday_set(interaction: discord.Interaction):
