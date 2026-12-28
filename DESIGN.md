@@ -86,7 +86,7 @@ Feature-specific emojis (such as custom emojis on Anniversary Role buttons and `
 - **Pagination** (`/leaderboard`): `◀ Previous` (Secondary), disabled `Page X / Y` indicator (Secondary), `Next ▶` (Secondary), updating the existing message in place.
 
 ### Confirmations
-- Require confirmation (`Exit` [Red] + `Confirm` [Green]) for consequential or destructive actions: posting public role menus (`/basic post`, `/anniversary post`), removing birthdays (`/birthday remove`), modifying role lists (`/basic modify`, `/anniversary modify`), and saving multi-field config panels (`/bday set`, `/birthday modify`).
+- Require confirmation (`Exit` [Red] + `Confirm` [Green]) for consequential or destructive actions: posting public role menus (`/basic roles post`, `/anniversary roles post`), removing birthdays (`/birthday remove`), modifying role lists (`/basic roles modify`, `/anniversary roles modify`), and saving multi-field config panels (`/bday set`, `/birthday modify`).
 - Do not add unnecessary confirmations for routine read-only or simple single-step operations.
 
 ---
@@ -106,5 +106,5 @@ Feature-specific emojis (such as custom emojis on Anniversary Role buttons and `
 ## 7. Documented Exceptions to Components V2
 
 1. **`/say`**: Intentionally sends raw plain text (`channel.send(message)`) so admins can speak naturally as KAC Chan without card chrome.
-2. **Discord Modals** (`discord.ui.Modal`): Native Discord popup form response required for free-text inputs (`/basic set`, `/anniversary set`, and the `Enter Description` modal inside `/basic modify` / `/anniversary modify`).
+2. **Discord Modals** (`discord.ui.Modal`): Native Discord popup form response required for free-text inputs (`/basic roles set`, `/anniversary roles set`, and the `Enter Description` modal inside `/basic roles modify` / `/anniversary roles modify`).
 3. **Rank Cards (`/rank`, `/rankcard set`, `/rankcard bg`, `/rankcard reset` in `functions/rank_card.py`)**: Intentionally left untouched per user instruction; may be migrated to Components V2 (`Container` + `MediaGallery`) in a future pass.
