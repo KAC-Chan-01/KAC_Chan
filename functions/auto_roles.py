@@ -787,7 +787,7 @@ async def handle_anniv_role_button(interaction: discord.Interaction, target_role
 
     if already_has and not other_roles:
         return await interaction.followup.send(
-            view=v2_info(f"You already have {target_role.mention}. Click the {ANNIV_REMOVE_EMOJI} button below to remove it."),
+            view=v2_info(f"You already have {target_role.mention}. Click the remove role button above to remove it."),
             ephemeral=True,
         )
     if other_roles:
