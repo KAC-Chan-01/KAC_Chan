@@ -522,7 +522,24 @@ async def send_role_post_preview(
 
     embeds = [main_embed]
     extra_info = ""
-    if collection_name == "anniv_roles":
+    if collection_name == "basic_roles":
+        option_lines = []
+        for idx, item in enumerate(roles_list[:MAX_DROPDOWN_OPTIONS], start=1):
+            emoji_prefix = f"{item['emoji']} " if item.get("emoji") else ""
+            role_id = item.get("role_id")
+            desc = (item.get("description") or "").strip()
+            line = f"`{idx}.` {emoji_prefix}<@&{role_id}>"
+            if desc:
+                line += f" — {desc}"
+            option_lines.append(line)
+        embeds.append(
+            discord.Embed(
+                title=f"Dropdown Options ({len(option_lines)})",
+                description="\n".join(option_lines),
+                color=embed_color,
+            )
+        )
+    elif collection_name == "anniv_roles":
         count = min(len(roles_list), MAX_DROPDOWN_OPTIONS)
         cols = _square_grid_cols(count)
         rows = math.ceil(count / cols)
