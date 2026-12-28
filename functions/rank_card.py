@@ -536,7 +536,7 @@ async def generate_rank_card_file(member: discord.Member, view: str = "all") -> 
     bday_doc = await db["birthday"].find_one({"_id": "users"})
     if bday_doc:
         entry = bday_doc.get("entries", {}).get(str(member.id))
-        if entry:
+        if entry and not entry.get("privacy", False):
             mo = int(entry.get("month", 0))
             dy = int(entry.get("day", 0))
             if 1 <= mo <= 12 and 1 <= dy <= 31:

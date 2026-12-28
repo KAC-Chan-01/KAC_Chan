@@ -123,6 +123,18 @@ async def ensure_birthday_sections() -> bool:
             await col.insert_one(default_doc.copy())
             created.append(section_id)
 
+    # Backfill 'privacy': False on any existing user entries that don't have it yet
+    users_doc = await col.find_one({"_id": "users"}) or {}
+    entries = users_doc.get("entries", {})
+    backfill = {
+        f"entries.{uid}.privacy": False
+        for uid, data in entries.items()
+        if isinstance(data, dict) and "privacy" not in data
+    }
+    if backfill:
+        await col.update_one({"_id": "users"}, {"$set": backfill})
+        print(f"[BDAY] Backfilled 'privacy: False' on {len(backfill)} existing user(s).")
+
     if created:
         print(f"[BDAY] Created missing birthday DB sub-sections: {', '.join(created)}")
     else:
@@ -219,7 +231,13 @@ def format_birthday_message(
 # ADMIN & MEMBER CRUD FUNCTIONS
 # ==============================================================================
 
-async def add_user_birthday(user_id: int, day: int, month: int, year: int | None = None) -> tuple[bool, str]:
+async def add_user_birthday(
+    user_id: int,
+    day: int,
+    month: int,
+    year: int | None = None,
+    privacy: bool | None = None,
+) -> tuple[bool, str]:
     col = _get_collection()
     if col is None:
         return False, "Database is not connected."
@@ -232,18 +250,21 @@ async def add_user_birthday(user_id: int, day: int, month: int, year: int | None
     await ensure_birthday_sections()
     users_doc = await col.find_one({"_id": "users"}) or {}
     prev = users_doc.get("entries", {}).get(str(user_id), {})
+    resolved_privacy = bool(prev.get("privacy", False)) if privacy is None else bool(privacy)
 
     entry = {
         "day": day,
         "month": month,
         "year": year,
+        "privacy": resolved_privacy,
         "last_celebrated_year": prev.get("last_celebrated_year") if (prev.get("day") == day and prev.get("month") == month) else None,
         "has_role": bool(prev.get("has_role", False)),
     }
     await col.update_one({"_id": "users"}, {"$set": {f"entries.{user_id}": entry}})
 
     date_text = f"{day:02d}/{month:02d}/{year}" if year else f"{day:02d}/{month:02d}"
-    return True, f"Saved birthday `{date_text}` for <@{user_id}>."
+    privacy_note = " (🔒 private — hidden from public user commands)" if resolved_privacy else ""
+    return True, f"Saved birthday `{date_text}` for <@{user_id}>.{privacy_note}"
 
 
 async def remove_user_birthday(user_id: int) -> tuple[bool, str]:
@@ -262,7 +283,55 @@ async def remove_user_birthday(user_id: int) -> tuple[bool, str]:
     return True, f"Removed birthday for <@{user_id}>."
 
 
-async def list_birthdays() -> tuple[bool, str]:
+async def set_user_birthday_privacy(user_id: int, privacy: bool) -> tuple[bool, str]:
+    col = _get_collection()
+    if col is None:
+        return False, "Database is not connected."
+
+    await ensure_birthday_sections()
+    users_doc = await col.find_one({"_id": "users"}) or {}
+    entries = users_doc.get("entries", {})
+
+    if str(user_id) not in entries:
+        return False, "You don't have a saved birthday yet. Provide `day` and `month` to save it first."
+
+    resolved_privacy = bool(privacy)
+    await col.update_one({"_id": "users"}, {"$set": {f"entries.{user_id}.privacy": resolved_privacy}})
+    status = "Private 🔒 (hidden from public user commands)" if resolved_privacy else "Public (visible to members)"
+    return True, f"Updated your birthday privacy to **{status}**."
+
+
+async def get_user_birthday(target_user_id: int, requester_id: int, is_admin: bool = False) -> tuple[bool, str]:
+    col = _get_collection()
+    if col is None:
+        return False, "Database is not connected."
+
+    await ensure_birthday_sections()
+    users_doc = await col.find_one({"_id": "users"}) or {}
+    entry = users_doc.get("entries", {}).get(str(target_user_id))
+
+    if not entry:
+        return False, f"No birthday saved for <@{target_user_id}>."
+
+    is_private = bool(entry.get("privacy", False))
+    if is_private and not is_admin and target_user_id != requester_id:
+        return False, f"<@{target_user_id}>'s birthday is set to private."
+
+    day, month, year = int(entry["day"]), int(entry["month"]), entry.get("year")
+    now_ist = await get_ist_now()
+    away = days_until_birthday(day, month, now_ist)
+    away_text = "Today! 🎉" if away == 0 else ("Tomorrow!" if away == 1 else f"in {away} days")
+
+    if is_admin or target_user_id == requester_id:
+        date_str = f"{day:02d}/{month:02d}/{year}" if year else f"{day:02d}/{month:02d}"
+        priv_str = "Private 🔒" if is_private else "Public"
+        return True, f"🎂 <@{target_user_id}>'s birthday: `{date_str}` ({away_text}) • Privacy: **{priv_str}**"
+
+    date_str = f"{calendar.month_name[month]} {day}"
+    return True, f"🎂 <@{target_user_id}>'s birthday: **{date_str}** ({away_text})"
+
+
+async def list_birthdays(is_admin: bool = False) -> tuple[bool, str]:
     col = _get_collection()
     if col is None:
         return False, "Database is not connected."
@@ -273,6 +342,11 @@ async def list_birthdays() -> tuple[bool, str]:
 
     if not entries:
         return True, "No birthdays saved yet."
+
+    if not is_admin:
+        entries = {uid: data for uid, data in entries.items() if not data.get("privacy", False)}
+        if not entries:
+            return True, "No public birthdays saved yet."
 
     now_ist = await get_ist_now()
     today_ord = (now_ist.month, now_ist.day)
@@ -287,8 +361,13 @@ async def list_birthdays() -> tuple[bool, str]:
     lines = []
     for uid, data in sorted_items:
         day, month, year = data["day"], data["month"], data.get("year")
-        date_str = f"{day:02d}/{month:02d}/{year}" if year else f"{day:02d}/{month:02d}"
-        lines.append(f"• <@{uid}> — `{date_str}`")
+        if is_admin:
+            date_str = f"{day:02d}/{month:02d}/{year}" if year else f"{day:02d}/{month:02d}"
+            priv_tag = " 🔒" if data.get("privacy", False) else ""
+            lines.append(f"• <@{uid}> — `{date_str}`{priv_tag}")
+        else:
+            date_str = f"{day:02d}/{month:02d}"
+            lines.append(f"• <@{uid}> — `{date_str}`")
 
     return True, "**Saved Birthdays (upcoming first):**\n" + "\n".join(lines)
 
@@ -308,6 +387,8 @@ async def build_birthday_calendar(guild: discord.Guild, within_days: int = 30) -
 
     upcoming = []
     for uid_str, data in entries.items():
+        if data.get("privacy", False):
+            continue
         day, month = int(data["day"]), int(data["month"])
         away = days_until_birthday(day, month, now_ist)
         if away <= within_days:
