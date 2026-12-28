@@ -1,3 +1,4 @@
+import math
 import re
 
 import discord
@@ -221,80 +222,98 @@ async def remove_menu_role(collection_name: str, role: discord.Role) -> tuple[bo
     return True, f"Removed {role.mention} from **{MENU_SETTINGS[collection_name]['title']}** ({len(new_list)} remaining)."
 
 
-async def view_role_menu(collection_name: str, guild: discord.Guild) -> tuple[bool, list[discord.Embed] | str]:
-    """Build a full preview (exact embed + config/roles summary) before posting."""
+async def send_role_post_preview(
+    client: discord.Client,
+    interaction: discord.Interaction,
+    collection_name: str,
+) -> None:
+    """Show the final embed preview in ephemeral mode with Don't Post (red) and Post (green) buttons."""
     col = _get_collection(collection_name)
     if col is None:
-        return False, "Database is not connected."
+        return await interaction.followup.send("Database is not connected.", ephemeral=True)
 
     await ensure_role_sections()
     config_doc = await col.find_one({"_id": "config"}) or {}
     roles_doc = await col.find_one({"_id": "roles"}) or {}
 
-    meta = MENU_SETTINGS[collection_name]
     channel_id = config_doc.get("channel_id")
-    color_hex = config_doc.get("color") or meta["default_color"]
-    embed_color = parse_hex_color(color_hex, meta["default_color"])
     message_text = (config_doc.get("message") or "").strip()
     roles_list = roles_doc.get("list", [])
+    cmd_prefix = "basic_role" if collection_name == "basic_roles" else "anniv_role"
 
-    # 1. Exact live embed preview (full 4,096-char description)
-    preview_embed = discord.Embed(
-        description=message_text or "*Embed message not set yet.*",
-        color=embed_color,
-    )
+    if not channel_id or not message_text:
+        return await interaction.followup.send(
+            f"Run `/{cmd_prefix}_set` first to set the channel and embed message.",
+            ephemeral=True,
+        )
+    if not roles_list:
+        return await interaction.followup.send(
+            f"Add at least one role with `/{cmd_prefix}_add` before posting.",
+            ephemeral=True,
+        )
+
+    guild = interaction.guild
+    meta = MENU_SETTINGS[collection_name]
+    embed_color = parse_hex_color(config_doc.get("color"), meta["default_color"])
+
+    main_embed = discord.Embed(description=message_text, color=embed_color)
     if guild.icon:
-        preview_embed.set_footer(text=guild.name, icon_url=guild.icon.url)
+        main_embed.set_footer(text=guild.name, icon_url=guild.icon.url)
     else:
-        preview_embed.set_footer(text=guild.name)
+        main_embed.set_footer(text=guild.name)
 
-    # 2. Config & roles summary embed
-    summary_embed = discord.Embed(
-        title=f"{meta['title']} — Config & Saved Roles",
-        color=embed_color,
+    embeds = [main_embed]
+    extra_info = ""
+    if collection_name == "anniv_roles":
+        count = min(len(roles_list), MAX_DROPDOWN_OPTIONS)
+        cols = _square_grid_cols(count)
+        rows = math.ceil(count / cols)
+        extra_info = f" • Button grid: `{rows}×{cols}`"
+        embeds.append(
+            discord.Embed(
+                description=(
+                    "# ✦ Remove your Role.\n"
+                    "-# Click the 🚫 button below to remove all your anniversary roles. "
+                    "You can reassign yourself a role at any time."
+                ),
+                color=embed_color,
+            )
+        )
+
+    admin_user_id = interaction.user.id
+    view = discord.ui.View(timeout=180)
+
+    dont_post_btn = discord.ui.Button(label="Don't Post", style=discord.ButtonStyle.danger, row=0)
+    post_btn = discord.ui.Button(label="Post", style=discord.ButtonStyle.success, row=0)
+
+    async def on_dont_post(btn_interaction: discord.Interaction):
+        if btn_interaction.user.id != admin_user_id:
+            return await btn_interaction.response.send_message(
+                "Only the admin who opened this preview can cancel it.",
+                ephemeral=True,
+            )
+        await btn_interaction.response.edit_message(content="Cancelled — nothing was posted.", embeds=[], view=None)
+
+    async def on_post(btn_interaction: discord.Interaction):
+        if btn_interaction.user.id != admin_user_id or not btn_interaction.user.guild_permissions.administrator:
+            return await btn_interaction.response.send_message(
+                "Only the admin who opened this preview can post it.",
+                ephemeral=True,
+            )
+        await btn_interaction.response.defer(ephemeral=True)
+        _, reply = await post_role_menu(client, btn_interaction.guild, collection_name)
+        await btn_interaction.edit_original_response(content=reply, embeds=[], view=None)
+
+    dont_post_btn.callback = on_dont_post
+    post_btn.callback = on_post
+    view.add_item(dont_post_btn)
+    view.add_item(post_btn)
+
+    header = (
+        f"**Preview — {meta['title']}** → <#{channel_id}> "
+        f"({len(roles_list)} role(s){extra_info})"
     )
-    menu_state = derive_role_menu_state(config_doc, roles_list)
-    state_labels = {
-        RoleMenuState.UNCONFIGURED: "⚪ Unconfigured (run _set)",
-        RoleMenuState.NEEDS_ROLES: "🟡 Needs roles (run _add)",
-        RoleMenuState.READY: "🔵 Ready to post (run _post)",
-        RoleMenuState.PUBLISHED: "🟢 Published",
-    }
-    channel_str = f"<#{channel_id}>" if channel_id else "*Not set*"
-    mode_str = "Multi-select dropdown" if meta["multi"] else "Single-select dropdown + 🚫 Remove embed"
-    summary_embed.add_field(name="Status", value=state_labels[menu_state], inline=False)
-    summary_embed.add_field(name="Channel", value=channel_str, inline=True)
-    summary_embed.add_field(name="Color", value=f"`{color_hex}`", inline=True)
-    summary_embed.add_field(name="Mode", value=mode_str, inline=True)
-
-    embeds = [preview_embed, summary_embed]
-
-    if roles_list:
-        role_lines = []
-        for idx, item in enumerate(roles_list, start=1):
-            emoji_prefix = f"{item['emoji']} " if item.get("emoji") else ""
-            desc = item.get("description") or "*No description*"
-            role_lines.append(f"`{idx}.` {emoji_prefix}<@&{item['role_id']}> — {desc}")
-
-        # First 5 roles go into the summary embed; every next 5 get a clean continuation embed
-        first_chunk = role_lines[:5]
-        summary_embed.add_field(
-            name=f"Roles ({len(roles_list)}/{MAX_DROPDOWN_OPTIONS})",
-            value="\n".join(first_chunk),
-            inline=False,
-        )
-
-        for start in range(5, len(role_lines), 5):
-            chunk = role_lines[start : start + 5]
-            embeds.append(discord.Embed(description="\n".join(chunk), color=embed_color))
-    else:
-        summary_embed.add_field(
-            name=f"Roles (0/{MAX_DROPDOWN_OPTIONS})",
-            value="*No roles added yet*",
-            inline=False,
-        )
-
-    return True, embeds
+    await interaction.followup.send(header, embeds=embeds, view=view, ephemeral=True)
 
 
 # ==============================================================================
@@ -383,6 +402,130 @@ def _build_dropdown_view(collection_name: str, roles_list: list[dict]) -> discor
     return view
 
 
+def _square_grid_cols(count: int) -> int:
+    """Return columns per row for the nearest square formation (up to 5x5 = 25 buttons)."""
+    if count <= 1:
+        return 1
+    return min(5, math.ceil(math.sqrt(count)))
+
+
+async def handle_anniv_role_button(interaction: discord.Interaction, target_role_id: int):
+    """Assign the clicked anniversary role (1 max), removing any other anniversary role."""
+    await interaction.response.defer(ephemeral=True)
+    col = _get_collection("anniv_roles")
+    if col is None:
+        return await interaction.followup.send("Database is currently unavailable.", ephemeral=True)
+
+    roles_doc = await col.find_one({"_id": "roles"}) or {}
+    anniv_role_ids = [item["role_id"] for item in roles_doc.get("list", []) if "role_id" in item]
+
+    target_role = interaction.guild.get_role(target_role_id) if interaction.guild else None
+    if target_role is None:
+        return await interaction.followup.send("That role no longer exists in this server.", ephemeral=True)
+
+    other_roles = [
+        r for r in interaction.user.roles
+        if r.id in anniv_role_ids and r.id != target_role_id
+    ]
+    already_has = target_role in interaction.user.roles
+
+    try:
+        if other_roles:
+            await interaction.user.remove_roles(*other_roles, reason="Auto-role (anniv_roles switch)")
+        if not already_has:
+            await interaction.user.add_roles(target_role, reason="Auto-role (anniv_roles)")
+    except discord.Forbidden:
+        return await interaction.followup.send(
+            "I don't have permission to manage one of those roles (make sure my role is above them).",
+            ephemeral=True,
+        )
+
+    if already_has and not other_roles:
+        return await interaction.followup.send(
+            f"You already have {target_role.mention}. Click the {ANNIV_REMOVE_EMOJI} button below to remove it.",
+            ephemeral=True,
+        )
+    if other_roles:
+        removed_str = ", ".join(r.mention for r in other_roles)
+        return await interaction.followup.send(
+            f"Switched to {target_role.mention} (removed {removed_str}).",
+            ephemeral=True,
+        )
+    await interaction.followup.send(f"Added: {target_role.mention}", ephemeral=True)
+
+
+async def handle_anniv_remove_button(interaction: discord.Interaction):
+    """Remove all anniversary roles when a member clicks the 🚫 button."""
+    await interaction.response.defer(ephemeral=True)
+    col = _get_collection("anniv_roles")
+    if col is None:
+        return await interaction.followup.send("Database is currently unavailable.", ephemeral=True)
+
+    roles_doc = await col.find_one({"_id": "roles"}) or {}
+    anniv_role_ids = {item["role_id"] for item in roles_doc.get("list", []) if "role_id" in item}
+    roles_to_remove = [r for r in interaction.user.roles if r.id in anniv_role_ids]
+
+    if not roles_to_remove:
+        return await interaction.followup.send("You don't have any anniversary roles to remove.", ephemeral=True)
+
+    try:
+        await interaction.user.remove_roles(*roles_to_remove, reason="Anniversary role removal via 🚫 button")
+    except discord.Forbidden:
+        return await interaction.followup.send(
+            "I don't have permission to remove one of those roles (make sure my role is above them).",
+            ephemeral=True,
+        )
+
+    removed_str = ", ".join(r.mention for r in roles_to_remove)
+    await interaction.followup.send(f"Removed: {removed_str}", ephemeral=True)
+
+
+def _build_anniv_buttons_view(roles_list: list[dict]) -> discord.ui.View:
+    """Arrange anniversary role buttons in the nearest square formation (up to 5x5)."""
+    view = discord.ui.View(timeout=None)
+    items = roles_list[:MAX_DROPDOWN_OPTIONS]
+    cols = _square_grid_cols(len(items))
+
+    for idx, item in enumerate(items):
+        role_id = int(item["role_id"])
+        btn_kwargs = {
+            "label": item["label"][:80],
+            "style": discord.ButtonStyle.secondary,
+            "custom_id": f"anniv_role_btn:{role_id}",
+            "row": idx // cols,
+        }
+        if item.get("emoji"):
+            btn_kwargs["emoji"] = item["emoji"]
+
+        btn = discord.ui.Button(**btn_kwargs)
+
+        async def callback(interaction: discord.Interaction, rid=role_id):
+            await handle_anniv_role_button(interaction, rid)
+
+        btn.callback = callback
+        view.add_item(btn)
+
+    return view
+
+
+def _build_anniv_remove_view() -> discord.ui.View:
+    """Single persistent 🚫 button under the Remove your Role embed."""
+    view = discord.ui.View(timeout=None)
+    btn = discord.ui.Button(
+        label="Remove Role",
+        emoji=ANNIV_REMOVE_EMOJI,
+        style=discord.ButtonStyle.danger,
+        custom_id="anniv_role_remove_all",
+    )
+
+    async def callback(interaction: discord.Interaction):
+        await handle_anniv_remove_button(interaction)
+
+    btn.callback = callback
+    view.add_item(btn)
+    return view
+
+
 async def post_role_menu(
     client: discord.Client,
     guild: discord.Guild,
@@ -420,85 +563,57 @@ async def post_role_menu(
         embed.set_footer(text=guild.name)
 
     try:
-        view = _build_dropdown_view(collection_name, roles_list)
+        if collection_name == "anniv_roles":
+            view = _build_anniv_buttons_view(roles_list)
+        else:
+            view = _build_dropdown_view(collection_name, roles_list)
         sent_msg = await channel.send(embed=embed, view=view)
     except Exception as e:
         return False, f"Failed to post menu (check your emojis or channel permissions): {e}"
 
     update_fields = {"message_id": sent_msg.id}
 
-    # Anniversary roles also posts a second embed with a 🚫 reaction to remove all anniversary roles
+    # Anniversary roles also posts a second embed with a 🚫 button to remove all anniversary roles
     if collection_name == "anniv_roles":
         remove_embed = discord.Embed(
             description=(
                 "# ✦ Remove your Role.\n"
-                "-# React with 🚫 below to remove all your anniversary roles. "
+                "-# Click the 🚫 button below to remove all your anniversary roles. "
                 "You can reassign yourself a role at any time."
             ),
             color=embed_color,
         )
+        remove_view = _build_anniv_remove_view()
         try:
-            remove_msg = await channel.send(embed=remove_embed)
-            await remove_msg.add_reaction(ANNIV_REMOVE_EMOJI)
+            remove_msg = await channel.send(embed=remove_embed, view=remove_view)
             update_fields["remove_message_id"] = remove_msg.id
+            client.add_view(remove_view)
         except Exception as e:
-            return False, f"Posted dropdown, but failed to post the 🚫 remove embed: {e}"
+            return False, f"Posted role buttons, but failed to post the 🚫 remove embed: {e}"
 
     await col.update_one({"_id": "config"}, {"$set": update_fields})
     client.add_view(view)
     return True, f"Posted **{meta['title']}** menu in {channel.mention}."
 
 
-async def handle_anniv_remove_reaction(client: discord.Client, payload: discord.RawReactionActionEvent):
-    """Remove all anniversary roles when a member reacts with 🚫 on the remove embed."""
-    if client.user is None or payload.user_id == client.user.id:
-        return
-    if str(payload.emoji) != ANNIV_REMOVE_EMOJI:
-        return
-
-    col = _get_collection("anniv_roles")
-    if col is None:
-        return
-
-    config_doc = await col.find_one({"_id": "config"}) or {}
-    if config_doc.get("remove_message_id") != payload.message_id:
-        return
-
-    guild = client.get_guild(payload.guild_id) if payload.guild_id else None
-    if guild is None:
-        return
-
-    try:
-        member = payload.member or guild.get_member(payload.user_id) or await guild.fetch_member(payload.user_id)
-    except Exception:
-        return
-
-    roles_doc = await col.find_one({"_id": "roles"}) or {}
-    anniv_role_ids = {item["role_id"] for item in roles_doc.get("list", []) if "role_id" in item}
-    roles_to_remove = [r for r in member.roles if r.id in anniv_role_ids]
-
-    if roles_to_remove:
-        try:
-            await member.remove_roles(*roles_to_remove, reason="Anniversary role removal via 🚫 reaction")
-        except discord.Forbidden:
-            print("[ROLES] Missing permission to remove anniversary role via 🚫 reaction.")
-
-    # Remove the user's 🚫 reaction so they can click it again later
-    try:
-        channel = client.get_channel(payload.channel_id) or await client.fetch_channel(payload.channel_id)
-        msg = await channel.fetch_message(payload.message_id)
-        await msg.remove_reaction(ANNIV_REMOVE_EMOJI, member)
-    except Exception:
-        pass
-
-
 async def register_role_views(client: discord.Client):
-    """Register persistent dropdown views on startup using the latest roles in MongoDB."""
+    """Register persistent role views on startup using the latest roles in MongoDB."""
     db = get_db()
-    for col_name in MENU_SETTINGS:
-        roles_list = []
-        if db is not None:
-            roles_doc = await db[col_name].find_one({"_id": "roles"})
-            if roles_doc:
-                roles_list = roles_doc.get("list", [])
-        client.add_view(_build_dropdown_view(col_name, roles_list))
+
+    # Basic Roles: persistent multi-select dropdown
+    basic_roles = []
+    if db is not None:
+        doc = await db["basic_roles"].find_one({"_id": "roles"})
+        if doc:
+            basic_roles = doc.get("list", [])
+    client.add_view(_build_dropdown_view("basic_roles", basic_roles))
+
+    # Anniversary Roles: persistent square-grid buttons + 🚫 remove button
+    anniv_roles = []
+    if db is not None:
+        doc = await db["anniv_roles"].find_one({"_id": "roles"})
+        if doc:
+            anniv_roles = doc.get("list", [])
+    if anniv_roles:
+        client.add_view(_build_anniv_buttons_view(anniv_roles))
+    client.add_view(_build_anniv_remove_view())
