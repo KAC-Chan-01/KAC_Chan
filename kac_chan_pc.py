@@ -260,8 +260,21 @@ client.tree.add_command(role_group)
 
 
 # 5. Birthdays (Member Self-Service + Admin)
-@client.tree.command(name="birthday", description="Check your own or a member's birthday")
-@app_commands.guild_only()
+birthday_group = app_commands.Group(
+    name="birthday",
+    description="View, modify, or remove your birthday",
+    guild_only=True,
+)
+bday_admin_group = app_commands.Group(
+    name="bday-admin",
+    description="Configure server birthday announcements and messages",
+    guild_only=True,
+    default_permissions=discord.Permissions(administrator=True),
+)
+bday_admin_message_group = app_commands.Group(name="message", description="Manage random birthday messages")
+
+
+@birthday_group.command(name="view", description="Check your own or a member's birthday")
 @app_commands.describe(user="Member to check (leave empty for yourself; admins see private birthdays too)")
 async def birthday_self(interaction: discord.Interaction, user: discord.Member | None = None):
     is_admin = isinstance(interaction.user, discord.Member) and interaction.user.guild_permissions.administrator
@@ -270,8 +283,7 @@ async def birthday_self(interaction: discord.Interaction, user: discord.Member |
     await interaction.response.send_message(view=view, ephemeral=True)
 
 
-@client.tree.command(name="birthday-modify", description="Add or modify your birthday and privacy setting")
-@app_commands.guild_only()
+@birthday_group.command(name="modify", description="Add or modify your birthday, timezone, and privacy setting")
 async def birthday_modify(interaction: discord.Interaction):
     is_admin = isinstance(interaction.user, discord.Member) and interaction.user.guild_permissions.administrator
     ok, result = await build_birthday_modify_panel(interaction.user.id, is_admin=is_admin)
@@ -283,8 +295,7 @@ async def birthday_modify(interaction: discord.Interaction):
         await interaction.response.send_message(view=v2_error(result), ephemeral=True)
 
 
-@client.tree.command(name="birthday-remove", description="Remove your saved birthday (admins can also remove another member's)")
-@app_commands.guild_only()
+@birthday_group.command(name="remove", description="Remove your saved birthday (admins can also remove another member's)")
 @app_commands.describe(users="Optional member to remove (admins only; non-admins always remove their own)")
 async def birthday_remove(interaction: discord.Interaction, users: discord.Member | None = None):
     is_admin = isinstance(interaction.user, discord.Member) and interaction.user.guild_permissions.administrator
@@ -305,6 +316,9 @@ async def birthday_remove(interaction: discord.Interaction, users: discord.Membe
         await interaction.response.send_message(view=v2_error(result), ephemeral=True)
 
 
+client.tree.add_command(birthday_group)
+
+
 @client.tree.command(name="calendar", description="View upcoming server birthdays (birth years stay hidden)")
 @app_commands.guild_only()
 @app_commands.describe(days="How many days ahead to show (1-365, default 30)")
@@ -316,9 +330,7 @@ async def birthday_calendar(interaction: discord.Interaction, days: app_commands
         await interaction.response.send_message(view=v2_error(result), ephemeral=True)
 
 
-@client.tree.command(name="birthday-set", description="Configure birthday announcement channel, role, and ping time")
-@app_commands.guild_only()
-@app_commands.default_permissions(administrator=True)
+@bday_admin_group.command(name="set", description="Configure birthday announcement channel, role, and ping time")
 async def birthday_set(interaction: discord.Interaction):
     if not interaction.user.guild_permissions.administrator:
         return await _deny_admin(interaction)
@@ -331,9 +343,7 @@ async def birthday_set(interaction: discord.Interaction):
         await interaction.response.send_message(view=v2_error(result), ephemeral=True)
 
 
-@client.tree.command(name="birthday-add-message", description="Add a birthday message to the random pool")
-@app_commands.guild_only()
-@app_commands.default_permissions(administrator=True)
+@bday_admin_message_group.command(name="add", description="Add a birthday message to the random pool")
 @app_commands.describe(message="Message text (supports {user} and optional {age} placeholders)")
 async def birthday_add_message(interaction: discord.Interaction, message: str):
     if not interaction.user.guild_permissions.administrator:
@@ -342,9 +352,7 @@ async def birthday_add_message(interaction: discord.Interaction, message: str):
     await interaction.response.send_message(view=v2_result(ok, reply), ephemeral=True)
 
 
-@client.tree.command(name="birthday-messages", description="View all saved birthday messages")
-@app_commands.guild_only()
-@app_commands.default_permissions(administrator=True)
+@bday_admin_message_group.command(name="list", description="View all saved birthday messages")
 async def birthday_messages(interaction: discord.Interaction):
     if not interaction.user.guild_permissions.administrator:
         return await _deny_admin(interaction)
@@ -353,10 +361,8 @@ async def birthday_messages(interaction: discord.Interaction):
     await interaction.response.send_message(view=view, ephemeral=True)
 
 
-@client.tree.command(name="birthday-remove-message", description="Remove a saved birthday message by its number")
-@app_commands.guild_only()
-@app_commands.default_permissions(administrator=True)
-@app_commands.describe(number="Message number from /birthday-messages")
+@bday_admin_message_group.command(name="remove", description="Remove a saved birthday message by its number")
+@app_commands.describe(number="Message number from /bday-admin message list")
 async def birthday_remove_message(interaction: discord.Interaction, number: int):
     if not interaction.user.guild_permissions.administrator:
         return await _deny_admin(interaction)
@@ -364,9 +370,7 @@ async def birthday_remove_message(interaction: discord.Interaction, number: int)
     await interaction.response.send_message(view=v2_result(ok, reply), ephemeral=True)
 
 
-@client.tree.command(name="birthday-test", description="Preview a random birthday message for a user")
-@app_commands.guild_only()
-@app_commands.default_permissions(administrator=True)
+@bday_admin_group.command(name="test", description="Preview a random birthday message for a user")
 @app_commands.describe(user="Member to preview the birthday message for")
 async def birthday_test(interaction: discord.Interaction, user: discord.Member):
     if not interaction.user.guild_permissions.administrator:
@@ -374,6 +378,10 @@ async def birthday_test(interaction: discord.Interaction, user: discord.Member):
     ok, reply = await build_test_birthday_message(user)
     view = v2_card(reply, title=f"### {EMOJI_BIRTHDAY} Birthday Message Preview", accent=ACCENT_BIRTHDAY) if ok else v2_error(reply)
     await interaction.response.send_message(view=view, ephemeral=True)
+
+
+bday_admin_group.add_command(bday_admin_message_group)
+client.tree.add_command(bday_admin_group)
 
 
 # 6. Leveling (Chat & Voice XP, Curves & Multipliers)
@@ -935,10 +943,12 @@ async def help_cmd(interaction: discord.Interaction):
             (
                 "**🎂 Birthdays**\n"
                 "User:\n"
-                f"{_row('/birthday', '/calendar', '/birthday-modify', '/birthday-remove')}\n"
+                f"{_row('/birthday view', '/calendar')}\n"
+                f"{_row('/birthday modify', '/birthday remove')}\n"
                 "Admin:\n"
-                f"{_row('/birthday-set', '/birthday-test', '/birthday-messages')}\n"
-                f"{_row('/birthday-add-message', '/birthday-remove-message')}"
+                f"{_row('/bday-admin set', '/bday-admin test')}\n"
+                f"{_row('/bday-admin message add', '/bday-admin message list')}\n"
+                f"{_row('/bday-admin message remove')}"
             ),
             (
                 "**📈 Leveling, XP & Role Rewards**\n"
@@ -969,7 +979,7 @@ async def help_cmd(interaction: discord.Interaction):
     else:
         sections = [
             "**🎭 Auto Roles**\n*Use the posted role dropdown/buttons & remove button*",
-            f"**🎂 Birthdays**\n{_row('/birthday', '/calendar')}\n{_row('/birthday-modify', '/birthday-remove')}",
+            f"**🎂 Birthdays**\n{_row('/birthday view', '/calendar')}\n{_row('/birthday modify', '/birthday remove')}",
             f"**📈 Leveling & XP**\n{_row('/level', '/leaderboard')}",
             f"**🖼️ Rank Cards (PNG)**\n{_row('/rank', '/rankcard set', '/rankcard bg', '/rankcard reset')}",
             f"**🛠️ Utility**\n{_row('/ping', '/toss', '/help')}",
