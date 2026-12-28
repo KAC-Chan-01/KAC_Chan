@@ -853,68 +853,44 @@ async def toss(interaction: discord.Interaction):
 
 @client.tree.command(name="help", description="View all bot commands grouped by feature (User & Admin)")
 async def help_cmd(interaction: discord.Interaction):
+    description = (
+        "# 🎭 Auto Roles\n"
+        "### User Commands\n"
+        "*Use the posted role dropdowns & 🚫 reaction*\n"
+        "### Admin Commands\n"
+        "`/basic_role_set`, `/basic_role_add`, `/basic_role_remove`, `/basic_role_view`, `/basic_role_post`\n"
+        "`/anniv_role_set`, `/anniv_role_add`, `/anniv_role_remove`, `/anniv_role_view`, `/anniv_role_post`\n\n"
+
+        "# 🎂 Birthdays\n"
+        "### User Commands\n"
+        "`/birthday`, `/remove_birthday`, `/bday_calendar`\n"
+        "### Admin Commands\n"
+        "`/bday_add`, `/bday_remove`, `/bday_list`, `/bday_set_channel`, `/bday_set_time`, `/bday_set_role`, `/bday_add_message`, `/bday_messages`, `/bday_remove_message`, `/bday_test`\n\n"
+
+        "# 📈 Leveling, XP & Role Rewards\n"
+        "### User Commands\n"
+        "`/level`, `/leaderboard`\n"
+        "### Admin Commands\n"
+        "`/xp_give`, `/xp_remove`, `/xp_reset`, `/xp_config`, `/xp_set_rates`, `/xp_set_curve`, `/xp_exclude`, `/xp_mult_role`, `/xp_mult_event`, `/xp_reward_set`, `/xp_reward_sync`\n\n"
+
+        "# 🖼️ Rank Cards (PNG)\n"
+        "### User Commands\n"
+        "`/rank`, `/rankcard_set`, `/rankcard_bg`, `/rankcard_reset`\n"
+        "### Admin Commands\n"
+        "*None*\n\n"
+
+        "# 🛠️ Utility & Admin Tools\n"
+        "### User Commands\n"
+        "`/ping`, `/toss`, `/help`\n"
+        "### Admin Commands\n"
+        "`/hello`, `/getuser`, `/getuserpic`, `/say`"
+    )
+
     embed = discord.Embed(
         title="Help",
-        description="All available KAC Chan commands grouped by feature.",
+        description=description,
         color=discord.Color.blurple(),
     )
-
-    embed.add_field(
-        name="🎭 Auto Roles (Basic & Anniversary)",
-        value=(
-            "**User Commands**\n"
-            "*Use the posted role dropdowns & 🚫 reaction*\n"
-            "**Admin Commands**\n"
-            "`/basic_role_set`, `/basic_role_add`, `/basic_role_remove`, `/basic_role_view`, `/basic_role_post`\n"
-            "`/anniv_role_set`, `/anniv_role_add`, `/anniv_role_remove`, `/anniv_role_view`, `/anniv_role_post`"
-        ),
-        inline=False,
-    )
-
-    embed.add_field(
-        name="🎂 Birthdays",
-        value=(
-            "**User Commands**\n"
-            "`/birthday`, `/remove_birthday`, `/bday_calendar`\n"
-            "**Admin Commands**\n"
-            "`/bday_add`, `/bday_remove`, `/bday_list`, `/bday_set_channel`, `/bday_set_time`, `/bday_set_role`, `/bday_add_message`, `/bday_messages`, `/bday_remove_message`, `/bday_test`"
-        ),
-        inline=False,
-    )
-
-    embed.add_field(
-        name="📈 Leveling, XP & Role Rewards",
-        value=(
-            "**User Commands**\n"
-            "`/level`, `/leaderboard`\n"
-            "**Admin Commands**\n"
-            "`/xp_give`, `/xp_remove`, `/xp_reset`, `/xp_config`, `/xp_set_rates`, `/xp_set_curve`, `/xp_exclude`, `/xp_mult_role`, `/xp_mult_event`, `/xp_reward_set`, `/xp_reward_sync`"
-        ),
-        inline=False,
-    )
-
-    embed.add_field(
-        name="🖼️ Rank Cards (PNG)",
-        value=(
-            "**User Commands**\n"
-            "`/rank`, `/rankcard_set`, `/rankcard_bg`, `/rankcard_reset`\n"
-            "**Admin Commands**\n"
-            "*None*"
-        ),
-        inline=False,
-    )
-
-    embed.add_field(
-        name="🛠️ Utility & Admin Tools",
-        value=(
-            "**User Commands**\n"
-            "`/ping`, `/toss`, `/help`\n"
-            "**Admin Commands**\n"
-            "`/hello`, `/getuser`, `/getuserpic`, `/say`"
-        ),
-        inline=False,
-    )
-
     embed.set_footer(text="47 total commands • 12 User | 35 Admin")
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
