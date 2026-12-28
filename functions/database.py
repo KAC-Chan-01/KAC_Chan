@@ -2,6 +2,7 @@ import discord
 from pymongo import AsyncMongoClient
 
 from functions.state import DbState, transition
+from functions.ui import v2_error, v2_warning
 
 DB_ALERT_CHANNEL_ID = 722466252815073350
 
@@ -48,13 +49,19 @@ async def check_db_on_startup(
         return True
 
     if status == "missing":
-        alert_text = "⚠️ **Database Alert:** MongoDB connection is **missing** (`MONGO_URI` is not set)."
+        alert_view = v2_warning(
+            "MongoDB connection is **missing** (`MONGO_URI` is not set).",
+            title="Database Alert",
+        )
     else:
-        alert_text = f"⚠️ **Database Alert:** MongoDB connection is **down**.\n```{reason}```"
+        alert_view = v2_error(
+            f"MongoDB connection is **down**.\n```{reason}```",
+            title="Database Alert",
+        )
 
     try:
         channel = client.get_channel(alert_channel_id) or await client.fetch_channel(alert_channel_id)
-        await channel.send(alert_text)
+        await channel.send(view=alert_view)
     except Exception as e:
         print(f"[DB] Could not send DB alert to channel {alert_channel_id}: {e}")
 

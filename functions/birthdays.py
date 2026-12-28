@@ -12,6 +12,24 @@ from discord.ext import tasks
 
 from functions.database import get_db
 from functions.state import ClockState, transition
+from functions.ui import (
+    ACCENT_BIRTHDAY,
+    ACCENT_DANGER,
+    ACCENT_MUTED,
+    ACCENT_PRIMARY,
+    ACCENT_SUCCESS,
+    ACCENT_WARNING,
+    EMOJI_ADD,
+    EMOJI_BIRTHDAY,
+    EMOJI_DELETE,
+    EMOJI_EDIT,
+    EMOJI_PRIVATE,
+    EMOJI_PUBLIC,
+    OwnedLayoutView,
+    v2_card,
+    v2_error,
+    v2_warning,
+)
 
 # India Standard Time (UTC+5:30)
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -26,12 +44,11 @@ HTTPS_TIME_URLS = [
     "https://www.google.com",
     "https://www.cloudflare.com",
 ]
-NTP_RESYNC_SECONDS = 3600  # Re-sync internet clock once per hour
+NTP_RESYNC_SECONDS = 3600
 
 COLLECTION_NAME = "birthday"
 DEFAULT_MESSAGE = "Happy Birthday {user}! 🎉"
 
-# Sub-sections inside the "birthday" collection in MongoDB
 DEFAULT_SECTIONS = {
     "messages": {"_id": "messages", "list": []},
     "timer": {"_id": "timer", "hour": 0, "minute": 0, "timezone": "IST"},
@@ -42,6 +59,15 @@ DEFAULT_SECTIONS = {
 
 _ntp_offset: float = 0.0
 _last_ntp_sync: float = 0.0
+
+MONTH_NAMES = [
+    "", "January", "February", "March", "April", "May", "June",
+    "July", "August", "September", "October", "November", "December",
+]
+
+_YEARS_DESC = list(range(2027, 1899, -1))
+_YEAR_PAGE_SIZE = 22
+_YEAR_TOTAL_PAGES = (len(_YEARS_DESC) + _YEAR_PAGE_SIZE - 1) // _YEAR_PAGE_SIZE
 
 
 # ==============================================================================
@@ -57,7 +83,6 @@ def _fetch_internet_timestamp() -> tuple[float, str]:
         except Exception:
             continue
 
-    # Fallback if UDP port 123 (NTP) is blocked by ISP/firewall: read HTTPS Date header
     for url in HTTPS_TIME_URLS:
         try:
             req = urllib.request.Request(url, method="HEAD")
@@ -99,7 +124,7 @@ async def get_ist_now() -> datetime:
 
 
 # ==============================================================================
-# DATABASE SECTION INITIALIZATION & HELPERS
+# DATABASE SECTION INITIALIZATION & DATE HELPERS
 # ==============================================================================
 
 def _get_collection():
@@ -123,7 +148,6 @@ async def ensure_birthday_sections() -> bool:
             await col.insert_one(default_doc.copy())
             created.append(section_id)
 
-    # Backfill 'privacy': False on any existing user entries that don't have it yet
     users_doc = await col.find_one({"_id": "users"}) or {}
     entries = users_doc.get("entries", {})
     backfill = {
@@ -142,12 +166,6 @@ async def ensure_birthday_sections() -> bool:
     return True
 
 
-MONTH_NAMES = [
-    "", "January", "February", "March", "April", "May", "June",
-    "July", "August", "September", "October", "November", "December",
-]
-
-
 def validate_birthday_date(day: int, month: int, year: int | None, today_ist: datetime) -> str | None:
     """Return an error string if the date is invalid, or None if valid."""
     if not (1 <= month <= 12):
@@ -156,7 +174,6 @@ def validate_birthday_date(day: int, month: int, year: int | None, today_ist: da
     if year is not None and not (1900 <= year <= max_year):
         return f"Birth year must be between 1900 and {max_year}."
 
-    # Use year 2000 (a leap year) when birth year is omitted so Feb 29 is allowed
     check_year = year if year is not None else 2000
     try:
         datetime(check_year, month, day)
@@ -225,8 +242,18 @@ def format_birthday_message(
     return text
 
 
+def _format_hour_12h(hour: int) -> str:
+    if hour == 0:
+        return "00:00 AM (Midnight)"
+    if hour < 12:
+        return f"{hour:02d}:00 AM"
+    if hour == 12:
+        return "12:00 PM (Noon)"
+    return f"{hour - 12:02d}:00 PM"
+
+
 # ==============================================================================
-# ADMIN & MEMBER CRUD FUNCTIONS
+# CRUD FUNCTIONS & COMPONENTS V2 VIEWS
 # ==============================================================================
 
 async def add_user_birthday(
@@ -261,7 +288,7 @@ async def add_user_birthday(
     await col.update_one({"_id": "users"}, {"$set": {f"entries.{user_id}": entry}})
 
     date_text = f"{day:02d}/{month:02d}/{year}" if year else f"{day:02d}/{month:02d}"
-    privacy_note = " (🔒 private — hidden from public user commands)" if resolved_privacy else ""
+    privacy_note = f" ({EMOJI_PRIVATE} private — hidden from public user commands)" if resolved_privacy else ""
     return True, f"Saved birthday `{date_text}` for <@{user_id}>.{privacy_note}"
 
 
@@ -281,39 +308,26 @@ async def remove_user_birthday(user_id: int) -> tuple[bool, str]:
     return True, f"Removed birthday for <@{user_id}>."
 
 
-async def set_user_birthday_privacy(user_id: int, privacy: bool) -> tuple[bool, str]:
+async def get_user_birthday_view(
+    target_user_id: int,
+    requester_id: int,
+    is_admin: bool = False,
+) -> discord.ui.LayoutView:
+    """Return a minimal Components V2 container wrapping the compact /birthday timestamp output."""
     col = _get_collection()
     if col is None:
-        return False, "Database is not connected."
-
-    await ensure_birthday_sections()
-    users_doc = await col.find_one({"_id": "users"}) or {}
-    entries = users_doc.get("entries", {})
-
-    if str(user_id) not in entries:
-        return False, "You don't have a saved birthday yet. Provide `day` and `month` to save it first."
-
-    resolved_privacy = bool(privacy)
-    await col.update_one({"_id": "users"}, {"$set": {f"entries.{user_id}.privacy": resolved_privacy}})
-    status = "Private 🔒 (hidden from public user commands)" if resolved_privacy else "Public (visible to members)"
-    return True, f"Updated your birthday privacy to **{status}**."
-
-
-async def get_user_birthday(target_user_id: int, requester_id: int, is_admin: bool = False) -> tuple[bool, str]:
-    col = _get_collection()
-    if col is None:
-        return False, "Database is not connected."
+        return v2_error("Database is not connected.")
 
     await ensure_birthday_sections()
     users_doc = await col.find_one({"_id": "users"}) or {}
     entry = users_doc.get("entries", {}).get(str(target_user_id))
 
     if not entry:
-        return False, f"No birthday saved for <@{target_user_id}>."
+        return v2_warning(f"No birthday saved for <@{target_user_id}>.")
 
     is_private = bool(entry.get("privacy", False))
     if is_private and not is_admin and target_user_id != requester_id:
-        return False, f"<@{target_user_id}>'s birthday is set to private."
+        return v2_warning(f"<@{target_user_id}>'s birthday is set to private.")
 
     day, month, year = int(entry["day"]), int(entry["month"]), entry.get("year")
     now_ist = await get_ist_now()
@@ -323,61 +337,20 @@ async def get_user_birthday(target_user_id: int, requester_id: int, is_admin: bo
         next_bday = _effective_date(day, month, now_ist.year + 1)
 
     next_ts = int(next_bday.timestamp())
-    msg = f"🎂 <@{target_user_id}>'s birthday is on <t:{next_ts}:D> <t:{next_ts}:R>."
+    msg = f"{EMOJI_BIRTHDAY} <@{target_user_id}>'s birthday is on <t:{next_ts}:D> <t:{next_ts}:R>."
 
     if is_admin or target_user_id == requester_id:
-        priv_str = "Private 🔒" if is_private else "Public"
+        priv_str = f"Private {EMOJI_PRIVATE}" if is_private else "Public"
         sub = f"-# Privacy: **{priv_str}**"
         if year is not None:
             sub += f" • Born: **{int(year)}**"
         msg += f"\n{sub}"
 
-    return True, msg
+    return v2_card(msg, accent=ACCENT_BIRTHDAY)
 
 
-async def list_birthdays(is_admin: bool = False) -> tuple[bool, str]:
-    col = _get_collection()
-    if col is None:
-        return False, "Database is not connected."
-
-    await ensure_birthday_sections()
-    users_doc = await col.find_one({"_id": "users"})
-    entries = users_doc.get("entries", {}) if users_doc else {}
-
-    if not entries:
-        return True, "No birthdays saved yet."
-
-    if not is_admin:
-        entries = {uid: data for uid, data in entries.items() if not data.get("privacy", False)}
-        if not entries:
-            return True, "No public birthdays saved yet."
-
-    now_ist = await get_ist_now()
-    today_ord = (now_ist.month, now_ist.day)
-
-    def sort_key(item):
-        data = item[1]
-        md = (data["month"], data["day"])
-        # Upcoming dates this year first, then wrap around to next year
-        return (0 if md >= today_ord else 1, md[0], md[1])
-
-    sorted_items = sorted(entries.items(), key=sort_key)
-    lines = []
-    for uid, data in sorted_items:
-        day, month, year = data["day"], data["month"], data.get("year")
-        if is_admin:
-            date_str = f"{day:02d}/{month:02d}/{year}" if year else f"{day:02d}/{month:02d}"
-            priv_tag = " 🔒" if data.get("privacy", False) else ""
-            lines.append(f"• <@{uid}> — `{date_str}`{priv_tag}")
-        else:
-            date_str = f"{day:02d}/{month:02d}"
-            lines.append(f"• <@{uid}> — `{date_str}`")
-
-    return True, "**Saved Birthdays (upcoming first):**\n" + "\n".join(lines)
-
-
-async def build_birthday_calendar(guild: discord.Guild, within_days: int = 30) -> tuple[bool, discord.Embed | str]:
-    """Public upcoming birthdays embed (never exposes birth years)."""
+async def build_birthday_calendar(guild: discord.Guild, within_days: int = 30) -> tuple[bool, discord.ui.LayoutView | str]:
+    """Public upcoming birthdays Components V2 card (never exposes birth years or private entries)."""
     col = _get_collection()
     if col is None:
         return False, "Database is not connected."
@@ -399,14 +372,14 @@ async def build_birthday_calendar(guild: discord.Guild, within_days: int = 30) -
             upcoming.append((away, month, day, int(uid_str)))
 
     upcoming.sort()
-    embed = discord.Embed(
-        title=f"🎂 Upcoming Birthdays (Next {within_days} Days)",
-        color=discord.Color.magenta(),
-    )
+    title = f"## {EMOJI_BIRTHDAY} Upcoming Birthdays (Next {within_days} Days)"
 
     if not upcoming:
-        embed.description = f"No birthdays in the next **{within_days}** days."
-        return True, embed
+        return True, v2_card(
+            f"No birthdays in the next **{within_days}** days.",
+            title=title,
+            accent=ACCENT_BIRTHDAY,
+        )
 
     today_floor = datetime(now_ist.year, now_ist.month, now_ist.day, tzinfo=IST)
     lines = []
@@ -419,57 +392,12 @@ async def build_birthday_calendar(guild: discord.Guild, within_days: int = 30) -
         next_ts = int(next_bday.timestamp())
         lines.append(f"• {who}: <t:{next_ts}:D> <t:{next_ts}:R>")
 
-    embed.description = "\n".join(lines)
-    if len(upcoming) > 25:
-        embed.set_footer(text=f"Showing first 25 of {len(upcoming)} upcoming birthdays")
-    else:
-        embed.set_footer(text=f"{len(upcoming)} upcoming birthday(s)")
-    return True, embed
-
-
-def _format_hour_12h(hour: int) -> str:
-    if hour == 0:
-        return "00:00 AM (Midnight)"
-    if hour < 12:
-        return f"{hour:02d}:00 AM"
-    if hour == 12:
-        return "12:00 PM (Noon)"
-    return f"{hour - 12:02d}:00 PM"
-
-
-async def set_birthday_channel(channel_id: int) -> tuple[bool, str]:
-    col = _get_collection()
-    if col is None:
-        return False, "Database is not connected."
-
-    await ensure_birthday_sections()
-    await col.update_one({"_id": "channel"}, {"$set": {"channel_id": channel_id, "channel_ids": [channel_id]}})
-    return True, f"Birthday announcement channel set to <#{channel_id}>."
-
-
-async def set_birthday_time(hour: int, minute: int) -> tuple[bool, str]:
-    col = _get_collection()
-    if col is None:
-        return False, "Database is not connected."
-
-    if not (0 <= hour <= 23 and 0 <= minute <= 59):
-        return False, "Enter a valid 24-hour time (hour `0–23`, minute `0–59`)."
-
-    await ensure_birthday_sections()
-    await col.update_one({"_id": "timer"}, {"$set": {"hour": hour, "minute": minute, "timezone": "IST"}})
-    return True, f"Birthday ping time set to `{hour:02d}:{minute:02d} IST`."
-
-
-async def set_birthday_role(role_id: int | None) -> tuple[bool, str]:
-    col = _get_collection()
-    if col is None:
-        return False, "Database is not connected."
-
-    await ensure_birthday_sections()
-    await col.update_one({"_id": "role"}, {"$set": {"role_id": role_id}})
-    if role_id is None:
-        return True, "Cleared the birthday role."
-    return True, f"Birthday role set to <@&{role_id}>."
+    footer = (
+        f"Showing first 25 of {len(upcoming)} upcoming birthdays"
+        if len(upcoming) > 25
+        else f"{len(upcoming)} upcoming birthday(s)"
+    )
+    return True, v2_card("\n".join(lines), title=title, footer=footer, accent=ACCENT_BIRTHDAY)
 
 
 async def save_birthday_config(channel_ids: list[int], role_id: int | None, hour: int) -> tuple[bool, str]:
@@ -491,8 +419,8 @@ async def save_birthday_config(channel_ids: list[int], role_id: int | None, hour
     return True, "Birthday settings saved."
 
 
-async def build_birthday_config_panel() -> tuple[bool, tuple[discord.Embed, discord.ui.View] | str]:
-    """Build an ephemeral interactive setup panel for birthday channels, role, and ping time."""
+async def build_birthday_config_panel(owner_id: int) -> tuple[bool, discord.ui.LayoutView | str]:
+    """Build an ephemeral Components V2 setup panel for birthday channel, role, and ping time."""
     col = _get_collection()
     if col is None:
         return False, "Database is not connected."
@@ -515,136 +443,124 @@ async def build_birthday_config_panel() -> tuple[bool, tuple[discord.Embed, disc
         "hour": saved_hour,
     }
 
-    def _make_embed(status_note: str | None = None, color: discord.Color = discord.Color.blurple()) -> discord.Embed:
+    view = OwnedLayoutView(owner_id=owner_id, timeout=300)
+
+    def _build_layout(
+        status_note: str | None = None,
+        accent: discord.Color = ACCENT_PRIMARY,
+        done: bool = False,
+    ) -> None:
+        view.clear_items()
         ch_text = f"<#{state['channel_ids'][0]}>" if state["channel_ids"] else "*Not set*"
         role_text = f"<@&{state['role_id']}>" if state["role_id"] else "*None*"
         time_text = f"`{_format_hour_12h(state['hour'])}` (`{state['hour']:02d}:00 IST`)"
-        embed = discord.Embed(
-            title="🎂 Birthday Settings",
-            description="Choose the announcement channel, birthday role, and ping time below, then click **Confirm** to save.",
-            color=color,
+
+        container = discord.ui.Container(accent_color=accent)
+        container.add_item(
+            discord.ui.TextDisplay(
+                f"## {EMOJI_BIRTHDAY} Birthday Settings\n"
+                "Choose the announcement channel, birthday role, and ping time below, then click **Confirm** to save.\n\n"
+                f"**Announcement Channel:** {ch_text}\n"
+                f"**Birthday Role (1 max):** {role_text}\n"
+                f"**Ping Time (IST):** {time_text}"
+            )
         )
-        embed.add_field(name="Announcement Channel", value=ch_text, inline=False)
-        embed.add_field(name="Birthday Role (1 max)", value=role_text, inline=True)
-        embed.add_field(name="Ping Time (IST)", value=time_text, inline=True)
         if status_note:
-            embed.set_footer(text=status_note)
-        return embed
+            container.add_item(discord.ui.TextDisplay(f"-# {status_note}"))
 
-    view = discord.ui.View(timeout=300)
+        if done:
+            view.add_item(container)
+            return
 
-    # Row 0: Channel single-select
-    ch_kwargs = {
-        "placeholder": "Select announcement channel...",
-        "channel_types": [discord.ChannelType.text, discord.ChannelType.news],
-        "min_values": 0,
-        "max_values": 1,
-        "row": 0,
-    }
-    try:
+        container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
+
         ch_select = discord.ui.ChannelSelect(
-            **ch_kwargs,
-            default_values=[discord.Object(id=saved_channels[0])] if saved_channels else [],
+            placeholder="Select announcement channel...",
+            channel_types=[discord.ChannelType.text, discord.ChannelType.news],
+            min_values=0,
+            max_values=1,
+            default_values=[discord.Object(id=state["channel_ids"][0])] if state["channel_ids"] else [],
         )
-    except TypeError:
-        ch_select = discord.ui.ChannelSelect(**ch_kwargs)
 
-    async def on_channel_select(interaction: discord.Interaction):
-        state["channel_ids"] = [ch_select.values[0].id] if ch_select.values else []
-        await interaction.response.edit_message(embed=_make_embed("Unsaved changes — click Confirm to save."), view=view)
+        async def on_channel_select(interaction: discord.Interaction):
+            state["channel_ids"] = [ch_select.values[0].id] if ch_select.values else []
+            _build_layout("Unsaved changes — click Confirm to save.")
+            await interaction.response.edit_message(view=view)
 
-    ch_select.callback = on_channel_select
-    view.add_item(ch_select)
+        ch_select.callback = on_channel_select
+        container.add_item(discord.ui.ActionRow(ch_select))
 
-    # Row 1: Role single-select
-    role_kwargs = {
-        "placeholder": "Select 1 birthday role (optional)...",
-        "min_values": 0,
-        "max_values": 1,
-        "row": 1,
-    }
-    try:
         role_select = discord.ui.RoleSelect(
-            **role_kwargs,
-            default_values=[discord.Object(id=saved_role)] if saved_role else [],
-        )
-    except TypeError:
-        role_select = discord.ui.RoleSelect(**role_kwargs)
-
-    async def on_role_select(interaction: discord.Interaction):
-        state["role_id"] = role_select.values[0].id if role_select.values else None
-        await interaction.response.edit_message(embed=_make_embed("Unsaved changes — click Confirm to save."), view=view)
-
-    role_select.callback = on_role_select
-    view.add_item(role_select)
-
-    # Row 2: Time select (00:00 AM to 11:00 PM in 1-hour intervals, 24 options)
-    time_options = [
-        discord.SelectOption(
-            label=_format_hour_12h(h),
-            value=str(h),
-            description=f"{h:02d}:00 IST",
-            default=(h == saved_hour),
-        )
-        for h in range(24)
-    ]
-    time_select = discord.ui.Select(
-        placeholder="Select birthday ping time (IST)...",
-        min_values=1,
-        max_values=1,
-        options=time_options,
-        row=2,
-    )
-
-    async def on_time_select(interaction: discord.Interaction):
-        chosen = int(time_select.values[0])
-        state["hour"] = chosen
-        for opt in time_select.options:
-            opt.default = (int(opt.value) == chosen)
-        await interaction.response.edit_message(embed=_make_embed("Unsaved changes — click Confirm to save."), view=view)
-
-    time_select.callback = on_time_select
-    view.add_item(time_select)
-
-    # Row 3: Confirm (green) and Exit (red) buttons
-    confirm_btn = discord.ui.Button(label="Confirm", style=discord.ButtonStyle.success, row=3)
-    exit_btn = discord.ui.Button(label="Exit", style=discord.ButtonStyle.danger, row=3)
-
-    async def on_confirm(interaction: discord.Interaction):
-        ok, msg = await save_birthday_config(state["channel_ids"], state["role_id"], state["hour"])
-        for item in view.children:
-            item.disabled = True
-        view.stop()
-        color = discord.Color.green() if ok else discord.Color.red()
-        await interaction.response.edit_message(embed=_make_embed(msg, color=color), view=view)
-
-    async def on_exit(interaction: discord.Interaction):
-        for item in view.children:
-            item.disabled = True
-        view.stop()
-        await interaction.response.edit_message(
-            embed=_make_embed("Exited without saving changes.", color=discord.Color.light_grey()),
-            view=view,
+            placeholder="Select 1 birthday role (optional)...",
+            min_values=0,
+            max_values=1,
+            default_values=[discord.Object(id=state["role_id"])] if state["role_id"] else [],
         )
 
-    confirm_btn.callback = on_confirm
-    exit_btn.callback = on_exit
-    view.add_item(confirm_btn)
-    view.add_item(exit_btn)
+        async def on_role_select(interaction: discord.Interaction):
+            state["role_id"] = role_select.values[0].id if role_select.values else None
+            _build_layout("Unsaved changes — click Confirm to save.")
+            await interaction.response.edit_message(view=view)
 
-    return True, (_make_embed(), view)
+        role_select.callback = on_role_select
+        container.add_item(discord.ui.ActionRow(role_select))
 
+        time_options = [
+            discord.SelectOption(
+                label=_format_hour_12h(h),
+                value=str(h),
+                description=f"{h:02d}:00 IST",
+                default=(h == state["hour"]),
+            )
+            for h in range(24)
+        ]
+        time_select = discord.ui.Select(
+            placeholder="Select birthday ping time (IST)...",
+            min_values=1,
+            max_values=1,
+            options=time_options,
+        )
 
-_YEARS_DESC = list(range(2027, 1899, -1))
-_YEAR_PAGE_SIZE = 22
-_YEAR_TOTAL_PAGES = (len(_YEARS_DESC) + _YEAR_PAGE_SIZE - 1) // _YEAR_PAGE_SIZE
+        async def on_time_select(interaction: discord.Interaction):
+            state["hour"] = int(time_select.values[0])
+            _build_layout("Unsaved changes — click Confirm to save.")
+            await interaction.response.edit_message(view=view)
+
+        time_select.callback = on_time_select
+        container.add_item(discord.ui.ActionRow(time_select))
+
+        # Standard order: Red left (Exit) -> Green right (Confirm)
+        exit_btn = discord.ui.Button(label="Exit", style=discord.ButtonStyle.danger)
+        confirm_btn = discord.ui.Button(label="Confirm", style=discord.ButtonStyle.success)
+
+        async def on_exit(interaction: discord.Interaction):
+            view.stop()
+            _build_layout("Exited without saving changes.", accent=ACCENT_MUTED, done=True)
+            await interaction.response.edit_message(view=view)
+
+        async def on_confirm(interaction: discord.Interaction):
+            if view._locked:
+                return
+            view._locked = True
+            ok, msg = await save_birthday_config(state["channel_ids"], state["role_id"], state["hour"])
+            view.stop()
+            _build_layout(msg, accent=ACCENT_SUCCESS if ok else ACCENT_DANGER, done=True)
+            await interaction.response.edit_message(view=view)
+
+        exit_btn.callback = on_exit
+        confirm_btn.callback = on_confirm
+        container.add_item(discord.ui.ActionRow(exit_btn, confirm_btn))
+        view.add_item(container)
+
+    _build_layout()
+    return True, view
 
 
 async def build_birthday_modify_panel(
     invoker_id: int,
     is_admin: bool = False,
-) -> tuple[bool, tuple[discord.Embed, discord.ui.View] | str]:
-    """Build an ephemeral dynamic Add/Modify birthday panel with Day/Month/Year/Privacy dropdowns."""
+) -> tuple[bool, discord.ui.LayoutView | str]:
+    """Build an ephemeral Components V2 dynamic Add/Modify birthday panel."""
     col = _get_collection()
     if col is None:
         return False, "Database is not connected."
@@ -686,53 +602,53 @@ async def build_birthday_modify_panel(
         state["year_page"] = 0
         return False
 
-    def _make_embed(status_note: str | None = None, color: discord.Color = discord.Color.blurple()) -> discord.Embed:
+    view = OwnedLayoutView(owner_id=invoker_id, timeout=300)
+
+    def _build_layout(
+        status_note: str | None = None,
+        accent: discord.Color = ACCENT_PRIMARY,
+        done: bool = False,
+    ) -> None:
+        view.clear_items()
+        container = discord.ui.Container(accent_color=accent)
         target_mention = f"<@{state['target_id']}>"
+
         if state["step"] == "choose":
             has_existing = str(state["target_id"]) in entries
             status_txt = "Saved ✅" if has_existing else "Not set yet"
-            embed = discord.Embed(
-                title="🎂 Birthday Modify",
-                description=(
-                    "Choose **Add Birthday** or **Modify Birthday** below."
-                    + ("\n*(Admins can also pick another member from the user dropdown.)*" if is_admin else "")
-                ),
-                color=color,
+            admin_hint = "\n*(Admins can also pick another member from the user dropdown.)*" if is_admin else ""
+            header_text = (
+                f"## {EMOJI_BIRTHDAY} Birthday Modify\n"
+                f"Choose **Add Birthday** or **Modify Birthday** below.{admin_hint}\n\n"
+                f"**Target User:** {target_mention} ({status_txt})"
             )
-            embed.add_field(name="Target User", value=f"{target_mention} ({status_txt})", inline=False)
         else:
             mode_label = "Add Birthday" if state["mode"] == "add" else "Modify Birthday"
             day_str = f"`{state['day']:02d}`" if state["day"] is not None else "*Not selected*"
             month_str = f"`{MONTH_NAMES[state['month']]}`" if state["month"] is not None else "*Not selected*"
             year_str = f"`{state['year']}`" if state["year"] is not None else "*None (Optional)*"
-            priv_str = "Hide from other users 🔒" if state["privacy"] else "Show to other users 👁️"
-            embed = discord.Embed(
-                title=f"🎂 {mode_label}",
-                description=f"Setting birthday for {target_mention}. Select **Day**, **Month**, optional **Year**, and **Privacy**, then click **Confirm**.",
-                color=color,
+            priv_str = f"Hide from other users {EMOJI_PRIVATE}" if state["privacy"] else f"Show to other users {EMOJI_PUBLIC}"
+            header_text = (
+                f"## {EMOJI_BIRTHDAY} {mode_label}\n"
+                f"Setting birthday for {target_mention}. Select **Day**, **Month**, optional **Year**, and **Privacy**, then click **Confirm**.\n\n"
+                f"**Day:** {day_str}  •  **Month:** {month_str}  •  **Year:** {year_str}\n"
+                f"**Privacy:** {priv_str}"
             )
-            embed.add_field(name="Day", value=day_str, inline=True)
-            embed.add_field(name="Month", value=month_str, inline=True)
-            embed.add_field(name="Year (Optional)", value=year_str, inline=True)
-            embed.add_field(name="Privacy", value=priv_str, inline=False)
 
+        container.add_item(discord.ui.TextDisplay(header_text))
         if status_note:
-            embed.set_footer(text=status_note)
-        return embed
+            container.add_item(discord.ui.TextDisplay(f"-# {status_note}"))
 
-    view = discord.ui.View(timeout=300)
+        if done:
+            view.add_item(container)
+            return
 
-    async def on_exit(interaction: discord.Interaction):
-        for item in view.children:
-            item.disabled = True
-        view.stop()
-        await interaction.response.edit_message(
-            embed=_make_embed("Exited without saving changes.", color=discord.Color.light_grey()),
-            view=view,
-        )
+        container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
 
-    def _rebuild_view():
-        view.clear_items()
+        async def on_exit(interaction: discord.Interaction):
+            view.stop()
+            _build_layout("Exited without saving changes.", accent=ACCENT_MUTED, done=True)
+            await interaction.response.edit_message(view=view)
 
         if state["step"] == "choose":
             mode_select = discord.ui.Select(
@@ -744,16 +660,15 @@ async def build_birthday_modify_panel(
                         label="Add Birthday",
                         value="add",
                         description="Set a new birthday",
-                        emoji="➕",
+                        emoji=EMOJI_ADD,
                     ),
                     discord.SelectOption(
                         label="Modify Birthday",
                         value="modify",
                         description="Update an existing birthday or privacy setting",
-                        emoji="✏️",
+                        emoji=EMOJI_EDIT,
                     ),
                 ],
-                row=0,
             )
 
             async def on_mode_select(interaction: discord.Interaction):
@@ -766,37 +681,34 @@ async def build_birthday_modify_panel(
                     note = "No birthday saved yet — switched to Add Birthday."
                 else:
                     state["mode"] = chosen_mode
-                _rebuild_view()
-                await interaction.response.edit_message(embed=_make_embed(note), view=view)
+                _build_layout(note)
+                await interaction.response.edit_message(view=view)
 
             mode_select.callback = on_mode_select
-            view.add_item(mode_select)
+            container.add_item(discord.ui.ActionRow(mode_select))
 
             if is_admin:
                 user_select = discord.ui.UserSelect(
                     placeholder="Admin: select another member (optional, defaults to you)...",
                     min_values=0,
                     max_values=1,
-                    row=1,
                 )
 
                 async def on_user_select(interaction: discord.Interaction):
                     state["target_id"] = user_select.values[0].id if user_select.values else invoker_id
-                    await interaction.response.edit_message(embed=_make_embed(), view=view)
+                    _build_layout()
+                    await interaction.response.edit_message(view=view)
 
                 user_select.callback = on_user_select
-                view.add_item(user_select)
-                exit_row = 2
-            else:
-                exit_row = 1
+                container.add_item(discord.ui.ActionRow(user_select))
 
-            exit_btn = discord.ui.Button(label="Exit", style=discord.ButtonStyle.danger, row=exit_row)
+            exit_btn = discord.ui.Button(label="Exit", style=discord.ButtonStyle.danger)
             exit_btn.callback = on_exit
-            view.add_item(exit_btn)
+            container.add_item(discord.ui.ActionRow(exit_btn))
+            view.add_item(container)
             return
 
-        # --- FORM STEP (Rows 0–4) ---
-        # Row 0: Day dropdown (paginated 1-20 / 21-31 to stay within Discord's 25-option cap)
+        # --- FORM STEP ---
         if state["day_page"] == 0:
             day_options = [
                 discord.SelectOption(label=f"{d:02d}", value=str(d), default=(state["day"] == d))
@@ -817,27 +729,25 @@ async def build_birthday_modify_panel(
             min_values=1,
             max_values=1,
             options=day_options,
-            row=0,
         )
 
         async def on_day_select(interaction: discord.Interaction):
             val = day_select.values[0]
             if val == "__next__":
                 state["day_page"] = 1
-                _rebuild_view()
-                return await interaction.response.edit_message(embed=_make_embed("Showing days 21–31."), view=view)
+                _build_layout("Showing days 21–31.")
+                return await interaction.response.edit_message(view=view)
             if val == "__prev__":
                 state["day_page"] = 0
-                _rebuild_view()
-                return await interaction.response.edit_message(embed=_make_embed("Showing days 1–20."), view=view)
+                _build_layout("Showing days 1–20.")
+                return await interaction.response.edit_message(view=view)
             state["day"] = int(val)
-            _rebuild_view()
-            await interaction.response.edit_message(embed=_make_embed("Unsaved changes — click Confirm to save."), view=view)
+            _build_layout("Unsaved changes — click Confirm to save.")
+            await interaction.response.edit_message(view=view)
 
         day_select.callback = on_day_select
-        view.add_item(day_select)
+        container.add_item(discord.ui.ActionRow(day_select))
 
-        # Row 1: Month dropdown (January–December)
         month_options = [
             discord.SelectOption(label=MONTH_NAMES[m], value=str(m), default=(state["month"] == m))
             for m in range(1, 13)
@@ -847,18 +757,16 @@ async def build_birthday_modify_panel(
             min_values=1,
             max_values=1,
             options=month_options,
-            row=1,
         )
 
         async def on_month_select(interaction: discord.Interaction):
             state["month"] = int(month_select.values[0])
-            _rebuild_view()
-            await interaction.response.edit_message(embed=_make_embed("Unsaved changes — click Confirm to save."), view=view)
+            _build_layout("Unsaved changes — click Confirm to save.")
+            await interaction.response.edit_message(view=view)
 
         month_select.callback = on_month_select
-        view.add_item(month_select)
+        container.add_item(discord.ui.ActionRow(month_select))
 
-        # Row 2: Year dropdown (optional, 2027 down to 1900 in descending order, 22 per page)
         yp = max(0, min(_YEAR_TOTAL_PAGES - 1, state["year_page"]))
         start_idx = yp * _YEAR_PAGE_SIZE
         page_years = _YEARS_DESC[start_idx : start_idx + _YEAR_PAGE_SIZE]
@@ -886,27 +794,25 @@ async def build_birthday_modify_panel(
             min_values=1,
             max_values=1,
             options=year_options,
-            row=2,
         )
 
         async def on_year_select(interaction: discord.Interaction):
             val = year_select.values[0]
             if val == "__next__":
                 state["year_page"] = min(_YEAR_TOTAL_PAGES - 1, state["year_page"] + 1)
-                _rebuild_view()
-                return await interaction.response.edit_message(embed=_make_embed("Loaded older years."), view=view)
+                _build_layout("Loaded older years.")
+                return await interaction.response.edit_message(view=view)
             if val == "__prev__":
                 state["year_page"] = max(0, state["year_page"] - 1)
-                _rebuild_view()
-                return await interaction.response.edit_message(embed=_make_embed("Loaded newer years."), view=view)
+                _build_layout("Loaded newer years.")
+                return await interaction.response.edit_message(view=view)
             state["year"] = None if val == "__none__" else int(val)
-            _rebuild_view()
-            await interaction.response.edit_message(embed=_make_embed("Unsaved changes — click Confirm to save."), view=view)
+            _build_layout("Unsaved changes — click Confirm to save.")
+            await interaction.response.edit_message(view=view)
 
         year_select.callback = on_year_select
-        view.add_item(year_select)
+        container.add_item(discord.ui.ActionRow(year_select))
 
-        # Row 3: Privacy dropdown (Show / Hide)
         privacy_select = discord.ui.Select(
             placeholder="Select Privacy Setting...",
             min_values=1,
@@ -916,39 +822,44 @@ async def build_birthday_modify_panel(
                     label="Show to other users",
                     value="show",
                     description="Visible on public commands like /calendar",
-                    emoji="👁️",
+                    emoji=EMOJI_PUBLIC,
                     default=(not state["privacy"]),
                 ),
                 discord.SelectOption(
                     label="Hide from other users",
                     value="hide",
                     description="Hidden from other users (admins can still view)",
-                    emoji="🔒",
+                    emoji=EMOJI_PRIVATE,
                     default=state["privacy"],
                 ),
             ],
-            row=3,
         )
 
         async def on_privacy_select(interaction: discord.Interaction):
             state["privacy"] = (privacy_select.values[0] == "hide")
-            _rebuild_view()
-            await interaction.response.edit_message(embed=_make_embed("Unsaved changes — click Confirm to save."), view=view)
+            _build_layout("Unsaved changes — click Confirm to save.")
+            await interaction.response.edit_message(view=view)
 
         privacy_select.callback = on_privacy_select
-        view.add_item(privacy_select)
+        container.add_item(discord.ui.ActionRow(privacy_select))
 
-        # Row 4: Confirm (green), Exit (red), Back (grey)
-        confirm_btn = discord.ui.Button(label="Confirm", style=discord.ButtonStyle.success, row=4)
-        exit_btn = discord.ui.Button(label="Exit", style=discord.ButtonStyle.danger, row=4)
-        back_btn = discord.ui.Button(label="← Back", style=discord.ButtonStyle.secondary, row=4)
+        # Standard order: Back (secondary), Exit (Red left) -> Confirm (Green right)
+        back_btn = discord.ui.Button(label="← Back", style=discord.ButtonStyle.secondary)
+        exit_btn = discord.ui.Button(label="Exit", style=discord.ButtonStyle.danger)
+        confirm_btn = discord.ui.Button(label="Confirm", style=discord.ButtonStyle.success)
+
+        async def on_back(interaction: discord.Interaction):
+            state["step"] = "choose"
+            _build_layout()
+            await interaction.response.edit_message(view=view)
 
         async def on_confirm(interaction: discord.Interaction):
+            if view._locked:
+                return
             if state["day"] is None or state["month"] is None:
-                return await interaction.response.edit_message(
-                    embed=_make_embed("Please select both a Day and a Month first.", color=discord.Color.orange()),
-                    view=view,
-                )
+                _build_layout("Please select both a Day and a Month first.", accent=ACCENT_WARNING)
+                return await interaction.response.edit_message(view=view)
+            view._locked = True
             ok, msg = await add_user_birthday(
                 state["target_id"],
                 state["day"],
@@ -957,39 +868,29 @@ async def build_birthday_modify_panel(
                 state["privacy"],
             )
             if not ok:
-                return await interaction.response.edit_message(
-                    embed=_make_embed(msg, color=discord.Color.orange()),
-                    view=view,
-                )
-            for item in view.children:
-                item.disabled = True
+                view._locked = False
+                _build_layout(msg, accent=ACCENT_WARNING)
+                return await interaction.response.edit_message(view=view)
             view.stop()
-            await interaction.response.edit_message(
-                embed=_make_embed(msg, color=discord.Color.green()),
-                view=view,
-            )
+            _build_layout(msg, accent=ACCENT_SUCCESS, done=True)
+            await interaction.response.edit_message(view=view)
 
-        async def on_back(interaction: discord.Interaction):
-            state["step"] = "choose"
-            _rebuild_view()
-            await interaction.response.edit_message(embed=_make_embed(), view=view)
-
-        confirm_btn.callback = on_confirm
-        exit_btn.callback = on_exit
         back_btn.callback = on_back
-        view.add_item(confirm_btn)
-        view.add_item(exit_btn)
-        view.add_item(back_btn)
+        exit_btn.callback = on_exit
+        confirm_btn.callback = on_confirm
+        container.add_item(discord.ui.ActionRow(back_btn, exit_btn, confirm_btn))
+        view.add_item(container)
 
-    _rebuild_view()
-    return True, (_make_embed(), view)
+    _build_layout()
+    return True, view
 
 
 async def build_birthday_remove_panel(
     target_user_id: int,
+    owner_id: int,
     footer_note: str | None = None,
-) -> tuple[bool, tuple[discord.Embed, discord.ui.View] | str]:
-    """Build an ephemeral confirmation embed with Exit (red) and Confirm (green) buttons to remove a birthday."""
+) -> tuple[bool, discord.ui.LayoutView | str]:
+    """Build an ephemeral Components V2 confirmation card with Exit (red) and Confirm (green) buttons."""
     col = _get_collection()
     if col is None:
         return False, "Database is not connected."
@@ -1003,54 +904,53 @@ async def build_birthday_remove_panel(
     day, month, year = int(entry["day"]), int(entry["month"]), entry.get("year")
     date_str = f"{day:02d}/{month:02d}/{year}" if year else f"{day:02d}/{month:02d}"
 
-    def _make_embed(description: str, color: discord.Color, note: str | None = None) -> discord.Embed:
-        embed = discord.Embed(
-            title="🗑️ Remove Birthday",
-            description=description,
-            color=color,
+    view = OwnedLayoutView(owner_id=owner_id, timeout=180)
+    container = discord.ui.Container(accent_color=ACCENT_PRIMARY)
+    container.add_item(
+        discord.ui.TextDisplay(
+            f"## {EMOJI_DELETE} Remove Birthday\n"
+            f"Are you sure you want to remove the saved birthday (`{date_str}`) for <@{target_user_id}>?\n"
+            "Click **Confirm** to delete it or **Exit** to cancel."
         )
-        if note:
-            embed.set_footer(text=note)
-        return embed
-
-    prompt_desc = (
-        f"Are you sure you want to remove the saved birthday (`{date_str}`) for <@{target_user_id}>?\n"
-        "Click **Confirm** to delete it or **Exit** to cancel."
     )
+    if footer_note:
+        container.add_item(discord.ui.TextDisplay(f"-# {footer_note}"))
+    container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
 
-    view = discord.ui.View(timeout=180)
-    exit_btn = discord.ui.Button(label="Exit", style=discord.ButtonStyle.danger, row=0)
-    confirm_btn = discord.ui.Button(label="Confirm", style=discord.ButtonStyle.success, row=0)
+    # Standard order: Red left (Exit) -> Green right (Confirm)
+    exit_btn = discord.ui.Button(label="Exit", style=discord.ButtonStyle.danger)
+    confirm_btn = discord.ui.Button(label="Confirm", style=discord.ButtonStyle.success)
 
     async def on_exit(interaction: discord.Interaction):
-        for item in view.children:
-            item.disabled = True
         view.stop()
         await interaction.response.edit_message(
-            embed=_make_embed(
+            view=v2_card(
                 f"Cancelled — birthday for <@{target_user_id}> was not removed.",
-                color=discord.Color.light_grey(),
+                title=f"## {EMOJI_DELETE} Remove Birthday",
+                accent=ACCENT_MUTED,
             ),
-            view=view,
         )
 
     async def on_confirm(interaction: discord.Interaction):
+        if view._locked:
+            return
+        view._locked = True
         ok, msg = await remove_user_birthday(target_user_id)
-        for item in view.children:
-            item.disabled = True
         view.stop()
-        color = discord.Color.green() if ok else discord.Color.red()
         await interaction.response.edit_message(
-            embed=_make_embed(msg, color=color),
-            view=view,
+            view=v2_card(
+                msg,
+                title=f"## {EMOJI_DELETE} Remove Birthday",
+                accent=ACCENT_SUCCESS if ok else ACCENT_DANGER,
+            ),
         )
 
     exit_btn.callback = on_exit
     confirm_btn.callback = on_confirm
-    view.add_item(exit_btn)
-    view.add_item(confirm_btn)
+    container.add_item(discord.ui.ActionRow(exit_btn, confirm_btn))
+    view.add_item(container)
 
-    return True, (_make_embed(prompt_desc, color=discord.Color.blurple(), note=footer_note), view)
+    return True, view
 
 
 async def add_birthday_message(message: str) -> tuple[bool, str]:
@@ -1076,7 +976,7 @@ async def list_birthday_messages() -> tuple[bool, str]:
         return True, f"No custom messages saved yet. Default fallback:\n> {DEFAULT_MESSAGE}"
 
     lines = [f"`{idx}.` {msg}" for idx, msg in enumerate(messages, start=1)]
-    return True, "**Saved Birthday Messages:**\n" + "\n".join(lines)
+    return True, "\n".join(lines)
 
 
 async def remove_birthday_message(index: int) -> tuple[bool, str]:
@@ -1122,11 +1022,11 @@ async def build_test_birthday_message(user: discord.User | discord.Member) -> tu
         day=user_entry.get("day", now_ist.day),
         month=user_entry.get("month", now_ist.month),
     )
-    return True, f"**Birthday Preview:**\n{preview}"
+    return True, preview
 
 
 # ==============================================================================
-# DAILY SCHEDULER LOOP (CHECKS EVERY MINUTE IN IST)
+# SCHEDULER LOOP (CHECKS EVERY MINUTE IN IST)
 # ==============================================================================
 
 @tasks.loop(minutes=1)
@@ -1194,7 +1094,6 @@ async def birthday_check_loop(client: discord.Client):
         if data.get("last_celebrated_year") == now_ist.year:
             continue
 
-        # Atomic claim BEFORE sending so restarts can never double-post
         claim_res = await col.update_one(
             {"_id": "users", f"entries.{uid_str}.last_celebrated_year": {"$ne": now_ist.year}},
             {"$set": {f"entries.{uid_str}.last_celebrated_year": now_ist.year}},
@@ -1223,9 +1122,16 @@ async def birthday_check_loop(client: discord.Client):
             month=data["month"],
         )
 
+        avatar_url = member.display_avatar.url if member and member.display_avatar else None
+        announce_view = v2_card(
+            text,
+            title=f"## {EMOJI_BIRTHDAY} Happy Birthday!",
+            accent=ACCENT_BIRTHDAY,
+            thumbnail_url=avatar_url,
+        )
         for ch in channels:
             try:
-                await ch.send(text)
+                await ch.send(view=announce_view)
             except Exception as e:
                 print(f"[BDAY] Failed to send birthday message for {uid_str} in {ch.id}: {e}")
 

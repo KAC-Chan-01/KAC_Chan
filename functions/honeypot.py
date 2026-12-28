@@ -6,6 +6,18 @@ import discord
 
 from functions.birthdays import get_ist_now
 from functions.database import get_db
+from functions.ui import (
+    ACCENT_DANGER,
+    ACCENT_MUTED,
+    ACCENT_PRIMARY,
+    ACCENT_SUCCESS,
+    ACCENT_WARNING,
+    EMOJI_HONEYPOT,
+    OwnedLayoutView,
+    v2_card,
+    v2_error,
+    v2_result,
+)
 
 COLLECTION = "honeypot"
 KICK_REASON = "Honeypot channel interaction"
@@ -251,8 +263,8 @@ async def set_honeypot_log_channel(channel: discord.TextChannel | None) -> tuple
     return True, f"Honeypot kick logs will be sent to {channel.mention} (make sure it is admin-only)."
 
 
-async def list_honeypot_channels(guild: discord.Guild) -> discord.Embed:
-    """Build an admin-only embed listing all registered honeypot channels in this guild."""
+async def list_honeypot_channels(guild: discord.Guild) -> discord.ui.LayoutView:
+    """Build an admin-only Components V2 panel listing all registered honeypot channels in this guild."""
     db = get_db()
     entries = {}
     if db is not None:
@@ -274,17 +286,18 @@ async def list_honeypot_channels(guild: discord.Guild) -> discord.Embed:
             stored_name = meta.get("name", "unknown") if isinstance(meta, dict) else "unknown"
             lines.append(f"- `#{stored_name}` (ID: `{cid}`) • *Channel missing / deleted*")
 
-    embed = discord.Embed(
-        title="Active Honeypot Channels",
-        description="\n".join(lines) if lines else "No honeypot channels are currently registered.",
-        color=discord.Color.orange(),
-    )
+    body = "\n".join(lines) if lines else "No honeypot channels are currently registered."
     if _log_channel_id:
         log_ch = guild.get_channel(_log_channel_id)
         log_label = log_ch.mention if log_ch else f"ID `{_log_channel_id}` (missing)"
-        embed.add_field(name="Admin Log Channel", value=log_label, inline=False)
-    embed.set_footer(text=f"{len(lines)} registered channel(s)")
-    return embed
+        body += f"\n\n**Admin Log Channel:** {log_label}"
+
+    return v2_card(
+        body,
+        title=f"## {EMOJI_HONEYPOT} Active Honeypot Channels",
+        footer=f"{len(lines)} registered channel(s)",
+        accent=ACCENT_WARNING,
+    )
 
 
 async def _log_kick_event(
@@ -294,7 +307,7 @@ async def _log_kick_event(
     succeeded: bool,
     detail: str,
 ) -> None:
-    """Log kick attempts to console and optional admin-only log channel."""
+    """Log kick attempts to console and optional admin-only log channel using Components V2."""
     now_ist = await get_ist_now()
     timestamp = now_ist.strftime("%Y-%m-%d %H:%M:%S IST")
     status = "SUCCESS" if succeeded else f"FAILED ({detail})"
@@ -310,18 +323,24 @@ async def _log_kick_event(
     if not isinstance(log_channel, discord.TextChannel):
         return
 
-    embed = discord.Embed(
-        title="Honeypot Triggered — Kick Succeeded" if succeeded else "Honeypot Triggered — Kick Failed",
-        color=discord.Color.red() if succeeded else discord.Color.gold(),
+    title = f"## {EMOJI_HONEYPOT} Honeypot Triggered — Kick Succeeded" if succeeded else f"## {EMOJI_HONEYPOT} Honeypot Triggered — Kick Failed"
+    body = (
+        f"**User:** {member} (`{member.id}`)\n"
+        f"**Channel:** `#{channel.name}` (`{channel.id}`)\n"
+        f"**Action:** Kick\n"
+        f"**Result:** {status}"
     )
-    embed.add_field(name="User", value=f"{member} (`{member.id}`)", inline=True)
-    embed.add_field(name="Channel", value=f"#{channel.name} (`{channel.id}`)", inline=True)
-    embed.add_field(name="Action", value="Kick", inline=True)
-    embed.add_field(name="Result", value=status, inline=False)
-    embed.set_footer(text=timestamp)
+    avatar_url = member.display_avatar.url if hasattr(member, "display_avatar") and member.display_avatar else None
+    view = v2_card(
+        body,
+        title=title,
+        footer=timestamp,
+        accent=ACCENT_DANGER if succeeded else ACCENT_WARNING,
+        thumbnail_url=avatar_url,
+    )
 
     try:
-        await log_channel.send(embed=embed)
+        await log_channel.send(view=view)
     except Exception as e:
         print(f"[HONEYPOT] Failed to send admin log message to {_log_channel_id}: {e}")
 
@@ -507,53 +526,66 @@ async def create_honeypot_channel(
     )
 
 
-class _CategorySelect(discord.ui.ChannelSelect):
-    def __init__(self, admin_user_id: int):
-        super().__init__(
-            placeholder="Select a category for the honeypot channel...",
-            channel_types=[discord.ChannelType.category],
-            min_values=1,
-            max_values=1,
+def build_honeypot_create_view(admin_user_id: int) -> discord.ui.LayoutView:
+    """Build the ephemeral Components V2 category-selection panel for /honeypot_create."""
+    view = OwnedLayoutView(owner_id=admin_user_id, timeout=180)
+    container = discord.ui.Container(accent_color=ACCENT_PRIMARY)
+    container.add_item(
+        discord.ui.TextDisplay(
+            f"## {EMOJI_HONEYPOT} Create Honeypot Channel\n"
+            "Select a category below to create an inconspicuous honeypot channel. "
+            "It will inherit that category's permissions."
         )
-        self.admin_user_id = admin_user_id
+    )
+    container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
 
-    async def callback(self, interaction: discord.Interaction):
-        if interaction.user.id != self.admin_user_id:
-            return await interaction.response.send_message(
-                "Only the administrator who started this setup can select a category.",
-                ephemeral=True,
-            )
+    cat_select = discord.ui.ChannelSelect(
+        placeholder="Select a category for the honeypot channel...",
+        channel_types=[discord.ChannelType.category],
+        min_values=1,
+        max_values=1,
+    )
+    exit_btn = discord.ui.Button(label="Exit", style=discord.ButtonStyle.danger)
+
+    async def on_category_select(interaction: discord.Interaction):
+        if view._locked:
+            return
         if not isinstance(interaction.user, discord.Member) or not interaction.user.guild_permissions.administrator:
             return await interaction.response.send_message(
-                "You need the **Administrator** permission to create a honeypot channel.",
+                view=v2_error("You need the **Administrator** permission to create a honeypot channel."),
                 ephemeral=True,
             )
 
-        selected = self.values[0]
+        selected = cat_select.values[0]
         live_category = interaction.guild.get_channel(selected.id) if interaction.guild else None
         if not isinstance(live_category, discord.CategoryChannel):
+            view.disable_all()
+            view.stop()
             return await interaction.response.edit_message(
-                content="The selected category no longer exists. Please run `/honeypot_create` again.",
-                view=None,
+                view=v2_error("The selected category no longer exists. Please run `/honeypot_create` again."),
             )
 
+        view._locked = True
         await interaction.response.defer(ephemeral=True)
-        _, reply = await create_honeypot_channel(interaction.guild, live_category, interaction.user.id)
-
-        # Disable selector after completion
-        self.disabled = True
+        ok, reply = await create_honeypot_channel(interaction.guild, live_category, interaction.user.id)
+        view.disable_all()
+        view.stop()
+        result_view = v2_result(ok, reply, title="Honeypot Channel" if ok else "Honeypot Error")
         try:
-            await interaction.edit_original_response(content=reply, view=None)
+            await interaction.edit_original_response(view=result_view)
         except discord.HTTPException:
-            await interaction.followup.send(reply, ephemeral=True)
+            await interaction.followup.send(view=result_view, ephemeral=True)
 
+    async def on_exit(interaction: discord.Interaction):
+        view.disable_all()
+        view.stop()
+        await interaction.response.edit_message(
+            view=v2_card("Exited without creating a honeypot channel.", title=f"## {EMOJI_HONEYPOT} Create Honeypot Channel", accent=ACCENT_MUTED),
+        )
 
-class HoneypotCategoryView(discord.ui.View):
-    def __init__(self, admin_user_id: int):
-        super().__init__(timeout=120)
-        self.add_item(_CategorySelect(admin_user_id))
-
-
-def build_honeypot_create_view(admin_user_id: int) -> discord.ui.View:
-    """Build the ephemeral category-selection UI view for /honeypot_create."""
-    return HoneypotCategoryView(admin_user_id)
+    cat_select.callback = on_category_select
+    exit_btn.callback = on_exit
+    container.add_item(discord.ui.ActionRow(cat_select))
+    container.add_item(discord.ui.ActionRow(exit_btn))
+    view.add_item(container)
+    return view

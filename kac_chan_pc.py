@@ -23,7 +23,7 @@ from functions.birthdays import (
     build_test_birthday_message,
     ensure_birthday_sections,
     get_ist_now,
-    get_user_birthday,
+    get_user_birthday_view,
     list_birthday_messages,
     remove_birthday_message,
     start_birthday_loop,
@@ -42,9 +42,9 @@ from functions.honeypot import (
 from functions.leveling import (
     admin_modify_xp,
     admin_reset_xp,
-    build_config_embed,
-    build_leaderboard_embed,
-    build_level_embed,
+    build_config_view,
+    build_leaderboard_view,
+    build_level_view,
     ensure_leveling_sections,
     flush_all_voice_sessions,
     get_voice_runtime_stats,
@@ -67,6 +67,19 @@ from functions.rank_card import (
     save_card_prefs,
 )
 from functions.state import BotState, derive_role_menu_state, get_system_snapshot, transition
+from functions.ui import (
+    ACCENT_BIRTHDAY,
+    ACCENT_PRIMARY,
+    ACCENT_TEAL,
+    EMOJI_BIRTHDAY,
+    EMOJI_STATUS,
+    OwnedLayoutView,
+    v2_card,
+    v2_error,
+    v2_info,
+    v2_result,
+    v2_success,
+)
 
 # 1. Load token from .env (or token.env) next to this file
 BASE_DIR = Path(__file__).resolve().parent
@@ -163,15 +176,22 @@ async def on_voice_state_update(member: discord.Member, before: discord.VoiceSta
     await handle_voice_state_update(member, before, after)
 
 
+async def _deny_admin(interaction: discord.Interaction) -> None:
+    await interaction.response.send_message(
+        view=v2_error("You don't have permission for this command."),
+        ephemeral=True,
+    )
+
+
 # 4. Auto Roles (Admin-Only & Ephemeral, MongoDB-backed)
 # --- Basic Roles (multi-select dropdown) ---
-@client.tree.command(name="basic_role_set", description="Set channel and embed message for Basic Roles")
+@client.tree.command(name="basic_role_set", description="Set channel and panel message for Basic Roles")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
 @app_commands.describe(channel="Channel to post Basic Roles in", reset_roles="Clear existing Basic Roles list too?")
 async def basic_role_set(interaction: discord.Interaction, channel: discord.TextChannel, reset_roles: bool = False):
     if not interaction.user.guild_permissions.administrator:
-        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
+        return await _deny_admin(interaction)
     await interaction.response.send_modal(build_role_setup_modal("basic_roles", channel, reset_roles))
 
 
@@ -180,33 +200,34 @@ async def basic_role_set(interaction: discord.Interaction, channel: discord.Text
 @app_commands.default_permissions(administrator=True)
 async def basic_role_modify(interaction: discord.Interaction):
     if not interaction.user.guild_permissions.administrator:
-        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
-    ok, result = await build_role_modify_panel("basic_roles")
+        return await _deny_admin(interaction)
+    ok, result = await build_role_modify_panel("basic_roles", interaction.user.id)
     if ok:
-        embed, view = result
-        await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+        await interaction.response.send_message(view=result, ephemeral=True)
+        if isinstance(result, OwnedLayoutView):
+            result.message = await interaction.original_response()
     else:
-        await interaction.response.send_message(result, ephemeral=True)
+        await interaction.response.send_message(view=v2_error(result), ephemeral=True)
 
 
-@client.tree.command(name="basic_role_post", description="Preview Basic Roles embed ephemerally, then confirm to post")
+@client.tree.command(name="basic_role_post", description="Preview Basic Roles panel ephemerally, then confirm to post")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
 async def basic_role_post(interaction: discord.Interaction):
     if not interaction.user.guild_permissions.administrator:
-        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
+        return await _deny_admin(interaction)
     await interaction.response.defer(ephemeral=True)
     await send_role_post_preview(client, interaction, "basic_roles")
 
 
 # --- Anniversary Roles (single-select buttons) ---
-@client.tree.command(name="anniversary_role_set", description="Set channel and embed message for Anniversary Roles")
+@client.tree.command(name="anniversary_role_set", description="Set channel and panel message for Anniversary Roles")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
 @app_commands.describe(channel="Channel to post Anniversary Roles in", reset_roles="Clear existing Anniversary Roles list too?")
 async def anniversary_role_set(interaction: discord.Interaction, channel: discord.TextChannel, reset_roles: bool = False):
     if not interaction.user.guild_permissions.administrator:
-        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
+        return await _deny_admin(interaction)
     await interaction.response.send_modal(build_role_setup_modal("anniv_roles", channel, reset_roles))
 
 
@@ -215,21 +236,22 @@ async def anniversary_role_set(interaction: discord.Interaction, channel: discor
 @app_commands.default_permissions(administrator=True)
 async def anniversary_role_modify(interaction: discord.Interaction):
     if not interaction.user.guild_permissions.administrator:
-        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
-    ok, result = await build_role_modify_panel("anniv_roles")
+        return await _deny_admin(interaction)
+    ok, result = await build_role_modify_panel("anniv_roles", interaction.user.id)
     if ok:
-        embed, view = result
-        await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+        await interaction.response.send_message(view=result, ephemeral=True)
+        if isinstance(result, OwnedLayoutView):
+            result.message = await interaction.original_response()
     else:
-        await interaction.response.send_message(result, ephemeral=True)
+        await interaction.response.send_message(view=v2_error(result), ephemeral=True)
 
 
-@client.tree.command(name="anniversary_role_post", description="Preview Anniversary Roles embed ephemerally, then confirm to post")
+@client.tree.command(name="anniversary_role_post", description="Preview Anniversary Roles panel ephemerally, then confirm to post")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
 async def anniversary_role_post(interaction: discord.Interaction):
     if not interaction.user.guild_permissions.administrator:
-        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
+        return await _deny_admin(interaction)
     await interaction.response.defer(ephemeral=True)
     await send_role_post_preview(client, interaction, "anniv_roles")
 
@@ -241,8 +263,8 @@ async def anniversary_role_post(interaction: discord.Interaction):
 async def birthday_self(interaction: discord.Interaction, user: discord.Member | None = None):
     is_admin = isinstance(interaction.user, discord.Member) and interaction.user.guild_permissions.administrator
     target = user or interaction.user
-    _, reply = await get_user_birthday(target.id, interaction.user.id, is_admin=is_admin)
-    await interaction.response.send_message(reply, ephemeral=True)
+    view = await get_user_birthday_view(target.id, interaction.user.id, is_admin=is_admin)
+    await interaction.response.send_message(view=view, ephemeral=True)
 
 
 @client.tree.command(name="birthday_modify", description="Add or modify your birthday and privacy setting")
@@ -251,10 +273,11 @@ async def birthday_modify(interaction: discord.Interaction):
     is_admin = isinstance(interaction.user, discord.Member) and interaction.user.guild_permissions.administrator
     ok, result = await build_birthday_modify_panel(interaction.user.id, is_admin=is_admin)
     if ok:
-        embed, view = result
-        await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+        await interaction.response.send_message(view=result, ephemeral=True)
+        if isinstance(result, OwnedLayoutView):
+            result.message = await interaction.original_response()
     else:
-        await interaction.response.send_message(result, ephemeral=True)
+        await interaction.response.send_message(view=v2_error(result), ephemeral=True)
 
 
 @client.tree.command(name="birthday_remove", description="Remove your saved birthday (admins can also remove another member's)")
@@ -270,12 +293,13 @@ async def birthday_remove(interaction: discord.Interaction, users: discord.Membe
         if not is_admin and users is not None and users.id != interaction.user.id:
             footer_note = "Only admins can remove other members' birthdays — targeting your own instead."
 
-    ok, result = await build_birthday_remove_panel(target_id, footer_note=footer_note)
+    ok, result = await build_birthday_remove_panel(target_id, interaction.user.id, footer_note=footer_note)
     if ok:
-        embed, view = result
-        await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+        await interaction.response.send_message(view=result, ephemeral=True)
+        if isinstance(result, OwnedLayoutView):
+            result.message = await interaction.original_response()
     else:
-        await interaction.response.send_message(result, ephemeral=True)
+        await interaction.response.send_message(view=v2_error(result), ephemeral=True)
 
 
 @client.tree.command(name="calendar", description="View upcoming server birthdays (birth years stay hidden)")
@@ -284,10 +308,9 @@ async def birthday_remove(interaction: discord.Interaction, users: discord.Membe
 async def birthday_calendar(interaction: discord.Interaction, days: app_commands.Range[int, 1, 365] = 30):
     ok, result = await build_birthday_calendar(interaction.guild, days)
     if ok:
-        await interaction.response.send_message(embed=result)
+        await interaction.response.send_message(view=result)
     else:
-        await interaction.response.send_message(result, ephemeral=True)
-
+        await interaction.response.send_message(view=v2_error(result), ephemeral=True)
 
 
 @client.tree.command(name="birthday_set", description="Configure birthday announcement channel, role, and ping time")
@@ -295,13 +318,14 @@ async def birthday_calendar(interaction: discord.Interaction, days: app_commands
 @app_commands.default_permissions(administrator=True)
 async def birthday_set(interaction: discord.Interaction):
     if not interaction.user.guild_permissions.administrator:
-        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
-    ok, result = await build_birthday_config_panel()
+        return await _deny_admin(interaction)
+    ok, result = await build_birthday_config_panel(interaction.user.id)
     if ok:
-        embed, view = result
-        await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+        await interaction.response.send_message(view=result, ephemeral=True)
+        if isinstance(result, OwnedLayoutView):
+            result.message = await interaction.original_response()
     else:
-        await interaction.response.send_message(result, ephemeral=True)
+        await interaction.response.send_message(view=v2_error(result), ephemeral=True)
 
 
 @client.tree.command(name="birthday_add_message", description="Add a birthday message to the random pool")
@@ -310,9 +334,9 @@ async def birthday_set(interaction: discord.Interaction):
 @app_commands.describe(message="Message text (supports {user} and optional {age} placeholders)")
 async def birthday_add_message(interaction: discord.Interaction, message: str):
     if not interaction.user.guild_permissions.administrator:
-        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
-    _, reply = await add_birthday_message(message)
-    await interaction.response.send_message(reply, ephemeral=True)
+        return await _deny_admin(interaction)
+    ok, reply = await add_birthday_message(message)
+    await interaction.response.send_message(view=v2_result(ok, reply), ephemeral=True)
 
 
 @client.tree.command(name="birthday_messages", description="View all saved birthday messages")
@@ -320,9 +344,10 @@ async def birthday_add_message(interaction: discord.Interaction, message: str):
 @app_commands.default_permissions(administrator=True)
 async def birthday_messages(interaction: discord.Interaction):
     if not interaction.user.guild_permissions.administrator:
-        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
-    _, reply = await list_birthday_messages()
-    await interaction.response.send_message(reply, ephemeral=True)
+        return await _deny_admin(interaction)
+    ok, reply = await list_birthday_messages()
+    view = v2_card(reply, title=f"### {EMOJI_BIRTHDAY} Saved Birthday Messages", accent=ACCENT_BIRTHDAY) if ok else v2_error(reply)
+    await interaction.response.send_message(view=view, ephemeral=True)
 
 
 @client.tree.command(name="birthday_remove_message", description="Remove a saved birthday message by its number")
@@ -331,9 +356,9 @@ async def birthday_messages(interaction: discord.Interaction):
 @app_commands.describe(number="Message number from /birthday_messages")
 async def birthday_remove_message(interaction: discord.Interaction, number: int):
     if not interaction.user.guild_permissions.administrator:
-        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
-    _, reply = await remove_birthday_message(number)
-    await interaction.response.send_message(reply, ephemeral=True)
+        return await _deny_admin(interaction)
+    ok, reply = await remove_birthday_message(number)
+    await interaction.response.send_message(view=v2_result(ok, reply), ephemeral=True)
 
 
 @client.tree.command(name="birthday_test", description="Preview a random birthday message for a user")
@@ -342,9 +367,10 @@ async def birthday_remove_message(interaction: discord.Interaction, number: int)
 @app_commands.describe(user="Member to preview the birthday message for")
 async def birthday_test(interaction: discord.Interaction, user: discord.Member):
     if not interaction.user.guild_permissions.administrator:
-        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
-    _, reply = await build_test_birthday_message(user)
-    await interaction.response.send_message(reply, ephemeral=True)
+        return await _deny_admin(interaction)
+    ok, reply = await build_test_birthday_message(user)
+    view = v2_card(reply, title=f"### {EMOJI_BIRTHDAY} Birthday Message Preview", accent=ACCENT_BIRTHDAY) if ok else v2_error(reply)
+    await interaction.response.send_message(view=view, ephemeral=True)
 
 
 # 6. Leveling (Chat & Voice XP, Curves & Multipliers)
@@ -361,11 +387,11 @@ async def birthday_test(interaction: discord.Interaction, user: discord.Member):
 )
 async def level_cmd(interaction: discord.Interaction, user: discord.Member | None = None, view: str = "all"):
     target = user or interaction.user
-    ok, result = await build_level_embed(target, view)
+    ok, result = await build_level_view(target, view)
     if ok:
-        await interaction.response.send_message(embed=result)
+        await interaction.response.send_message(view=result)
     else:
-        await interaction.response.send_message(result, ephemeral=True)
+        await interaction.response.send_message(view=v2_error(result), ephemeral=True)
 
 
 @client.tree.command(name="leaderboard", description="View the server XP leaderboard")
@@ -379,11 +405,13 @@ async def level_cmd(interaction: discord.Interaction, user: discord.Member | Non
     ]
 )
 async def leaderboard_cmd(interaction: discord.Interaction, category: str = "total", page: int = 1):
-    ok, result = await build_leaderboard_embed(interaction.guild, category, page)
+    ok, result = await build_leaderboard_view(interaction.guild, category, page, owner_id=interaction.user.id)
     if ok:
-        await interaction.response.send_message(embed=result)
+        await interaction.response.send_message(view=result)
+        if isinstance(result, OwnedLayoutView):
+            result.message = await interaction.original_response()
     else:
-        await interaction.response.send_message(result, ephemeral=True)
+        await interaction.response.send_message(view=v2_error(result), ephemeral=True)
 
 
 @client.tree.command(name="xp_give", description="Give Chat or Voice XP to a member")
@@ -398,9 +426,9 @@ async def leaderboard_cmd(interaction: discord.Interaction, category: str = "tot
 )
 async def xp_give(interaction: discord.Interaction, user: discord.Member, category: str, amount: app_commands.Range[int, 1, 10000000]):
     if not interaction.user.guild_permissions.administrator:
-        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
-    _, reply = await admin_modify_xp(user, category, amount)
-    await interaction.response.send_message(reply, ephemeral=True)
+        return await _deny_admin(interaction)
+    ok, reply = await admin_modify_xp(user, category, amount)
+    await interaction.response.send_message(view=v2_result(ok, reply), ephemeral=True)
 
 
 @client.tree.command(name="xp_remove", description="Remove Chat or Voice XP from a member")
@@ -415,9 +443,9 @@ async def xp_give(interaction: discord.Interaction, user: discord.Member, catego
 )
 async def xp_remove(interaction: discord.Interaction, user: discord.Member, category: str, amount: app_commands.Range[int, 1, 10000000]):
     if not interaction.user.guild_permissions.administrator:
-        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
-    _, reply = await admin_modify_xp(user, category, -amount)
-    await interaction.response.send_message(reply, ephemeral=True)
+        return await _deny_admin(interaction)
+    ok, reply = await admin_modify_xp(user, category, -amount)
+    await interaction.response.send_message(view=v2_result(ok, reply), ephemeral=True)
 
 
 @client.tree.command(name="xp_reset", description="Reset a member's Chat, Voice, or all XP")
@@ -433,9 +461,9 @@ async def xp_remove(interaction: discord.Interaction, user: discord.Member, cate
 )
 async def xp_reset(interaction: discord.Interaction, user: discord.Member, category: str = "all"):
     if not interaction.user.guild_permissions.administrator:
-        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
-    _, reply = await admin_reset_xp(user, category)
-    await interaction.response.send_message(reply, ephemeral=True)
+        return await _deny_admin(interaction)
+    ok, reply = await admin_reset_xp(user, category)
+    await interaction.response.send_message(view=v2_result(ok, reply), ephemeral=True)
 
 
 @client.tree.command(name="xp_config", description="View current leveling rates, curves, exclusions, multipliers, and rewards")
@@ -443,12 +471,12 @@ async def xp_reset(interaction: discord.Interaction, user: discord.Member, categ
 @app_commands.default_permissions(administrator=True)
 async def xp_config(interaction: discord.Interaction):
     if not interaction.user.guild_permissions.administrator:
-        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
-    ok, result = await build_config_embed(interaction.guild)
+        return await _deny_admin(interaction)
+    ok, result = await build_config_view(interaction.guild)
     if ok:
-        await interaction.response.send_message(embed=result, ephemeral=True)
+        await interaction.response.send_message(view=result, ephemeral=True)
     else:
-        await interaction.response.send_message(result, ephemeral=True)
+        await interaction.response.send_message(view=v2_error(result), ephemeral=True)
 
 
 @client.tree.command(name="xp_set_rates", description="Configure Chat and Voice XP rates and anti-spam rules")
@@ -478,8 +506,8 @@ async def xp_set_rates(
     voice_interval: int | None = None,
 ):
     if not interaction.user.guild_permissions.administrator:
-        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
-    _, reply = await update_xp_rates(
+        return await _deny_admin(interaction)
+    ok, reply = await update_xp_rates(
         chat_enabled=chat_enabled,
         chat_min=chat_min,
         chat_max=chat_max,
@@ -490,7 +518,7 @@ async def xp_set_rates(
         voice_xp=voice_xp,
         voice_interval=voice_interval,
     )
-    await interaction.response.send_message(reply, ephemeral=True)
+    await interaction.response.send_message(view=v2_result(ok, reply), ephemeral=True)
 
 
 @client.tree.command(name="xp_set_curve", description="Set XP curve (polynomial, linear, exponential, or custom formula)")
@@ -530,10 +558,10 @@ async def xp_set_curve(
     max_level: int | None = None,
 ):
     if not interaction.user.guild_permissions.administrator:
-        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
+        return await _deny_admin(interaction)
     await interaction.response.defer(ephemeral=True)
-    _, reply = await update_xp_curve(category, curve_type, param_a, param_b, param_c, formula, max_level)
-    await interaction.followup.send(reply, ephemeral=True)
+    ok, reply = await update_xp_curve(category, curve_type, param_a, param_b, param_c, formula, max_level)
+    await interaction.followup.send(view=v2_result(ok, reply), ephemeral=True)
 
 
 @client.tree.command(name="xp_exclude", description="Add or remove excluded channels/roles from earning XP")
@@ -559,14 +587,14 @@ async def xp_exclude(
     role: discord.Role | None = None,
 ):
     if not interaction.user.guild_permissions.administrator:
-        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
-    _, reply = await update_xp_exclusion(
+        return await _deny_admin(interaction)
+    ok, reply = await update_xp_exclusion(
         target,
         action,
         channel_id=channel.id if channel else None,
         role_id=role.id if role else None,
     )
-    await interaction.response.send_message(reply, ephemeral=True)
+    await interaction.response.send_message(view=v2_result(ok, reply), ephemeral=True)
 
 
 @client.tree.command(name="xp_mult_role", description="Set or remove a role XP multiplier (or change stacking policy)")
@@ -599,15 +627,15 @@ async def xp_mult_role(
     stacking: str | None = None,
 ):
     if not interaction.user.guild_permissions.administrator:
-        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
-    _, reply = await update_role_multiplier(
+        return await _deny_admin(interaction)
+    ok, reply = await update_role_multiplier(
         action,
         role_id=role.id if role else None,
         chat_mult=chat_mult,
         voice_mult=voice_mult,
         stacking=stacking,
     )
-    await interaction.response.send_message(reply, ephemeral=True)
+    await interaction.response.send_message(view=v2_result(ok, reply), ephemeral=True)
 
 
 @client.tree.command(name="xp_mult_event", description="Add or remove a scheduled IST XP multiplier event")
@@ -656,9 +684,9 @@ async def xp_mult_event(
     stacking: str | None = None,
 ):
     if not interaction.user.guild_permissions.administrator:
-        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
-    _, reply = await update_event_multiplier(action, name, multiplier, categories, start, end, recurrence, stacking)
-    await interaction.response.send_message(reply, ephemeral=True)
+        return await _deny_admin(interaction)
+    ok, reply = await update_event_multiplier(action, name, multiplier, categories, start, end, recurrence, stacking)
+    await interaction.response.send_message(view=v2_result(ok, reply), ephemeral=True)
 
 
 @client.tree.command(name="xp_reward_set", description="Add/remove a level reward role or switch Stackable vs Progressive mode")
@@ -698,9 +726,9 @@ async def xp_reward_set(
     enabled: bool | None = None,
 ):
     if not interaction.user.guild_permissions.administrator:
-        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
-    _, reply = await update_level_reward(interaction.guild, action, category, level, role, mode, enabled)
-    await interaction.response.send_message(reply, ephemeral=True)
+        return await _deny_admin(interaction)
+    ok, reply = await update_level_reward(interaction.guild, action, category, level, role, mode, enabled)
+    await interaction.response.send_message(view=v2_result(ok, reply), ephemeral=True)
 
 
 @client.tree.command(name="xp_reward_sync", description="Bulk-sync level reward roles across all server members")
@@ -708,10 +736,10 @@ async def xp_reward_set(
 @app_commands.default_permissions(administrator=True)
 async def xp_reward_sync(interaction: discord.Interaction):
     if not interaction.user.guild_permissions.administrator:
-        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
+        return await _deny_admin(interaction)
     await interaction.response.defer(ephemeral=True)
-    _, reply = await sync_all_rewards(interaction.guild)
-    await interaction.followup.send(reply, ephemeral=True)
+    ok, reply = await sync_all_rewards(interaction.guild)
+    await interaction.followup.send(view=v2_result(ok, reply), ephemeral=True)
 
 
 # --- Rank Cards (Pillow PNG) ---
@@ -808,32 +836,34 @@ async def rankcard_reset(interaction: discord.Interaction):
 @app_commands.default_permissions(administrator=True)
 async def honeypot_create(interaction: discord.Interaction):
     if not isinstance(interaction.user, discord.Member) or not interaction.user.guild_permissions.administrator:
-        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
+        return await _deny_admin(interaction)
 
     bot_member = interaction.guild.me if interaction.guild else None
     if bot_member is None:
-        return await interaction.response.send_message("Could not verify bot permissions in this server.", ephemeral=True)
+        return await interaction.response.send_message(
+            view=v2_error("Could not verify bot permissions in this server."),
+            ephemeral=True,
+        )
     if not bot_member.guild_permissions.manage_channels:
         return await interaction.response.send_message(
-            "I need the **Manage Channels** permission to create a honeypot channel.",
+            view=v2_error("I need the **Manage Channels** permission to create a honeypot channel."),
             ephemeral=True,
         )
     if not bot_member.guild_permissions.kick_members:
         return await interaction.response.send_message(
-            "I need the **Kick Members** permission before creating a honeypot channel.",
+            view=v2_error("I need the **Kick Members** permission before creating a honeypot channel."),
             ephemeral=True,
         )
     if not interaction.guild.categories:
         return await interaction.response.send_message(
-            "This server has no channel categories. Create a category first, then run `/honeypot_create`.",
+            view=v2_error("This server has no channel categories. Create a category first, then run `/honeypot_create`."),
             ephemeral=True,
         )
 
-    await interaction.response.send_message(
-        "Select a category below to create a new honeypot channel:",
-        view=build_honeypot_create_view(interaction.user.id),
-        ephemeral=True,
-    )
+    view = build_honeypot_create_view(interaction.user.id)
+    await interaction.response.send_message(view=view, ephemeral=True)
+    if isinstance(view, OwnedLayoutView):
+        view.message = await interaction.original_response()
 
 
 @client.tree.command(name="honeypot_list", description="List all active registered honeypot channels")
@@ -841,9 +871,9 @@ async def honeypot_create(interaction: discord.Interaction):
 @app_commands.default_permissions(administrator=True)
 async def honeypot_list(interaction: discord.Interaction):
     if not isinstance(interaction.user, discord.Member) or not interaction.user.guild_permissions.administrator:
-        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
-    embed = await list_honeypot_channels(interaction.guild)
-    await interaction.response.send_message(embed=embed, ephemeral=True)
+        return await _deny_admin(interaction)
+    view = await list_honeypot_channels(interaction.guild)
+    await interaction.response.send_message(view=view, ephemeral=True)
 
 
 @client.tree.command(name="honeypot_log", description="Set or clear the private admin log channel for honeypot kicks")
@@ -852,94 +882,88 @@ async def honeypot_list(interaction: discord.Interaction):
 @app_commands.describe(channel="Admin-only channel for honeypot kick logs (leave empty to clear)")
 async def honeypot_log(interaction: discord.Interaction, channel: discord.TextChannel | None = None):
     if not isinstance(interaction.user, discord.Member) or not interaction.user.guild_permissions.administrator:
-        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
-    _, reply = await set_honeypot_log_channel(channel)
-    await interaction.response.send_message(reply, ephemeral=True)
+        return await _deny_admin(interaction)
+    ok, reply = await set_honeypot_log_channel(channel)
+    await interaction.response.send_message(view=v2_result(ok, reply), ephemeral=True)
 
 
 # 8. Utility & Admin Commands
 @client.tree.command(name="ping", description="Check latency")
 async def ping(interaction: discord.Interaction):
     latency_ms = round(client.latency * 1000)
-    await interaction.response.send_message(f"Ping: {latency_ms}ms", ephemeral=True)
+    await interaction.response.send_message(view=v2_info(f"🏓 Pong! Latency: **{latency_ms}ms**"), ephemeral=True)
 
 
 @client.tree.command(name="toss", description="Toss a coin")
 async def toss(interaction: discord.Interaction):
     result = random.choice(["Heads", "Tails"])
-    await interaction.response.send_message(result, delete_after=180)
+    await interaction.response.send_message(view=v2_info(f"🪙 **{result}**"), delete_after=180)
 
 
 @client.tree.command(name="help", description="View available bot commands grouped by feature")
 async def help_cmd(interaction: discord.Interaction):
     is_admin = isinstance(interaction.user, discord.Member) and interaction.user.guild_permissions.administrator
 
+    layout = discord.ui.LayoutView(timeout=None)
+    container = discord.ui.Container(accent_color=ACCENT_PRIMARY)
+    container.add_item(discord.ui.TextDisplay("### 📖 KAC Chan Help"))
+    container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
+
     if is_admin:
-        description = (
-            "# 🎭 Auto Roles\n"
-            "### User Commands\n"
-            "*Use the posted role dropdown/buttons & remove button*\n"
-            "### Admin Commands\n"
-            "`/basic_role_set`, `/basic_role_modify`, `/basic_role_post`\n"
-            "`/anniversary_role_set`, `/anniversary_role_modify`, `/anniversary_role_post`\n\n"
-
-            "# 🎂 Birthdays\n"
-            "### User Commands\n"
-            "`/birthday`, `/birthday_modify`, `/birthday_remove`, `/calendar`\n"
-            "### Admin Commands\n"
-            "`/birthday_set`, `/birthday_add_message`, `/birthday_messages`, `/birthday_remove_message`, `/birthday_test`\n\n"
-
-            "# 📈 Leveling, XP & Role Rewards\n"
-            "### User Commands\n"
-            "`/level`, `/leaderboard`\n"
-            "### Admin Commands\n"
-            "`/xp_give`, `/xp_remove`, `/xp_reset`, `/xp_config`, `/xp_set_rates`, `/xp_set_curve`, `/xp_exclude`, `/xp_mult_role`, `/xp_mult_event`, `/xp_reward_set`, `/xp_reward_sync`\n\n"
-
-            "# 🖼️ Rank Cards (PNG)\n"
-            "### User Commands\n"
-            "`/rank`, `/rankcard_set`, `/rankcard_bg`, `/rankcard_reset`\n"
-            "### Admin Commands\n"
-            "*None*\n\n"
-
-            "# 🛠️ Utility & Admin Tools\n"
-            "### User Commands\n"
-            "`/ping`, `/toss`, `/help`\n"
-            "### Admin Commands\n"
-            "`/status`, `/hello`, `/getuser`, `/getuserpic`, `/say`\n\n"
-
-            "# 🛡️ Honeypot\n"
-            "### User Commands\n"
-            "*None*\n"
-            "### Admin Commands\n"
-            "`/honeypot_create`, `/honeypot_list`, `/honeypot_log`"
-        )
+        sections = [
+            (
+                "**🎭 Auto Roles**\n"
+                "User: *Use the posted role dropdown/buttons & remove button*\n"
+                "Admin: `/basic_role_set`, `/basic_role_modify`, `/basic_role_post`, "
+                "`/anniversary_role_set`, `/anniversary_role_modify`, `/anniversary_role_post`"
+            ),
+            (
+                "**🎂 Birthdays**\n"
+                "User: `/birthday`, `/birthday_modify`, `/birthday_remove`, `/calendar`\n"
+                "Admin: `/birthday_set`, `/birthday_add_message`, `/birthday_messages`, "
+                "`/birthday_remove_message`, `/birthday_test`"
+            ),
+            (
+                "**📈 Leveling, XP & Role Rewards**\n"
+                "User: `/level`, `/leaderboard`\n"
+                "Admin: `/xp_give`, `/xp_remove`, `/xp_reset`, `/xp_config`, `/xp_set_rates`, "
+                "`/xp_set_curve`, `/xp_exclude`, `/xp_mult_role`, `/xp_mult_event`, "
+                "`/xp_reward_set`, `/xp_reward_sync`"
+            ),
+            (
+                "**🖼️ Rank Cards (PNG)**\n"
+                "User: `/rank`, `/rankcard_set`, `/rankcard_bg`, `/rankcard_reset`"
+            ),
+            (
+                "**🛠️ Utility & Admin Tools**\n"
+                "User: `/ping`, `/toss`, `/help`\n"
+                "Admin: `/status`, `/hello`, `/getuser`, `/getuserpic`, `/say`"
+            ),
+            (
+                "**🛡️ Honeypot**\n"
+                "Admin: `/honeypot_create`, `/honeypot_list`, `/honeypot_log`"
+            ),
+        ]
         footer = "43 total commands • 13 User | 30 Admin"
     else:
-        description = (
-            "# 🎭 Auto Roles\n"
-            "*Use the posted role dropdown/buttons & remove button*\n\n"
-
-            "# 🎂 Birthdays\n"
-            "`/birthday`, `/birthday_modify`, `/birthday_remove`, `/calendar`\n\n"
-
-            "# 📈 Leveling & XP\n"
-            "`/level`, `/leaderboard`\n\n"
-
-            "# 🖼️ Rank Cards (PNG)\n"
-            "`/rank`, `/rankcard_set`, `/rankcard_bg`, `/rankcard_reset`\n\n"
-
-            "# 🛠️ Utility\n"
-            "`/ping`, `/toss`, `/help`"
-        )
+        sections = [
+            "**🎭 Auto Roles**\n*Use the posted role dropdown/buttons & remove button*",
+            "**🎂 Birthdays**\n`/birthday`, `/birthday_modify`, `/birthday_remove`, `/calendar`",
+            "**📈 Leveling & XP**\n`/level`, `/leaderboard`",
+            "**🖼️ Rank Cards (PNG)**\n`/rank`, `/rankcard_set`, `/rankcard_bg`, `/rankcard_reset`",
+            "**🛠️ Utility**\n`/ping`, `/toss`, `/help`",
+        ]
         footer = "13 user commands"
 
-    embed = discord.Embed(
-        title="Help",
-        description=description,
-        color=discord.Color.blurple(),
-    )
-    embed.set_footer(text=footer)
-    await interaction.response.send_message(embed=embed, ephemeral=True)
+    for idx, block in enumerate(sections):
+        container.add_item(discord.ui.TextDisplay(block))
+        if idx < len(sections) - 1:
+            container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
+
+    container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
+    container.add_item(discord.ui.TextDisplay(f"-# {footer}"))
+    layout.add_item(container)
+    await interaction.response.send_message(view=layout, ephemeral=True)
 
 
 @client.tree.command(name="status", description="View live health and state of all KAC Chan subsystems")
@@ -947,7 +971,7 @@ async def help_cmd(interaction: discord.Interaction):
 @app_commands.default_permissions(administrator=True)
 async def status_cmd(interaction: discord.Interaction):
     if not interaction.user.guild_permissions.administrator:
-        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
+        return await _deny_admin(interaction)
 
     snap = get_system_snapshot()
     vstats = get_voice_runtime_stats()
@@ -971,19 +995,30 @@ async def status_cmd(interaction: discord.Interaction):
     vc_s = snap["voice"]
     per_s = snap["persona"]
 
-    embed = discord.Embed(title="🩺 KAC Chan System Status", color=discord.Color.teal())
-    embed.add_field(name="Bot", value=f"`{bot_s['state']}` • {latency_ms}ms\n{bot_s['detail']}", inline=True)
-    embed.add_field(name="MongoDB", value=f"`{db_s['state']}`\n{db_s['detail']}", inline=True)
-    embed.add_field(name="IST Clock", value=f"`{clk_s['state']}`\n{now_ist.strftime('%Y-%m-%d %H:%M:%S IST')}", inline=True)
-    embed.add_field(
-        name="Voice XP Engine",
-        value=f"`{vc_s['state']}` • Active: **{vstats['active_sessions']}** | Pending flush: **{vstats['pending_flushes']}**",
-        inline=False,
+    layout = discord.ui.LayoutView(timeout=None)
+    container = discord.ui.Container(accent_color=ACCENT_TEAL)
+    container.add_item(discord.ui.TextDisplay(f"### {EMOJI_STATUS} KAC Chan System Status"))
+    container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
+    container.add_item(
+        discord.ui.TextDisplay(
+            f"**Bot:** `{bot_s['state']}` • {latency_ms}ms — {bot_s['detail']}\n"
+            f"**MongoDB:** `{db_s['state']}` — {db_s['detail']}\n"
+            f"**IST Clock:** `{clk_s['state']}` — {now_ist.strftime('%Y-%m-%d %H:%M:%S IST')}"
+        )
     )
-    embed.add_field(name="Persona Loop", value=f"`{per_s['state']}` • {per_s['detail']}", inline=False)
-    embed.add_field(name="Honeypot", value=f"Active channels: **{get_honeypot_count()}**", inline=False)
-    embed.add_field(name="Auto-Role Menus", value="\n".join(role_lines), inline=False)
-    await interaction.response.send_message(embed=embed, ephemeral=True)
+    container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
+    container.add_item(
+        discord.ui.TextDisplay(
+            f"**Voice XP Engine:** `{vc_s['state']}` • Active: **{vstats['active_sessions']}** | "
+            f"Pending flush: **{vstats['pending_flushes']}**\n"
+            f"**Persona Loop:** `{per_s['state']}` • {per_s['detail']}\n"
+            f"**Honeypot:** Active channels: **{get_honeypot_count()}**"
+        )
+    )
+    container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
+    container.add_item(discord.ui.TextDisplay("**Auto-Role Menus**\n" + "\n".join(role_lines)))
+    layout.add_item(container)
+    await interaction.response.send_message(view=layout, ephemeral=True)
 
 
 @client.tree.command(name="hello", description="Simple test command")
@@ -991,10 +1026,9 @@ async def status_cmd(interaction: discord.Interaction):
 @app_commands.default_permissions(administrator=True)
 @app_commands.describe(your_name="Enter your name")
 async def hello(interaction: discord.Interaction, your_name: str):
-    if interaction.user.guild_permissions.administrator:
-        await interaction.response.send_message(f"Hello {your_name}", ephemeral=True)
-    else:
-        await interaction.response.send_message("You can't use that.", ephemeral=True)
+    if not interaction.user.guild_permissions.administrator:
+        return await _deny_admin(interaction)
+    await interaction.response.send_message(view=v2_info(f"👋 Hello, **{your_name}**!"), ephemeral=True)
 
 
 @client.tree.command(name="getuser", description="Get a user's Discord ID")
@@ -1002,10 +1036,15 @@ async def hello(interaction: discord.Interaction, your_name: str):
 @app_commands.default_permissions(administrator=True)
 @app_commands.describe(user="Select user")
 async def getuser(interaction: discord.Interaction, user: discord.User):
-    if interaction.user.guild_permissions.administrator:
-        await interaction.response.send_message(f"Discord ID: `{user.id}`", ephemeral=False)
-    else:
-        await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
+    if not interaction.user.guild_permissions.administrator:
+        return await _deny_admin(interaction)
+    view = v2_card(
+        f"Discord ID: `{user.id}`",
+        title=f"### 🪪 {user.display_name}",
+        thumbnail_url=user.display_avatar.url,
+        accent=ACCENT_PRIMARY,
+    )
+    await interaction.response.send_message(view=view, ephemeral=False)
 
 
 @client.tree.command(name="getuserpic", description="Get a member's profile picture")
@@ -1013,10 +1052,15 @@ async def getuser(interaction: discord.Interaction, user: discord.User):
 @app_commands.default_permissions(administrator=True)
 @app_commands.describe(user="Select user")
 async def getuserpic(interaction: discord.Interaction, user: discord.User):
-    if interaction.user.guild_permissions.administrator:
-        await interaction.response.send_message(user.display_avatar.url, ephemeral=False)
-    else:
-        await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
+    if not interaction.user.guild_permissions.administrator:
+        return await _deny_admin(interaction)
+    view = v2_card(
+        f"Avatar for {user.mention}",
+        title=f"### 🖼️ {user.display_name}",
+        media_urls=[user.display_avatar.url],
+        accent=ACCENT_PRIMARY,
+    )
+    await interaction.response.send_message(view=view, ephemeral=False)
 
 
 @client.tree.command(name="say", description="Send a message as the bot")
@@ -1024,11 +1068,10 @@ async def getuserpic(interaction: discord.Interaction, user: discord.User):
 @app_commands.default_permissions(administrator=True)
 @app_commands.describe(say="What you want to say", where="Where you want to send it")
 async def say(interaction: discord.Interaction, say: str, where: discord.TextChannel):
-    if interaction.user.guild_permissions.administrator:
-        await where.send(say)
-        await interaction.response.send_message(f"Message sent to {where.mention}.", ephemeral=True)
-    else:
-        await interaction.response.send_message("Nikal beh", ephemeral=True)
+    if not interaction.user.guild_permissions.administrator:
+        return await _deny_admin(interaction)
+    await where.send(say)
+    await interaction.response.send_message(view=v2_success(f"Message sent to {where.mention}."), ephemeral=True)
 
 
 # 6. Start the bot

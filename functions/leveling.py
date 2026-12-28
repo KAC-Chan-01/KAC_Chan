@@ -13,6 +13,15 @@ from discord.ext import tasks
 from functions.birthdays import IST, get_ist_now
 from functions.database import get_db
 from functions.state import VoiceEngineState, transition
+from functions.ui import (
+    ACCENT_GOLD,
+    ACCENT_PRIMARY,
+    ACCENT_TEAL,
+    EMOJI_CONFIG,
+    EMOJI_LEVELING,
+    OwnedLayoutView,
+    v2_card,
+)
 
 COLLECTION_NAME = "leveling"
 
@@ -789,8 +798,8 @@ async def _get_rank(field: str, xp: int) -> int:
     return higher + 1
 
 
-async def build_level_embed(member: discord.Member, view: str = "all") -> tuple[bool, discord.Embed | str]:
-    """Build /level embed showing All (Total + Chat + Voice) or one individual category."""
+async def build_level_view(member: discord.Member, view: str = "all") -> tuple[bool, discord.ui.LayoutView | str]:
+    """Build /level Components V2 LayoutView showing All (Total + Chat + Voice) or one category."""
     col = _col()
     if col is None:
         return False, "MongoDB is not connected right now."
@@ -810,9 +819,6 @@ async def build_level_embed(member: discord.Member, view: str = "all") -> tuple[
     c_prog = get_progress("chat", chat_xp)
     v_prog = get_progress("voice", voice_xp)
 
-    embed = discord.Embed(color=discord.Color.blurple())
-    embed.set_author(name=f"{member.display_name}'s Level", icon_url=member.display_avatar.url)
-
     def _fmt_block(prog: dict, rank: int, extra: str = "") -> str:
         bar = _progress_bar(prog["pct"])
         if prog["at_max"]:
@@ -825,72 +831,119 @@ async def build_level_embed(member: discord.Member, view: str = "all") -> tuple[
             )
         return f"{line}\n{extra}" if extra else line
 
+    layout = discord.ui.LayoutView(timeout=None)
+    container = discord.ui.Container(accent_color=ACCENT_PRIMARY)
+
     if view == "total":
         rank = await _get_rank("total_xp", total_xp)
-        embed.title = "Overall Level (Chat + Voice)"
-        embed.description = _fmt_block(
-            t_prog,
-            rank,
-            f"💬 Chat: **{chat_xp:,} XP** (Lv.{c_prog['level']}) • 🎙️ Voice: **{voice_xp:,} XP** (Lv.{v_prog['level']})",
+        header_text = (
+            f"### {EMOJI_LEVELING} {member.display_name}'s Level\n"
+            f"**🏆 Overall Level (Chat + Voice)**\n"
+            + _fmt_block(
+                t_prog,
+                rank,
+                f"💬 Chat: **{chat_xp:,} XP** (Lv.{c_prog['level']}) • 🎙️ Voice: **{voice_xp:,} XP** (Lv.{v_prog['level']})",
+            )
+        )
+        container.add_item(
+            discord.ui.Section(
+                discord.ui.TextDisplay(header_text),
+                accessory=discord.ui.Thumbnail(media=member.display_avatar.url),
+            )
         )
     elif view == "chat":
         rank = await _get_rank("chat_xp", chat_xp)
-        embed.title = "Chat Level"
-        embed.description = _fmt_block(c_prog, rank, f"💬 Counted Messages: **{total_msgs:,}**")
+        header_text = (
+            f"### {EMOJI_LEVELING} {member.display_name}'s Level\n"
+            f"**💬 Chat Level**\n"
+            + _fmt_block(c_prog, rank, f"💬 Counted Messages: **{total_msgs:,}**")
+        )
+        container.add_item(
+            discord.ui.Section(
+                discord.ui.TextDisplay(header_text),
+                accessory=discord.ui.Thumbnail(media=member.display_avatar.url),
+            )
+        )
     elif view == "voice":
         rank = await _get_rank("voice_xp", voice_xp)
-        embed.title = "Voice Level"
-        embed.description = _fmt_block(v_prog, rank, f"🎙️ Active Voice Time: **{_format_voice_time(voice_ms)}**")
+        header_text = (
+            f"### {EMOJI_LEVELING} {member.display_name}'s Level\n"
+            f"**🎙️ Voice Level**\n"
+            + _fmt_block(v_prog, rank, f"🎙️ Active Voice Time: **{_format_voice_time(voice_ms)}**")
+        )
+        container.add_item(
+            discord.ui.Section(
+                discord.ui.TextDisplay(header_text),
+                accessory=discord.ui.Thumbnail(media=member.display_avatar.url),
+            )
+        )
     else:  # all
         t_rank = await _get_rank("total_xp", total_xp)
         c_rank = await _get_rank("chat_xp", chat_xp)
         v_rank = await _get_rank("voice_xp", voice_xp)
-        embed.add_field(name="🏆 Overall (Total)", value=_fmt_block(t_prog, t_rank), inline=False)
-        embed.add_field(
-            name="💬 Chat",
-            value=_fmt_block(c_prog, c_rank, f"Messages: **{total_msgs:,}**"),
-            inline=True,
+        container.add_item(
+            discord.ui.Section(
+                discord.ui.TextDisplay(
+                    f"### {EMOJI_LEVELING} {member.display_name}'s Level\n"
+                    f"**🏆 Overall (Total)**\n"
+                    + _fmt_block(t_prog, t_rank)
+                ),
+                accessory=discord.ui.Thumbnail(media=member.display_avatar.url),
+            )
         )
-        embed.add_field(
-            name="🎙️ Voice",
-            value=_fmt_block(v_prog, v_rank, f"Voice Time: **{_format_voice_time(voice_ms)}**"),
-            inline=True,
+        container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
+        container.add_item(
+            discord.ui.TextDisplay(
+                f"**💬 Chat**\n{_fmt_block(c_prog, c_rank, f'Messages: **{total_msgs:,}**')}"
+            )
+        )
+        container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
+        container.add_item(
+            discord.ui.TextDisplay(
+                f"**🎙️ Voice**\n{_fmt_block(v_prog, v_rank, f'Voice Time: **{_format_voice_time(voice_ms)}**')}"
+            )
         )
 
     now_ist = await get_ist_now()
-    mult_c, labels_c = compute_multiplier([r.id for r in member.roles], "chat", now_ist)
-    mult_v, labels_v = compute_multiplier([r.id for r in member.roles], "voice", now_ist)
+    mult_c, _ = compute_multiplier([r.id for r in member.roles], "chat", now_ist)
+    mult_v, _ = compute_multiplier([r.id for r in member.roles], "voice", now_ist)
     if mult_c != 1.0 or mult_v != 1.0:
-        embed.set_footer(text=f"Active Multipliers — Chat: {mult_c:g}x | Voice: {mult_v:g}x")
+        container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
+        container.add_item(
+            discord.ui.TextDisplay(f"-# Active Multipliers — Chat: {mult_c:g}x | Voice: {mult_v:g}x")
+        )
 
-    return True, embed
+    layout.add_item(container)
+    return True, layout
 
 
-async def build_leaderboard_embed(
+_LEADERBOARD_FIELDS = {
+    "total": ("total_xp", "total_level", "🏆 Overall Leaderboard (Chat + Voice)"),
+    "chat": ("chat_xp", "chat_level", "💬 Chat XP Leaderboard"),
+    "voice": ("voice_xp", "voice_level", "🎙️ Voice XP Leaderboard"),
+}
+
+
+async def _fetch_leaderboard_page(
     guild: discord.Guild,
-    category: str = "total",
-    page: int = 1,
-    per_page: int = 10,
-) -> tuple[bool, discord.Embed | str]:
-    """Build paged /leaderboard embed sorted by total_xp, chat_xp, or voice_xp."""
+    category: str,
+    page: int,
+    per_page: int,
+) -> tuple[bool, dict | str]:
     col = _col()
     if col is None:
         return False, "MongoDB is not connected right now."
 
-    field_map = {
-        "total": ("total_xp", "total_level", "🏆 Overall Leaderboard (Chat + Voice)"),
-        "chat": ("chat_xp", "chat_level", "💬 Chat XP Leaderboard"),
-        "voice": ("voice_xp", "voice_level", "🎙️ Voice XP Leaderboard"),
-    }
-    xp_field, lvl_field, title = field_map.get(category, field_map["total"])
-
+    xp_field, lvl_field, title = _LEADERBOARD_FIELDS.get(category, _LEADERBOARD_FIELDS["total"])
     total_users = await col.count_documents({"type": "member", xp_field: {"$gt": 0}})
     if total_users == 0:
-        return True, discord.Embed(
-            title=title,
-            description="No one has earned XP in this category yet.",
-            color=discord.Color.blurple(),
-        )
+        return True, {
+            "title": title,
+            "total_users": 0,
+            "page": 1,
+            "max_page": 1,
+            "body": "No one has earned XP in this category yet.",
+        }
 
     max_page = max(1, math.ceil(total_users / per_page))
     page = max(1, min(page, max_page))
@@ -920,9 +973,115 @@ async def build_leaderboard_embed(
             msgs = int(doc.get("total_messages", 0))
             lines.append(f"{prefix} {name} — **Lv.{lvl_val}** (`{xp_val:,} XP` • {msgs:,} msgs)")
 
-    embed = discord.Embed(title=title, description="\n".join(lines), color=discord.Color.gold())
-    embed.set_footer(text=f"Page {page}/{max_page} • {total_users} ranked member(s)")
-    return True, embed
+    return True, {
+        "title": title,
+        "total_users": total_users,
+        "page": page,
+        "max_page": max_page,
+        "body": "\n".join(lines),
+    }
+
+
+class LeaderboardView(OwnedLayoutView):
+    """Interactive Components V2 paginated leaderboard."""
+
+    def __init__(
+        self,
+        guild: discord.Guild,
+        category: str,
+        per_page: int,
+        page_data: dict,
+        owner_id: int | None = None,
+    ):
+        super().__init__(owner_id=owner_id, timeout=180)
+        self.guild = guild
+        self.category = category
+        self.per_page = per_page
+        self.page_data = page_data
+        self._render()
+
+    def _render(self) -> None:
+        self.clear_items()
+        data = self.page_data
+        page = data["page"]
+        max_page = data["max_page"]
+        total_users = data["total_users"]
+
+        container = discord.ui.Container(accent_color=ACCENT_GOLD)
+        container.add_item(discord.ui.TextDisplay(f"### {data['title']}"))
+        container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
+        container.add_item(discord.ui.TextDisplay(data["body"]))
+        container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
+        container.add_item(
+            discord.ui.TextDisplay(f"-# Page {page}/{max_page} • {total_users} ranked member(s)")
+        )
+
+        if max_page > 1:
+            prev_btn = discord.ui.Button(
+                label="◀ Previous",
+                style=discord.ButtonStyle.secondary,
+                disabled=(page <= 1),
+            )
+            page_btn = discord.ui.Button(
+                label=f"Page {page} / {max_page}",
+                style=discord.ButtonStyle.secondary,
+                disabled=True,
+            )
+            next_btn = discord.ui.Button(
+                label="Next ▶",
+                style=discord.ButtonStyle.secondary,
+                disabled=(page >= max_page),
+            )
+
+            async def _turn_page(interaction: discord.Interaction, delta: int) -> None:
+                if self._locked:
+                    await interaction.response.defer()
+                    return
+                self._locked = True
+                try:
+                    target_page = self.page_data["page"] + delta
+                    ok, result = await _fetch_leaderboard_page(
+                        self.guild, self.category, target_page, self.per_page
+                    )
+                    if not ok:
+                        await interaction.response.send_message(
+                            view=v2_card(f"❌ {result}", accent=discord.Color.red()),
+                            ephemeral=True,
+                        )
+                        return
+                    self.page_data = result
+                    self._render()
+                    await interaction.response.edit_message(view=self)
+                finally:
+                    self._locked = False
+
+            async def on_prev(interaction: discord.Interaction) -> None:
+                await _turn_page(interaction, -1)
+
+            async def on_next(interaction: discord.Interaction) -> None:
+                await _turn_page(interaction, 1)
+
+            prev_btn.callback = on_prev
+            next_btn.callback = on_next
+            container.add_item(discord.ui.ActionRow(prev_btn, page_btn, next_btn))
+
+        self.add_item(container)
+
+
+async def build_leaderboard_view(
+    guild: discord.Guild,
+    category: str = "total",
+    page: int = 1,
+    per_page: int = 10,
+    owner_id: int | None = None,
+) -> tuple[bool, discord.ui.LayoutView | str]:
+    """Build paged Components V2 /leaderboard view sorted by total_xp, chat_xp, or voice_xp."""
+    ok, result = await _fetch_leaderboard_page(guild, category, page, per_page)
+    if not ok:
+        return False, result
+    if result["total_users"] == 0:
+        return True, v2_card(result["body"], title=f"### {result['title']}", accent=ACCENT_GOLD)
+    return True, LeaderboardView(guild, category, per_page, result, owner_id=owner_id)
 
 
 # ==============================================================================
@@ -1465,7 +1624,7 @@ async def sync_all_rewards(guild: discord.Guild) -> tuple[bool, str]:
     return True, summary
 
 
-async def build_config_embed(guild: discord.Guild | None = None) -> tuple[bool, discord.Embed | str]:
+async def build_config_view(guild: discord.Guild | None = None) -> tuple[bool, discord.ui.LayoutView | str]:
     col = _col()
     if col is None:
         return False, "MongoDB is not connected."
@@ -1477,54 +1636,46 @@ async def build_config_embed(guild: discord.Guild | None = None) -> tuple[bool, 
     rew = _rewards_cache
     now_ist = await get_ist_now()
 
-    embed = discord.Embed(title="⚙️ Leveling Configuration", color=discord.Color.teal())
+    layout = discord.ui.LayoutView(timeout=None)
+    container = discord.ui.Container(accent_color=ACCENT_TEAL)
+    container.add_item(discord.ui.TextDisplay(f"### {EMOJI_CONFIG} Leveling Configuration"))
+    container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
 
     chat_excl_ch = ", ".join(f"<#{cid}>" for cid in chat.get("excluded_channels", [])) or "None"
     chat_excl_rl = ", ".join(f"<@&{rid}>" for rid in chat.get("excluded_roles", [])) or "None"
-    embed.add_field(
-        name=f"💬 Chat XP ({'ON' if chat.get('enabled', True) else 'OFF'})",
-        value=(
+    voice_excl_ch = ", ".join(f"<#{cid}>" for cid in voice.get("excluded_channels", [])) or "None"
+    voice_excl_rl = ", ".join(f"<@&{rid}>" for rid in voice.get("excluded_roles", [])) or "None"
+
+    container.add_item(
+        discord.ui.TextDisplay(
+            f"**💬 Chat XP ({'ON' if chat.get('enabled', True) else 'OFF'})**\n"
             f"XP/msg: **{chat['min_xp']}–{chat['max_xp']}** • Cooldown: **{chat['cooldown_sec']}s**\n"
             f"Min length: **{chat['min_length']}** • Duplicate guard: **{'ON' if chat.get('duplicate_guard', True) else 'OFF'}**\n"
             f"Excluded channels: {chat_excl_ch}\n"
-            f"Excluded roles: {chat_excl_rl}"
-        ),
-        inline=False,
-    )
-
-    voice_excl_ch = ", ".join(f"<#{cid}>" for cid in voice.get("excluded_channels", [])) or "None"
-    voice_excl_rl = ", ".join(f"<@&{rid}>" for rid in voice.get("excluded_roles", [])) or "None"
-    embed.add_field(
-        name=f"🎙️ Voice XP ({'ON' if voice.get('enabled', True) else 'OFF'})",
-        value=(
+            f"Excluded roles: {chat_excl_rl}\n\n"
+            f"**🎙️ Voice XP ({'ON' if voice.get('enabled', True) else 'OFF'})**\n"
             f"Rate: **{voice['xp_per_interval']} XP** per **{voice['interval_sec']}s** (unmuted & undeafened)\n"
             f"Excluded channels: {voice_excl_ch}\n"
             f"Excluded roles: {voice_excl_rl}"
-        ),
-        inline=False,
+        )
     )
+    container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
 
-    embed.add_field(
-        name="📈 XP Curves",
-        value=(
+    container.add_item(
+        discord.ui.TextDisplay(
+            f"**{EMOJI_LEVELING} XP Curves**\n"
             f"**Total:** {_describe_curve(_curves_cache.get('total', DEFAULT_CURVES['total']))}\n"
             f"**Chat:** {_describe_curve(_curves_cache.get('chat', DEFAULT_CURVES['chat']))}\n"
             f"**Voice:** {_describe_curve(_curves_cache.get('voice', DEFAULT_CURVES['voice']))}"
-        ),
-        inline=False,
+        )
     )
+    container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
 
     roles_map = mul.get("roles", {})
     role_lines = [
         f"<@&{rid}> — Chat `{v.get('chat', 1):g}x` / Voice `{v.get('voice', 1):g}x`"
         for rid, v in roles_map.items()
     ]
-    embed.add_field(
-        name=f"✨ Role Multipliers (stacking: {mul.get('role_stacking', 'highest')})",
-        value="\n".join(role_lines) if role_lines else "None",
-        inline=False,
-    )
-
     event_lines = []
     for ev in mul.get("events", []):
         active = "🟢 ACTIVE" if _is_event_active(ev, now_ist) else "⚪ Scheduled"
@@ -1532,11 +1683,15 @@ async def build_config_embed(guild: discord.Guild | None = None) -> tuple[bool, 
             f"{active} **{ev['name']}** — `{ev['multiplier']:g}x` ({', '.join(ev.get('categories', []))}) "
             f"`{ev['start']}` → `{ev['end']}` IST ({ev.get('recurrence', 'none')})"
         )
-    embed.add_field(
-        name=f"🎉 Event Multipliers (stacking: {mul.get('event_stacking', 'highest')})",
-        value="\n".join(event_lines) if event_lines else "None",
-        inline=False,
+    container.add_item(
+        discord.ui.TextDisplay(
+            f"**✨ Role Multipliers (stacking: {mul.get('role_stacking', 'highest')})**\n"
+            + ("\n".join(role_lines) if role_lines else "None")
+            + f"\n\n**🎉 Event Multipliers (stacking: {mul.get('event_stacking', 'highest')})**\n"
+            + ("\n".join(event_lines) if event_lines else "None")
+        )
     )
+    container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
 
     reward_lines = []
     for entry in rew.get("roles", []):
@@ -1547,10 +1702,12 @@ async def build_config_embed(guild: discord.Guild | None = None) -> tuple[bool, 
             if not ok:
                 warn = " ⚠️"
         reward_lines.append(f"**{entry['category'].title()} Lv.{entry['level']}** → <@&{rid}>{warn}")
-    embed.add_field(
-        name=f"🎖️ Level Role Rewards ({'ON' if rew.get('enabled', True) else 'OFF'} • {rew.get('mode', 'stackable')})",
-        value="\n".join(reward_lines) if reward_lines else "None",
-        inline=False,
+    container.add_item(
+        discord.ui.TextDisplay(
+            f"**🎖️ Level Role Rewards ({'ON' if rew.get('enabled', True) else 'OFF'} • {rew.get('mode', 'stackable')})**\n"
+            + ("\n".join(reward_lines) if reward_lines else "None")
+        )
     )
 
-    return True, embed
+    layout.add_item(container)
+    return True, layout
