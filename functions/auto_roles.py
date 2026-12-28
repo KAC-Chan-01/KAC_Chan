@@ -24,7 +24,7 @@ MENU_SETTINGS = {
 }
 
 MAX_DROPDOWN_OPTIONS = 25
-ANNIV_REMOVE_EMOJI = "\U0001F6C7"
+ANNIV_REMOVE_EMOJI = "<:None:1262992717315571744>"
 
 
 # ==============================================================================
@@ -403,10 +403,21 @@ def _build_dropdown_view(collection_name: str, roles_list: list[dict]) -> discor
 
 
 def _square_grid_cols(count: int) -> int:
-    """Return columns per row for the nearest square formation (up to 5x5 = 25 buttons)."""
+    """Pick columns (1-5) for the most symmetric grid with zero missing corners whenever possible."""
     if count <= 1:
         return 1
-    return min(5, math.ceil(math.sqrt(count)))
+    best_cols = min(5, count)
+    best_score = None
+    for cols in range(1, 6):
+        rows = math.ceil(count / cols)
+        if rows > 5:
+            continue
+        empty_slots = rows * cols - count
+        score = (empty_slots, abs(rows - cols), 0 if cols >= rows else 1)
+        if best_score is None or score < best_score:
+            best_score = score
+            best_cols = cols
+    return best_cols
 
 
 async def handle_anniv_role_button(interaction: discord.Interaction, target_role_id: int):
@@ -515,7 +526,8 @@ def _build_anniv_remove_view() -> discord.ui.View:
     """Single persistent sleek remove button under the Remove your Role embed."""
     view = discord.ui.View(timeout=None)
     btn = discord.ui.Button(
-        label=ANNIV_REMOVE_EMOJI,
+        label=None,
+        emoji=ANNIV_REMOVE_EMOJI,
         style=discord.ButtonStyle.secondary,
         custom_id="anniv_role_remove_all",
     )
