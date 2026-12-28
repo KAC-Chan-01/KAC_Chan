@@ -19,6 +19,7 @@ from functions.birthdays import (
     build_birthday_calendar,
     build_birthday_config_panel,
     build_birthday_modify_panel,
+    build_birthday_remove_panel,
     build_test_birthday_message,
     ensure_birthday_sections,
     get_ist_now,
@@ -26,7 +27,6 @@ from functions.birthdays import (
     list_birthday_messages,
     list_birthdays,
     remove_birthday_message,
-    remove_user_birthday,
     start_birthday_loop,
     sync_ntp_time,
 )
@@ -258,11 +258,25 @@ async def birthday_modify(interaction: discord.Interaction):
         await interaction.response.send_message(result, ephemeral=True)
 
 
-@client.tree.command(name="remove_birthday", description="Remove your own saved birthday")
+@client.tree.command(name="birthday_remove", description="Remove your saved birthday (admins can also remove another member's)")
 @app_commands.guild_only()
-async def remove_birthday_self(interaction: discord.Interaction):
-    _, reply = await remove_user_birthday(interaction.user.id)
-    await interaction.response.send_message(reply, ephemeral=True)
+@app_commands.describe(users="Optional member to remove (admins only; non-admins always remove their own)")
+async def birthday_remove(interaction: discord.Interaction, users: discord.Member | None = None):
+    is_admin = isinstance(interaction.user, discord.Member) and interaction.user.guild_permissions.administrator
+    footer_note = None
+    if is_admin and users is not None:
+        target_id = users.id
+    else:
+        target_id = interaction.user.id
+        if not is_admin and users is not None and users.id != interaction.user.id:
+            footer_note = "Only admins can remove other members' birthdays — targeting your own instead."
+
+    ok, result = await build_birthday_remove_panel(target_id, footer_note=footer_note)
+    if ok:
+        embed, view = result
+        await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+    else:
+        await interaction.response.send_message(result, ephemeral=True)
 
 
 @client.tree.command(name="birthday_calendar", description="View upcoming server birthdays (birth years stay hidden)")
@@ -274,17 +288,6 @@ async def birthday_calendar(interaction: discord.Interaction, days: app_commands
         await interaction.response.send_message(embed=result)
     else:
         await interaction.response.send_message(result, ephemeral=True)
-
-
-@client.tree.command(name="birthday_remove", description="Remove a member's saved birthday")
-@app_commands.guild_only()
-@app_commands.default_permissions(administrator=True)
-@app_commands.describe(user="Select member to remove")
-async def birthday_remove(interaction: discord.Interaction, user: discord.Member):
-    if not interaction.user.guild_permissions.administrator:
-        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
-    _, reply = await remove_user_birthday(user.id)
-    await interaction.response.send_message(reply, ephemeral=True)
 
 
 @client.tree.command(name="birthday_list", description="List saved birthdays (upcoming first)")
@@ -890,9 +893,9 @@ async def help_cmd(interaction: discord.Interaction):
 
             "# 🎂 Birthdays\n"
             "### User Commands\n"
-            "`/birthday`, `/birthday_modify`, `/remove_birthday`, `/birthday_calendar`, `/birthday_list`\n"
+            "`/birthday`, `/birthday_modify`, `/birthday_remove`, `/birthday_calendar`, `/birthday_list`\n"
             "### Admin Commands\n"
-            "`/birthday_remove`, `/birthday_set`, `/birthday_add_message`, `/birthday_messages`, `/birthday_remove_message`, `/birthday_test`\n\n"
+            "`/birthday_set`, `/birthday_add_message`, `/birthday_messages`, `/birthday_remove_message`, `/birthday_test`\n\n"
 
             "# 📈 Leveling, XP & Role Rewards\n"
             "### User Commands\n"
@@ -918,14 +921,14 @@ async def help_cmd(interaction: discord.Interaction):
             "### Admin Commands\n"
             "`/honeypot_create`, `/honeypot_list`, `/honeypot_log`"
         )
-        footer = "45 total commands • 14 User | 31 Admin"
+        footer = "44 total commands • 14 User | 30 Admin"
     else:
         description = (
             "# 🎭 Auto Roles\n"
             "*Use the posted role dropdown/buttons & remove button*\n\n"
 
             "# 🎂 Birthdays\n"
-            "`/birthday`, `/birthday_modify`, `/remove_birthday`, `/birthday_calendar`, `/birthday_list`\n\n"
+            "`/birthday`, `/birthday_modify`, `/birthday_remove`, `/birthday_calendar`, `/birthday_list`\n\n"
 
             "# 📈 Leveling & XP\n"
             "`/level`, `/leaderboard`\n\n"

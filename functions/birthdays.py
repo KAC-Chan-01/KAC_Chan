@@ -323,30 +323,16 @@ async def get_user_birthday(target_user_id: int, requester_id: int, is_admin: bo
         next_bday = _effective_date(day, month, now_ist.year + 1)
 
     next_ts = int(next_bday.timestamp())
-    is_today = next_bday == today_floor
-    when_line = f"🎉 **Today!** (<t:{next_ts}:D>)" if is_today else f"<t:{next_ts}:D> • <t:{next_ts}:R>"
-
-    lines = [
-        "## 🎂 Birthday Details",
-        f"**Member:** <@{target_user_id}>",
-        f"**Next Birthday:** {when_line}",
-    ]
+    msg = f"🎂 <@{target_user_id}>'s birthday is on <t:{next_ts}:D> <t:{next_ts}:R>."
 
     if is_admin or target_user_id == requester_id:
+        priv_str = "Private 🔒" if is_private else "Public"
+        sub = f"-# Privacy: **{priv_str}**"
         if year is not None:
-            year_int = int(year)
-            turning_age = next_bday.year - year_int
-            if year_int >= 1970:
-                birth_ts = int(datetime(year_int, month, day, tzinfo=IST).timestamp())
-                birth_str = f"<t:{birth_ts}:D>"
-            else:
-                birth_str = f"{MONTH_NAMES[month]} {day}, {year_int}"
-            age_note = f" *(turning {turning_age})*" if turning_age > 0 else ""
-            lines.append(f"**Birth Date:** {birth_str}{age_note}")
-        priv_str = "🔒 Private *(hidden from other users)*" if is_private else "👁️ Public"
-        lines.append(f"**Privacy:** {priv_str}")
+            sub += f" • Born: **{int(year)}**"
+        msg += f"\n{sub}"
 
-    return True, "\n".join(lines)
+    return True, msg
 
 
 async def list_birthdays(is_admin: bool = False) -> tuple[bool, str]:
@@ -999,6 +985,74 @@ async def build_birthday_modify_panel(
 
     _rebuild_view()
     return True, (_make_embed(), view)
+
+
+async def build_birthday_remove_panel(
+    target_user_id: int,
+    footer_note: str | None = None,
+) -> tuple[bool, tuple[discord.Embed, discord.ui.View] | str]:
+    """Build an ephemeral confirmation embed with Exit (red) and Confirm (green) buttons to remove a birthday."""
+    col = _get_collection()
+    if col is None:
+        return False, "Database is not connected."
+
+    await ensure_birthday_sections()
+    users_doc = await col.find_one({"_id": "users"}) or {}
+    entry = users_doc.get("entries", {}).get(str(target_user_id))
+    if not entry:
+        return False, f"No birthday found for <@{target_user_id}>."
+
+    day, month, year = int(entry["day"]), int(entry["month"]), entry.get("year")
+    date_str = f"{day:02d}/{month:02d}/{year}" if year else f"{day:02d}/{month:02d}"
+
+    def _make_embed(description: str, color: discord.Color, note: str | None = None) -> discord.Embed:
+        embed = discord.Embed(
+            title="🗑️ Remove Birthday",
+            description=description,
+            color=color,
+        )
+        if note:
+            embed.set_footer(text=note)
+        return embed
+
+    prompt_desc = (
+        f"Are you sure you want to remove the saved birthday (`{date_str}`) for <@{target_user_id}>?\n"
+        "Click **Confirm** to delete it or **Exit** to cancel."
+    )
+
+    view = discord.ui.View(timeout=180)
+    exit_btn = discord.ui.Button(label="Exit", style=discord.ButtonStyle.danger, row=0)
+    confirm_btn = discord.ui.Button(label="Confirm", style=discord.ButtonStyle.success, row=0)
+
+    async def on_exit(interaction: discord.Interaction):
+        for item in view.children:
+            item.disabled = True
+        view.stop()
+        await interaction.response.edit_message(
+            embed=_make_embed(
+                f"Cancelled — birthday for <@{target_user_id}> was not removed.",
+                color=discord.Color.light_grey(),
+            ),
+            view=view,
+        )
+
+    async def on_confirm(interaction: discord.Interaction):
+        ok, msg = await remove_user_birthday(target_user_id)
+        for item in view.children:
+            item.disabled = True
+        view.stop()
+        color = discord.Color.green() if ok else discord.Color.red()
+        await interaction.response.edit_message(
+            embed=_make_embed(msg, color=color),
+            view=view,
+        )
+
+    exit_btn.callback = on_exit
+    confirm_btn.callback = on_confirm
+    view.add_item(exit_btn)
+    view.add_item(confirm_btn)
+
+    return True, (_make_embed(prompt_desc, color=discord.Color.blurple(), note=footer_note), view)
 
 
 async def add_birthday_message(message: str) -> tuple[bool, str]:
