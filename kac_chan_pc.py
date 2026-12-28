@@ -8,13 +8,11 @@ from discord.ext import commands
 from dotenv import load_dotenv
 
 from functions.auto_roles import (
-    add_menu_role,
+    build_role_remove_view,
     build_role_setup_modal,
     ensure_role_sections,
-    handle_anniv_remove_reaction,
-    post_role_menu,
     register_role_views,
-    remove_menu_role,
+    send_role_post_preview,
     view_role_menu,
 )
 from functions.birthdays import (
@@ -23,6 +21,7 @@ from functions.birthdays import (
     build_birthday_calendar,
     build_test_birthday_message,
     ensure_birthday_sections,
+    get_ist_now,
     list_birthday_messages,
     list_birthdays,
     remove_birthday_message,
@@ -33,7 +32,16 @@ from functions.birthdays import (
     start_birthday_loop,
     sync_ntp_time,
 )
-from functions.database import check_db_on_startup
+from functions.database import check_db_on_startup, close_db, get_db
+from functions.honeypot import (
+    build_honeypot_create_view,
+    ensure_honeypot_sections,
+    get_honeypot_count,
+    handle_honeypot_channel_delete,
+    handle_honeypot_message,
+    list_honeypot_channels,
+    set_honeypot_log_channel,
+)
 from functions.leveling import (
     admin_modify_xp,
     admin_reset_xp,
@@ -41,6 +49,8 @@ from functions.leveling import (
     build_leaderboard_embed,
     build_level_embed,
     ensure_leveling_sections,
+    flush_all_voice_sessions,
+    get_voice_runtime_stats,
     handle_chat_xp,
     handle_voice_state_update,
     start_voice_xp_loop,
@@ -59,6 +69,7 @@ from functions.rank_card import (
     save_card_background,
     save_card_prefs,
 )
+from functions.state import BotState, derive_role_menu_state, get_system_snapshot, transition
 
 # 1. Load token from .env (or token.env) next to this file
 BASE_DIR = Path(__file__).resolve().parent
@@ -88,6 +99,24 @@ client = commands.Bot(
 
 synced_once = False
 
+# Graceful shutdown hook: flush pending Voice XP & close MongoDB cleanly on SIGINT/SIGTERM
+_orig_close = client.close
+
+
+async def _graceful_close():
+    transition("bot", BotState.SHUTTING_DOWN, "Flushing voice XP & closing DB")
+    try:
+        flushed = await flush_all_voice_sessions()
+        if flushed:
+            print(f"[SHUTDOWN] Flushed {flushed} pending voice XP session(s) to MongoDB.")
+    except Exception as e:
+        print(f"[SHUTDOWN] Voice XP flush error: {e}")
+    await close_db()
+    await _orig_close()
+
+
+client.close = _graceful_close
+
 
 # 3. Startup event
 @client.event
@@ -100,6 +129,7 @@ async def on_ready():
             await ensure_persona_sections()
             await ensure_role_sections()
             await ensure_leveling_sections()
+            await ensure_honeypot_sections(client)
         await sync_ntp_time()
         start_birthday_loop(client)
         await register_role_views(client)
@@ -112,20 +142,23 @@ async def on_ready():
         else:
             synced = await client.tree.sync()
         print(f"Synced {len(synced)} command(s)")
+        transition("bot", BotState.READY if db_ok else BotState.DEGRADED, f"{len(synced)} commands synced")
         synced_once = True
 
     print(f"Logged in as {client.user} (ID: {client.user.id})")
 
 
 @client.event
-async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
-    await handle_anniv_remove_reaction(client, payload)
+async def on_message(message: discord.Message):
+    if await handle_honeypot_message(message):
+        return
+    await handle_chat_xp(message)
+    await client.process_commands(message)
 
 
 @client.event
-async def on_message(message: discord.Message):
-    await handle_chat_xp(message)
-    await client.process_commands(message)
+async def on_guild_channel_delete(channel: discord.abc.GuildChannel):
+    await handle_honeypot_channel_delete(channel)
 
 
 @client.event
@@ -133,119 +166,87 @@ async def on_voice_state_update(member: discord.Member, before: discord.VoiceSta
     await handle_voice_state_update(member, before, after)
 
 
-# 4. Auto Roles (Admin-Only & Ephemeral, MongoDB-backed)
+# 4. Auto Roles (Admin-Only & Ephemeral, Consolidated Modal + Preview Workflows)
 # --- Basic Roles (multi-select dropdown) ---
-@client.tree.command(name="basic_role_set", description="Set channel and embed message for Basic Roles")
+@client.tree.command(name="basic_role_set", description="Set Basic Roles message/color, add or edit roles, and preview")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
-@app_commands.describe(channel="Channel to post Basic Roles in", reset_roles="Clear existing Basic Roles list too?")
-async def basic_role_set(interaction: discord.Interaction, channel: discord.TextChannel, reset_roles: bool = False):
+@app_commands.describe(channel="Channel to post Basic Roles in (optional if already set)", reset_roles="Clear existing Basic Roles list too?")
+async def basic_role_set(interaction: discord.Interaction, channel: discord.TextChannel | None = None, reset_roles: bool = False):
     if not interaction.user.guild_permissions.administrator:
         return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
-    await interaction.response.send_modal(build_role_setup_modal("basic_roles", channel, reset_roles))
+    modal = await build_role_setup_modal("basic_roles", interaction.user.id, channel, reset_roles)
+    await interaction.response.send_modal(modal)
 
 
-@client.tree.command(name="basic_role_add", description="Add or update a role in the Basic Roles dropdown")
+@client.tree.command(name="basic_role_remove", description="Remove Basic Roles, update embed description, and preview")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
-@app_commands.describe(role="Role to add", description="Short description shown in the dropdown", emoji="Optional emoji (e.g. 🙂 or <:name:id>)")
-async def basic_role_add(interaction: discord.Interaction, role: discord.Role, description: str, emoji: str | None = None):
+async def basic_role_remove(interaction: discord.Interaction):
     if not interaction.user.guild_permissions.administrator:
         return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
-    _, reply = await add_menu_role("basic_roles", role, description, emoji)
-    await interaction.response.send_message(reply, ephemeral=True)
-
-
-@client.tree.command(name="basic_role_remove", description="Remove a role from the Basic Roles dropdown")
-@app_commands.guild_only()
-@app_commands.default_permissions(administrator=True)
-@app_commands.describe(role="Role to remove")
-async def basic_role_remove(interaction: discord.Interaction, role: discord.Role):
-    if not interaction.user.guild_permissions.administrator:
-        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
-    _, reply = await remove_menu_role("basic_roles", role)
-    await interaction.response.send_message(reply, ephemeral=True)
-
-
-@client.tree.command(name="basic_role_view", description="Preview saved Basic Roles embed and roles before posting")
-@app_commands.guild_only()
-@app_commands.default_permissions(administrator=True)
-async def basic_role_view(interaction: discord.Interaction):
-    if not interaction.user.guild_permissions.administrator:
-        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
     ok, result = await view_role_menu("basic_roles", interaction.guild)
-    if ok:
-        await interaction.response.send_message(embeds=result)
-    else:
-        await interaction.response.send_message(result, ephemeral=True)
+    if not ok:
+        return await interaction.followup.send(result, ephemeral=True)
+    view = await build_role_remove_view("basic_roles", interaction.user.id)
+    await interaction.followup.send(
+        "Select role(s) to remove or edit the embed description below:",
+        embeds=result,
+        view=view,
+        ephemeral=True,
+    )
 
 
-@client.tree.command(name="basic_role_post", description="Post the Basic Roles embed and multi-select dropdown")
+@client.tree.command(name="basic_role_post", description="Preview how Basic Roles will look, then press Post to publish")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
 async def basic_role_post(interaction: discord.Interaction):
     if not interaction.user.guild_permissions.administrator:
         return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
     await interaction.response.defer(ephemeral=True)
-    _, reply = await post_role_menu(client, interaction.guild, "basic_roles")
-    await interaction.followup.send(reply, ephemeral=True)
+    await send_role_post_preview(client, interaction, "basic_roles")
 
 
 # --- Anniversary Roles (single-select dropdown) ---
-@client.tree.command(name="anniv_role_set", description="Set channel and embed message for Anniversary Roles")
+@client.tree.command(name="anniv_role_set", description="Set Anniversary Roles message/color, add or edit roles, and preview")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
-@app_commands.describe(channel="Channel to post Anniversary Roles in", reset_roles="Clear existing Anniversary Roles list too?")
-async def anniv_role_set(interaction: discord.Interaction, channel: discord.TextChannel, reset_roles: bool = False):
+@app_commands.describe(channel="Channel to post Anniversary Roles in (optional if already set)", reset_roles="Clear existing Anniversary Roles list too?")
+async def anniv_role_set(interaction: discord.Interaction, channel: discord.TextChannel | None = None, reset_roles: bool = False):
     if not interaction.user.guild_permissions.administrator:
         return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
-    await interaction.response.send_modal(build_role_setup_modal("anniv_roles", channel, reset_roles))
+    modal = await build_role_setup_modal("anniv_roles", interaction.user.id, channel, reset_roles)
+    await interaction.response.send_modal(modal)
 
 
-@client.tree.command(name="anniv_role_add", description="Add or update a role in the Anniversary Roles dropdown")
+@client.tree.command(name="anniv_role_remove", description="Remove Anniversary Roles, update embed description, and preview")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
-@app_commands.describe(role="Role to add", description="Short description shown in the dropdown", emoji="Optional emoji (e.g. ✨ or <:name:id>)")
-async def anniv_role_add(interaction: discord.Interaction, role: discord.Role, description: str, emoji: str | None = None):
+async def anniv_role_remove(interaction: discord.Interaction):
     if not interaction.user.guild_permissions.administrator:
         return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
-    _, reply = await add_menu_role("anniv_roles", role, description, emoji)
-    await interaction.response.send_message(reply, ephemeral=True)
-
-
-@client.tree.command(name="anniv_role_remove", description="Remove a role from the Anniversary Roles dropdown")
-@app_commands.guild_only()
-@app_commands.default_permissions(administrator=True)
-@app_commands.describe(role="Role to remove")
-async def anniv_role_remove(interaction: discord.Interaction, role: discord.Role):
-    if not interaction.user.guild_permissions.administrator:
-        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
-    _, reply = await remove_menu_role("anniv_roles", role)
-    await interaction.response.send_message(reply, ephemeral=True)
-
-
-@client.tree.command(name="anniv_role_view", description="Preview saved Anniversary Roles embed and roles before posting")
-@app_commands.guild_only()
-@app_commands.default_permissions(administrator=True)
-async def anniv_role_view(interaction: discord.Interaction):
-    if not interaction.user.guild_permissions.administrator:
-        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
     ok, result = await view_role_menu("anniv_roles", interaction.guild)
-    if ok:
-        await interaction.response.send_message(embeds=result)
-    else:
-        await interaction.response.send_message(result, ephemeral=True)
+    if not ok:
+        return await interaction.followup.send(result, ephemeral=True)
+    view = await build_role_remove_view("anniv_roles", interaction.user.id)
+    await interaction.followup.send(
+        "Select role(s) to remove or edit the embed description below:",
+        embeds=result,
+        view=view,
+        ephemeral=True,
+    )
 
 
-@client.tree.command(name="anniv_role_post", description="Post the Anniversary Roles embed and single-select dropdown")
+@client.tree.command(name="anniv_role_post", description="Preview how Anniversary Roles will look, then press Post to publish")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
 async def anniv_role_post(interaction: discord.Interaction):
     if not interaction.user.guild_permissions.administrator:
         return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
     await interaction.response.defer(ephemeral=True)
-    _, reply = await post_role_menu(client, interaction.guild, "anniv_roles")
-    await interaction.followup.send(reply, ephemeral=True)
+    await send_role_post_preview(client, interaction, "anniv_roles")
 
 
 # 5. Birthdays (Member Self-Service + Admin)
@@ -838,7 +839,62 @@ async def rankcard_reset(interaction: discord.Interaction):
     await interaction.response.send_message(reply, ephemeral=True)
 
 
-# 7. Utility & Admin Commands
+# 7. Honeypot (Admin-Only & Ephemeral, MongoDB-backed)
+@client.tree.command(name="honeypot_create", description="Create an inconspicuous honeypot channel under a chosen category")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+async def honeypot_create(interaction: discord.Interaction):
+    if not isinstance(interaction.user, discord.Member) or not interaction.user.guild_permissions.administrator:
+        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
+
+    bot_member = interaction.guild.me if interaction.guild else None
+    if bot_member is None:
+        return await interaction.response.send_message("Could not verify bot permissions in this server.", ephemeral=True)
+    if not bot_member.guild_permissions.manage_channels:
+        return await interaction.response.send_message(
+            "I need the **Manage Channels** permission to create a honeypot channel.",
+            ephemeral=True,
+        )
+    if not bot_member.guild_permissions.kick_members:
+        return await interaction.response.send_message(
+            "I need the **Kick Members** permission before creating a honeypot channel.",
+            ephemeral=True,
+        )
+    if not interaction.guild.categories:
+        return await interaction.response.send_message(
+            "This server has no channel categories. Create a category first, then run `/honeypot_create`.",
+            ephemeral=True,
+        )
+
+    await interaction.response.send_message(
+        "Select a category below to create a new honeypot channel:",
+        view=build_honeypot_create_view(interaction.user.id),
+        ephemeral=True,
+    )
+
+
+@client.tree.command(name="honeypot_list", description="List all active registered honeypot channels")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+async def honeypot_list(interaction: discord.Interaction):
+    if not isinstance(interaction.user, discord.Member) or not interaction.user.guild_permissions.administrator:
+        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
+    embed = await list_honeypot_channels(interaction.guild)
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@client.tree.command(name="honeypot_log", description="Set or clear the private admin log channel for honeypot kicks")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.describe(channel="Admin-only channel for honeypot kick logs (leave empty to clear)")
+async def honeypot_log(interaction: discord.Interaction, channel: discord.TextChannel | None = None):
+    if not isinstance(interaction.user, discord.Member) or not interaction.user.guild_permissions.administrator:
+        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
+    _, reply = await set_honeypot_log_channel(channel)
+    await interaction.response.send_message(reply, ephemeral=True)
+
+
+# 8. Utility & Admin Commands
 @client.tree.command(name="ping", description="Check latency")
 async def ping(interaction: discord.Interaction):
     latency_ms = round(client.latency * 1000)
@@ -856,10 +912,10 @@ async def help_cmd(interaction: discord.Interaction):
     description = (
         "# 🎭 Auto Roles\n"
         "### User Commands\n"
-        "*Use the posted role dropdowns & 🚫 reaction*\n"
+        "*Use the posted role dropdown/buttons & 🚫 button*\n"
         "### Admin Commands\n"
-        "`/basic_role_set`, `/basic_role_add`, `/basic_role_remove`, `/basic_role_view`, `/basic_role_post`\n"
-        "`/anniv_role_set`, `/anniv_role_add`, `/anniv_role_remove`, `/anniv_role_view`, `/anniv_role_post`\n\n"
+        "`/basic_role_set`, `/basic_role_remove`, `/basic_role_post`\n"
+        "`/anniv_role_set`, `/anniv_role_remove`, `/anniv_role_post`\n\n"
 
         "# 🎂 Birthdays\n"
         "### User Commands\n"
@@ -883,15 +939,70 @@ async def help_cmd(interaction: discord.Interaction):
         "### User Commands\n"
         "`/ping`, `/toss`, `/help`\n"
         "### Admin Commands\n"
-        "`/hello`, `/getuser`, `/getuserpic`, `/say`"
+        "`/status`, `/hello`, `/getuser`, `/getuserpic`, `/say`"
     )
+
+    is_admin = isinstance(interaction.user, discord.Member) and interaction.user.guild_permissions.administrator
+    if is_admin:
+        description += (
+            "\n\n# 🛡️ Honeypot\n"
+            "### User Commands\n"
+            "*None*\n"
+            "### Admin Commands\n"
+            "`/honeypot_create`, `/honeypot_list`, `/honeypot_log`"
+        )
 
     embed = discord.Embed(
         title="Help",
         description=description,
         color=discord.Color.blurple(),
     )
-    embed.set_footer(text="47 total commands • 12 User | 35 Admin")
+    footer = "47 total commands • 12 User | 35 Admin" if is_admin else "44 total commands • 12 User | 32 Admin"
+    embed.set_footer(text=footer)
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
+@client.tree.command(name="status", description="View live health and state of all KAC Chan subsystems")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+async def status_cmd(interaction: discord.Interaction):
+    if not interaction.user.guild_permissions.administrator:
+        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
+
+    snap = get_system_snapshot()
+    vstats = get_voice_runtime_stats()
+    now_ist = await get_ist_now()
+    latency_ms = round(client.latency * 1000)
+
+    db = get_db()
+    role_lines = []
+    for col_name, label in (("basic_roles", "Basic Roles"), ("anniv_roles", "Anniversary Roles")):
+        if db is not None:
+            cfg = await db[col_name].find_one({"_id": "config"}) or {}
+            roles_doc = await db[col_name].find_one({"_id": "roles"}) or {}
+            st = derive_role_menu_state(cfg, roles_doc.get("list", []))
+            role_lines.append(f"**{label}:** `{st.value}` ({len(roles_doc.get('list', []))} roles)")
+        else:
+            role_lines.append(f"**{label}:** `unavailable`")
+
+    bot_s = snap["bot"]
+    db_s = snap["db"]
+    clk_s = snap["clock"]
+    vc_s = snap["voice"]
+    per_s = snap["persona"]
+
+    embed = discord.Embed(title="🩺 KAC Chan System Status", color=discord.Color.teal())
+    embed.add_field(name="Bot", value=f"`{bot_s['state']}` • {latency_ms}ms\n{bot_s['detail']}", inline=True)
+    embed.add_field(name="MongoDB", value=f"`{db_s['state']}`\n{db_s['detail']}", inline=True)
+    embed.add_field(name="IST Clock", value=f"`{clk_s['state']}`\n{now_ist.strftime('%Y-%m-%d %H:%M:%S IST')}", inline=True)
+    embed.add_field(
+        name="Voice XP Engine",
+        value=f"`{vc_s['state']}` • Active: **{vstats['active_sessions']}** | Pending flush: **{vstats['pending_flushes']}**",
+        inline=False,
+    )
+    embed.add_field(name="Persona Loop", value=f"`{per_s['state']}` • {per_s['detail']}", inline=False)
+    embed.add_field(name="Honeypot", value=f"Active channels: **{get_honeypot_count()}**", inline=False)
+    embed.add_field(name="Auto-Role Menus", value="\n".join(role_lines), inline=False)
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
 

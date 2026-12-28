@@ -11,6 +11,7 @@ import ntplib
 from discord.ext import tasks
 
 from functions.database import get_db
+from functions.state import ClockState, transition
 
 # India Standard Time (UTC+5:30)
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -79,9 +80,12 @@ async def sync_ntp_time() -> bool:
         _ntp_offset = net_time - time.time()
         _last_ntp_sync = time.time()
         now_ist = datetime.fromtimestamp(time.time() + _ntp_offset, tz=IST)
+        clk_state = ClockState.SYNCED_NTP if source.startswith("NTP") else ClockState.SYNCED_HTTPS
+        transition("clock", clk_state, source)
         print(f"[BDAY] Synced IST time via {source}: {now_ist.strftime('%Y-%m-%d %H:%M:%S IST')}")
         return True
     except Exception as e:
+        transition("clock", ClockState.SYSTEM_FALLBACK, "local system clock")
         print(f"[BDAY] Internet time sync failed (using system clock in IST): {e}")
         _last_ntp_sync = time.time()
         return False

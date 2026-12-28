@@ -1,6 +1,8 @@
 import discord
 from pymongo import AsyncMongoClient
 
+from functions.state import DbState, transition
+
 DB_ALERT_CHANNEL_ID = 722466252815073350
 
 _mongo_client: AsyncMongoClient | None = None
@@ -12,16 +14,20 @@ async def connect_db(uri: str, db_name: str = "kac_chan") -> tuple[str, str | No
     global _mongo_client, _db
 
     if not uri or uri == "your_mongodb_connection_string_here":
+        transition("db", DbState.UNCONFIGURED, "MONGO_URI missing")
         print("[DB] MONGO_URI not set in env file — MongoDB connection is missing.")
         return "missing", "MONGO_URI is not set in the env file."
 
+    transition("db", DbState.CONNECTING, db_name)
     try:
         _mongo_client = AsyncMongoClient(uri, serverSelectionTimeoutMS=5000)
         await _mongo_client.admin.command("ping")
         _db = _mongo_client[db_name]
+        transition("db", DbState.CONNECTED, db_name)
         print(f"[DB] Connected to MongoDB ({db_name})")
         return "connected", None
     except Exception as e:
+        transition("db", DbState.DOWN, str(e)[:80])
         print(f"[DB] MongoDB connection is down: {e}")
         if _mongo_client is not None:
             await _mongo_client.close()

@@ -12,6 +12,7 @@ from discord.ext import tasks
 
 from functions.birthdays import IST, get_ist_now
 from functions.database import get_db
+from functions.state import VoiceEngineState, transition
 
 COLLECTION_NAME = "leveling"
 
@@ -579,6 +580,43 @@ async def handle_voice_state_update(
         if member.id in _voice_pending:
             await _flush_voice_user(member.id)
 
+    _sync_voice_engine_state()
+
+
+def _sync_voice_engine_state() -> None:
+    if not voice_xp_loop.is_running():
+        return
+    count = len(_voice_sessions)
+    if count > 0:
+        transition("voice", VoiceEngineState.TRACKING, f"{count} active VC member(s)")
+    else:
+        transition("voice", VoiceEngineState.IDLE, "0 active")
+
+
+def get_voice_runtime_stats() -> dict:
+    return {"active_sessions": len(_voice_sessions), "pending_flushes": len(_voice_pending)}
+
+
+async def flush_all_voice_sessions() -> int:
+    """Settle and flush all active/pending voice sessions to MongoDB (called on graceful shutdown)."""
+    now_ms = int(time.time() * 1000)
+    if _voice_client is not None:
+        for user_id, session in list(_voice_sessions.items()):
+            guild = _voice_client.get_guild(session["guild_id"])
+            member = guild.get_member(user_id) if guild else None
+            if member is not None:
+                _settle_voice_member(member, now_ms)
+
+    _voice_sessions.clear()
+    flushed = 0
+    for uid in list(_voice_pending.keys()):
+        await _flush_voice_user(uid)
+        flushed += 1
+    if voice_xp_loop.is_running():
+        voice_xp_loop.cancel()
+    transition("voice", VoiceEngineState.STOPPED, f"flushed {flushed} session(s)")
+    return flushed
+
 
 @tasks.loop(seconds=VOICE_TICK_SECONDS)
 async def voice_xp_loop():
@@ -609,6 +647,8 @@ async def voice_xp_loop():
         for uid in list(_voice_pending.keys()):
             await _flush_voice_user(uid)
 
+    _sync_voice_engine_state()
+
 
 def start_voice_xp_loop(client: discord.Client) -> None:
     """Seed anyone already in voice channels and start the 15-second voice XP loop."""
@@ -630,6 +670,7 @@ def start_voice_xp_loop(client: discord.Client) -> None:
 
     if not voice_xp_loop.is_running():
         voice_xp_loop.start()
+        _sync_voice_engine_state()
         print(f"[XP] Started voice XP loop (tick={VOICE_TICK_SECONDS}s, seeded={seeded} active VC member(s)).")
 
 

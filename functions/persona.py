@@ -4,6 +4,7 @@ import discord
 from discord.ext import tasks
 
 from functions.database import get_db
+from functions.state import PersonaState, transition
 
 # How often KAC Chan changes her activity and status dot
 CHANGE_INTERVAL_HOURS = 1
@@ -72,9 +73,11 @@ async def rotate_presence(client: discord.Client):
     presences = await load_persona_presences()
     if not presences:
         status, activity_text = FALLBACK_PRESENCE
+        transition("persona", PersonaState.FALLBACK, activity_text)
     else:
         choices = [item for item in presences if item[1] != _last_activity]
         status, activity_text = random.choice(choices) if choices else presences[0]
+        transition("persona", PersonaState.LIVE, f"{status.name}: {activity_text}")
 
     _last_activity = activity_text
     await client.change_presence(
