@@ -26,6 +26,9 @@ MENU_SETTINGS = {
 MAX_DROPDOWN_OPTIONS = 25
 ANNIV_REMOVE_EMOJI = "🚫"
 
+# In-memory cache of saved config per collection so modals open instantly (no DB wait before send_modal)
+_config_cache: dict[str, dict] = {}
+
 
 # ==============================================================================
 # DATABASE INITIALIZATION & HELPERS
@@ -49,17 +52,18 @@ async def ensure_role_sections() -> bool:
     for col_name, meta in MENU_SETTINGS.items():
         col = db[col_name]
 
-        if await col.find_one({"_id": "config"}) is None:
-            await col.insert_one(
-                {
-                    "_id": "config",
-                    "channel_id": None,
-                    "message_id": None,
-                    "message": "",
-                    "color": meta["default_color"],
-                }
-            )
+        cfg = await col.find_one({"_id": "config"})
+        if cfg is None:
+            cfg = {
+                "_id": "config",
+                "channel_id": None,
+                "message_id": None,
+                "message": "",
+                "color": meta["default_color"],
+            }
+            await col.insert_one(cfg)
             created.append(f"{col_name}.config")
+        _config_cache[col_name] = dict(cfg)
 
         if await col.find_one({"_id": "roles"}) is None:
             await col.insert_one({"_id": "roles", "list": []})
@@ -96,6 +100,23 @@ def _validate_emoji(emoji: str | None) -> tuple[str | None, str | None]:
     if cleaned.startswith(":") and cleaned.endswith(":"):
         return None, "Discord shortcodes like `:name:` don't work on dropdowns. Use a standard emoji (e.g. `🙂`) or custom format `<:name:id>`."
     return cleaned, None
+
+
+def _resolve_guild_role(guild: discord.Guild, token: str) -> discord.Role | None:
+    """Match a role by mention (<@&id>), numeric ID, or case-insensitive name (with optional @)."""
+    cleaned = token.strip()
+    if not cleaned:
+        return None
+    mention_match = re.fullmatch(r"<@&(\d+)>", cleaned)
+    if mention_match:
+        return guild.get_role(int(mention_match.group(1)))
+    if cleaned.isdigit():
+        return guild.get_role(int(cleaned))
+    name_key = cleaned.lstrip("@").strip().lower()
+    for role in guild.roles:
+        if role.name.lower() == name_key:
+            return role
+    return None
 
 
 def _square_grid_cols(count: int) -> int:
@@ -260,283 +281,200 @@ async def view_role_menu(collection_name: str, guild: discord.Guild) -> tuple[bo
 # INTERACTIVE MODALS & VIEWS (CONSOLIDATED _set, _remove, _post)
 # ==============================================================================
 
-async def _build_embed_edit_modal(
+def build_role_set_modal(
     collection_name: str,
-    admin_user_id: int,
-    on_saved_view_factory,
     channel: discord.TextChannel | None = None,
     reset_roles: bool = False,
 ) -> discord.ui.Modal:
-    """Modal for setting/updating the embed description & hex color, pre-filled with saved values."""
+    """Single-step modal to set embed message/color AND add roles with descriptions, ending with ephemeral preview."""
     meta = MENU_SETTINGS[collection_name]
-    col = _get_collection(collection_name)
-    existing_cfg = await col.find_one({"_id": "config"}) if col is not None else {}
-    existing_cfg = existing_cfg or {}
+    cached_cfg = _config_cache.get(collection_name, {})
+    cached_msg = (cached_cfg.get("message") or "")[:4000]
+    cached_color = cached_cfg.get("color") or meta["default_color"]
 
-    modal = discord.ui.Modal(title=f"Set {meta['title']} Message")
+    modal = discord.ui.Modal(title=f"Set {meta['title']}")
     message_input = discord.ui.TextInput(
-        label="Embed Message (describe what each role does)",
+        label="Embed Message (optional if already set)",
         style=discord.TextStyle.paragraph,
-        default=(existing_cfg.get("message") or "")[:4000],
+        default=cached_msg,
         placeholder="Type or paste the embed message here (supports # headings and new lines)...",
         max_length=4000,
-        required=True,
+        required=not bool(cached_msg),
+    )
+    roles_input = discord.ui.TextInput(
+        label="Roles to Add (one per line)",
+        style=discord.TextStyle.paragraph,
+        placeholder="Role Name | Description | Emoji (optional)\nAnime Fan | Loves anime | 🎌",
+        max_length=4000,
+        required=False,
     )
     color_input = discord.ui.TextInput(
         label="Embed Hex Color (optional)",
         style=discord.TextStyle.short,
-        default=existing_cfg.get("color") or meta["default_color"],
+        default=cached_color,
         placeholder=meta["default_color"],
         max_length=7,
         required=False,
     )
     modal.add_item(message_input)
+    modal.add_item(roles_input)
     modal.add_item(color_input)
 
     async def on_submit(interaction: discord.Interaction):
-        db_col = _get_collection(collection_name)
-        if db_col is None:
-            return await interaction.response.send_message("Database is not connected.", ephemeral=True)
+        await interaction.response.defer(ephemeral=True)
+        col = _get_collection(collection_name)
+        if col is None:
+            return await interaction.followup.send("Database is not connected.", ephemeral=True)
 
         await ensure_role_sections()
-        cur_cfg = await db_col.find_one({"_id": "config"}) or {}
+        cur_cfg = await col.find_one({"_id": "config"}) or {}
         target_channel_id = channel.id if channel is not None else cur_cfg.get("channel_id")
         if not target_channel_id:
-            return await interaction.response.send_message(
+            return await interaction.followup.send(
                 "Please specify a target `channel` the first time you run this command.",
                 ephemeral=True,
             )
 
+        new_message = message_input.value.strip() or (cur_cfg.get("message") or "")
         raw_color = _normalize_hex_color(color_input.value, meta["default_color"])
-        # Preserve message_id only if channel didn't change
-        preserved_msg_id = cur_cfg.get("message_id") if target_channel_id == cur_cfg.get("channel_id") else None
+        same_channel = target_channel_id == cur_cfg.get("channel_id")
+        new_cfg = {
+            "_id": "config",
+            "channel_id": target_channel_id,
+            "message_id": cur_cfg.get("message_id") if same_channel else None,
+            "remove_message_id": cur_cfg.get("remove_message_id") if same_channel else None,
+            "message": new_message,
+            "color": raw_color,
+        }
+        await col.replace_one({"_id": "config"}, new_cfg, upsert=True)
+        _config_cache[collection_name] = dict(new_cfg)
 
-        await db_col.replace_one(
-            {"_id": "config"},
-            {
-                "_id": "config",
-                "channel_id": target_channel_id,
-                "message_id": preserved_msg_id,
-                "remove_message_id": cur_cfg.get("remove_message_id") if target_channel_id == cur_cfg.get("channel_id") else None,
-                "message": message_input.value,
-                "color": raw_color,
-            },
-            upsert=True,
-        )
-
-        status_note = f"Saved **{meta['title']}** message for <#{target_channel_id}> (`{raw_color}`)."
+        notes: list[str] = [f"Saved **{meta['title']}** config for <#{target_channel_id}> (`{raw_color}`)."]
         if reset_roles:
-            await db_col.replace_one({"_id": "roles"}, {"_id": "roles", "list": []}, upsert=True)
-            status_note += " Old roles list was cleared."
+            await col.replace_one({"_id": "roles"}, {"_id": "roles", "list": []}, upsert=True)
+            notes.append("Cleared previous roles list.")
+
+        added_count = 0
+        skipped: list[str] = []
+        raw_lines = [ln.strip() for ln in roles_input.value.splitlines() if ln.strip()]
+        for line in raw_lines:
+            parts = [p.strip() for p in line.split("|")]
+            role_token = parts[0] if len(parts) >= 1 else ""
+            desc = parts[1] if len(parts) >= 2 else ""
+            emoji = parts[2] if len(parts) >= 3 else None
+
+            role = _resolve_guild_role(interaction.guild, role_token)
+            if role is None:
+                skipped.append(f"`{role_token}` (role not found)")
+                continue
+
+            ok_add, add_msg = await add_menu_role(collection_name, role, desc, emoji)
+            if ok_add:
+                added_count += 1
+            else:
+                skipped.append(f"`{role.name}` ({add_msg})")
+
+        if added_count:
+            notes.append(f"Saved **{added_count}** role(s).")
+        if skipped:
+            notes.append("Skipped: " + ", ".join(skipped))
 
         ok, result = await view_role_menu(collection_name, interaction.guild)
         if not ok:
-            return await interaction.response.send_message(result, ephemeral=True)
+            return await interaction.followup.send("\n".join(notes) + f"\n{result}", ephemeral=True)
 
-        view = await on_saved_view_factory(collection_name, admin_user_id)
-        if interaction.message is not None:
-            await interaction.response.edit_message(content=status_note, embeds=result, view=view)
-        else:
-            await interaction.response.send_message(content=status_note, embeds=result, view=view, ephemeral=True)
+        await interaction.followup.send("\n".join(notes), embeds=result, ephemeral=True)
 
     modal.on_submit = on_submit
     return modal
 
 
-async def _build_add_role_modal(
-    collection_name: str,
-    role: discord.Role,
-    admin_user_id: int,
-) -> discord.ui.Modal:
-    """Modal for entering a role's dropdown description & optional emoji when adding/updating."""
+def build_role_remove_modal(collection_name: str) -> discord.ui.Modal:
+    """Single-step modal to remove roles (and optionally update embed description), ending with ephemeral preview."""
     meta = MENU_SETTINGS[collection_name]
-    col = _get_collection(collection_name)
-    existing_desc = ""
-    existing_emoji = ""
-    if col is not None:
-        roles_doc = await col.find_one({"_id": "roles"}) or {}
-        for item in roles_doc.get("list", []):
-            if item.get("role_id") == role.id:
-                existing_desc = item.get("description") or ""
-                existing_emoji = item.get("emoji") or ""
-                break
+    cached_cfg = _config_cache.get(collection_name, {})
+    cached_msg = (cached_cfg.get("message") or "")[:4000]
 
-    modal = discord.ui.Modal(title=f"Configure @{role.name[:32]}")
-    desc_input = discord.ui.TextInput(
-        label="What does this role do? (dropdown description)",
-        style=discord.TextStyle.short,
-        default=existing_desc[:100],
-        placeholder="Short description shown under the role in the dropdown...",
-        max_length=100,
+    modal = discord.ui.Modal(title=f"Remove {meta['title']}")
+    roles_input = discord.ui.TextInput(
+        label="Roles to Remove (one per line)",
+        style=discord.TextStyle.paragraph,
+        placeholder="Role Name, @Role, or Role ID (one per line)",
+        max_length=2000,
         required=True,
     )
-    emoji_input = discord.ui.TextInput(
-        label="Emoji (optional — 🙂 or <:name:id>)",
-        style=discord.TextStyle.short,
-        default=existing_emoji[:64],
-        placeholder="Leave blank for no emoji",
-        max_length=64,
+    message_input = discord.ui.TextInput(
+        label="Updated Embed Message (optional)",
+        style=discord.TextStyle.paragraph,
+        default=cached_msg,
+        placeholder="Edit the embed description if you also want to remove role lines from it...",
+        max_length=4000,
         required=False,
     )
-    modal.add_item(desc_input)
-    modal.add_item(emoji_input)
+    modal.add_item(roles_input)
+    modal.add_item(message_input)
 
     async def on_submit(interaction: discord.Interaction):
-        ok_add, msg = await add_menu_role(collection_name, role, desc_input.value, emoji_input.value)
-        ok_view, embeds_or_err = await view_role_menu(collection_name, interaction.guild)
-        view = await build_role_set_view(collection_name, admin_user_id)
-        if ok_view:
-            prefix = "✅ " if ok_add else "⚠️ "
-            await interaction.response.edit_message(content=f"{prefix}{msg}", embeds=embeds_or_err, view=view)
-        else:
-            await interaction.response.send_message(msg, ephemeral=True)
+        await interaction.response.defer(ephemeral=True)
+        col = _get_collection(collection_name)
+        if col is None:
+            return await interaction.followup.send("Database is not connected.", ephemeral=True)
+
+        await ensure_role_sections()
+        roles_doc = await col.find_one({"_id": "roles"}) or {}
+        saved_roles: list[dict] = roles_doc.get("list", [])
+
+        tokens = [ln.strip() for ln in roles_input.value.splitlines() if ln.strip()]
+        ids_to_remove: set[int] = set()
+        not_found: list[str] = []
+
+        for token in tokens:
+            matched_id = None
+            role = _resolve_guild_role(interaction.guild, token)
+            if role is not None:
+                matched_id = role.id
+            else:
+                # Fallback: match against saved label or numeric ID (even if role was deleted in Discord)
+                clean_tok = token.lstrip("@").strip().lower()
+                mention_match = re.fullmatch(r"<@&(\d+)>", token)
+                if mention_match:
+                    matched_id = int(mention_match.group(1))
+                elif token.isdigit():
+                    matched_id = int(token)
+                else:
+                    for item in saved_roles:
+                        if str(item.get("label", "")).lower() == clean_tok:
+                            matched_id = item.get("role_id")
+                            break
+
+            if matched_id is not None and any(item.get("role_id") == matched_id for item in saved_roles):
+                ids_to_remove.add(matched_id)
+            else:
+                not_found.append(f"`{token}`")
+
+        notes: list[str] = []
+        if ids_to_remove:
+            _, rem_msg = await remove_menu_roles_by_ids(collection_name, ids_to_remove)
+            notes.append(rem_msg)
+        if not_found:
+            notes.append("Not in list: " + ", ".join(not_found))
+
+        updated_msg = message_input.value.strip()
+        if updated_msg and updated_msg != cached_msg.strip():
+            await col.update_one({"_id": "config"}, {"$set": {"message": updated_msg}})
+            if collection_name in _config_cache:
+                _config_cache[collection_name]["message"] = updated_msg
+            notes.append("Updated embed message.")
+
+        ok, result = await view_role_menu(collection_name, interaction.guild)
+        if not ok:
+            return await interaction.followup.send("\n".join(notes) + f"\n{result}", ephemeral=True)
+
+        header = "\n".join(notes) if notes else "No changes made."
+        await interaction.followup.send(header, embeds=result, ephemeral=True)
 
     modal.on_submit = on_submit
     return modal
-
-
-async def build_role_set_view(collection_name: str, admin_user_id: int) -> discord.ui.View:
-    """Interactive ephemeral view shown after submitting _set modal: add roles, edit message, or finish."""
-    view = discord.ui.View(timeout=300)
-
-    role_select = discord.ui.RoleSelect(
-        placeholder="Pick a role to add or update its description...",
-        min_values=1,
-        max_values=1,
-        row=0,
-    )
-
-    async def on_role_pick(interaction: discord.Interaction):
-        if interaction.user.id != admin_user_id or not interaction.user.guild_permissions.administrator:
-            return await interaction.response.send_message("Only the admin who started this session can edit.", ephemeral=True)
-        picked_role = role_select.values[0]
-        modal = await _build_add_role_modal(collection_name, picked_role, admin_user_id)
-        await interaction.response.send_modal(modal)
-
-    role_select.callback = on_role_pick
-    view.add_item(role_select)
-
-    edit_btn = discord.ui.Button(label="Edit Embed Description", style=discord.ButtonStyle.secondary, emoji="✏️", row=1)
-
-    async def on_edit_msg(interaction: discord.Interaction):
-        if interaction.user.id != admin_user_id or not interaction.user.guild_permissions.administrator:
-            return await interaction.response.send_message("Only the admin who started this session can edit.", ephemeral=True)
-        modal = await _build_embed_edit_modal(collection_name, admin_user_id, build_role_set_view)
-        await interaction.response.send_modal(modal)
-
-    edit_btn.callback = on_edit_msg
-    view.add_item(edit_btn)
-
-    done_btn = discord.ui.Button(label="Done (View Final Preview)", style=discord.ButtonStyle.success, emoji="✅", row=1)
-
-    async def on_done(interaction: discord.Interaction):
-        if interaction.user.id != admin_user_id:
-            return await interaction.response.send_message("Only the admin who started this session can close it.", ephemeral=True)
-        ok, result = await view_role_menu(collection_name, interaction.guild)
-        cmd_prefix = "basic_role" if collection_name == "basic_roles" else "anniv_role"
-        if ok:
-            await interaction.response.edit_message(
-                content=f"Done! Here is your saved **{MENU_SETTINGS[collection_name]['title']}** preview. Run `/{cmd_prefix}_post` when ready to publish.",
-                embeds=result,
-                view=None,
-            )
-        else:
-            await interaction.response.edit_message(content=result, view=None)
-
-    done_btn.callback = on_done
-    view.add_item(done_btn)
-    return view
-
-
-async def build_role_setup_modal(
-    collection_name: str,
-    admin_user_id: int,
-    channel: discord.TextChannel | None = None,
-    reset_roles: bool = False,
-) -> discord.ui.Modal:
-    """Entry-point modal for /basic_role_set and /anniv_role_set."""
-    return await _build_embed_edit_modal(
-        collection_name=collection_name,
-        admin_user_id=admin_user_id,
-        on_saved_view_factory=build_role_set_view,
-        channel=channel,
-        reset_roles=reset_roles,
-    )
-
-
-async def build_role_remove_view(collection_name: str, admin_user_id: int) -> discord.ui.View:
-    """Interactive ephemeral view for /basic_role_remove and /anniv_role_remove."""
-    view = discord.ui.View(timeout=300)
-    col = _get_collection(collection_name)
-    roles_doc = await col.find_one({"_id": "roles"}) if col is not None else {}
-    roles_list: list[dict] = (roles_doc or {}).get("list", [])
-
-    if roles_list:
-        options = []
-        for item in roles_list[:MAX_DROPDOWN_OPTIONS]:
-            opt_kwargs = {
-                "label": item["label"][:100],
-                "value": str(item["role_id"]),
-                "description": (item.get("description") or "No description")[:100],
-            }
-            if item.get("emoji"):
-                opt_kwargs["emoji"] = item["emoji"]
-            options.append(discord.SelectOption(**opt_kwargs))
-
-        remove_select = discord.ui.Select(
-            placeholder="Select role(s) to remove...",
-            min_values=1,
-            max_values=len(options),
-            options=options,
-            row=0,
-        )
-
-        async def on_remove_pick(interaction: discord.Interaction):
-            if interaction.user.id != admin_user_id or not interaction.user.guild_permissions.administrator:
-                return await interaction.response.send_message("Only the admin who started this session can edit.", ephemeral=True)
-            chosen_ids = {int(v) for v in remove_select.values if str(v).isdigit()}
-            ok_rem, msg = await remove_menu_roles_by_ids(collection_name, chosen_ids)
-            ok_view, embeds_or_err = await view_role_menu(collection_name, interaction.guild)
-            new_view = await build_role_remove_view(collection_name, admin_user_id)
-            if ok_view:
-                prefix = "🗑️ " if ok_rem else "⚠️ "
-                await interaction.response.edit_message(content=f"{prefix}{msg}", embeds=embeds_or_err, view=new_view)
-            else:
-                await interaction.response.edit_message(content=msg, view=None)
-
-        remove_select.callback = on_remove_pick
-        view.add_item(remove_select)
-
-    edit_btn = discord.ui.Button(label="Edit Embed Description", style=discord.ButtonStyle.secondary, emoji="✏️", row=1)
-
-    async def on_edit_msg(interaction: discord.Interaction):
-        if interaction.user.id != admin_user_id or not interaction.user.guild_permissions.administrator:
-            return await interaction.response.send_message("Only the admin who started this session can edit.", ephemeral=True)
-        modal = await _build_embed_edit_modal(collection_name, admin_user_id, build_role_remove_view)
-        await interaction.response.send_modal(modal)
-
-    edit_btn.callback = on_edit_msg
-    view.add_item(edit_btn)
-
-    done_btn = discord.ui.Button(label="Done (View Final Preview)", style=discord.ButtonStyle.success, emoji="✅", row=1)
-
-    async def on_done(interaction: discord.Interaction):
-        if interaction.user.id != admin_user_id:
-            return await interaction.response.send_message("Only the admin who started this session can close it.", ephemeral=True)
-        ok, result = await view_role_menu(collection_name, interaction.guild)
-        cmd_prefix = "basic_role" if collection_name == "basic_roles" else "anniv_role"
-        if ok:
-            await interaction.response.edit_message(
-                content=f"Done! Here is your updated **{MENU_SETTINGS[collection_name]['title']}** preview. Run `/{cmd_prefix}_post` to publish.",
-                embeds=result,
-                view=None,
-            )
-        else:
-            await interaction.response.edit_message(content=result, view=None)
-
-    done_btn.callback = on_done
-    view.add_item(done_btn)
-    return view
 
 
 def _build_confirm_post_view(
