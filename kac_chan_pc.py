@@ -919,49 +919,60 @@ async def help_cmd(interaction: discord.Interaction):
     container.add_item(discord.ui.TextDisplay("### 📖 KAC Chan Help"))
     container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
 
+    def _row(*cmds: str) -> str:
+        return " ".join(f"`{cmd.replace(' ', '\u00a0')}`" for cmd in cmds)
+
     if is_admin:
         sections = [
             (
                 "**🎭 Auto Roles**\n"
                 "User: *Use the posted role dropdown/buttons & remove button*\n"
-                "Admin: `/role basic set`, `/role basic modify`, `/role basic post`, "
-                "`/role anniversary set`, `/role anniversary modify`, `/role anniversary post`"
+                "Admin:\n"
+                f"{_row('/role basic set', '/role basic modify', '/role basic post')}\n"
+                f"{_row('/role anniversary set', '/role anniversary modify')}\n"
+                f"{_row('/role anniversary post')}"
             ),
             (
                 "**🎂 Birthdays**\n"
-                "User: `/birthday`, `/birthday-modify`, `/birthday-remove`, `/calendar`\n"
-                "Admin: `/birthday-set`, `/birthday-add-message`, `/birthday-messages`, "
-                "`/birthday-remove-message`, `/birthday-test`"
+                "User:\n"
+                f"{_row('/birthday', '/calendar', '/birthday-modify', '/birthday-remove')}\n"
+                "Admin:\n"
+                f"{_row('/birthday-set', '/birthday-test', '/birthday-messages')}\n"
+                f"{_row('/birthday-add-message', '/birthday-remove-message')}"
             ),
             (
                 "**📈 Leveling, XP & Role Rewards**\n"
-                "User: `/level`, `/leaderboard`\n"
-                "Admin: `/xp give`, `/xp remove`, `/xp reset`, `/xp config`, `/xp set rates`, "
-                "`/xp set curve`, `/xp exclude`, `/xp mult role`, `/xp mult event`, "
-                "`/xp reward set`, `/xp reward sync`"
+                f"User: {_row('/level', '/leaderboard')}\n"
+                "Admin:\n"
+                f"{_row('/xp give', '/xp remove', '/xp reset', '/xp config')}\n"
+                f"{_row('/xp set rates', '/xp set curve', '/xp exclude')}\n"
+                f"{_row('/xp mult role', '/xp mult event')}\n"
+                f"{_row('/xp reward set', '/xp reward sync')}"
             ),
             (
                 "**🖼️ Rank Cards (PNG)**\n"
-                "User: `/rank`, `/rankcard set`, `/rankcard bg`, `/rankcard reset`"
+                "User:\n"
+                f"{_row('/rank', '/rankcard set', '/rankcard bg', '/rankcard reset')}"
             ),
             (
                 "**🛠️ Utility & Admin Tools**\n"
-                "User: `/ping`, `/toss`, `/help`\n"
-                "Admin: `/status`, `/hello`, `/getuser`, `/getuserpic`, `/say`"
+                f"User: {_row('/ping', '/toss', '/help')}\n"
+                f"Admin: {_row('/status', '/hello', '/getuser', '/getuserpic', '/say')}"
             ),
             (
                 "**🛡️ Honeypot**\n"
-                "Admin: `/honeypot create`, `/honeypot list`, `/honeypot log`"
+                "Admin:\n"
+                f"{_row('/honeypot create', '/honeypot list', '/honeypot log')}"
             ),
         ]
         footer = "43 total commands • 13 User | 30 Admin"
     else:
         sections = [
             "**🎭 Auto Roles**\n*Use the posted role dropdown/buttons & remove button*",
-            "**🎂 Birthdays**\n`/birthday`, `/birthday-modify`, `/birthday-remove`, `/calendar`",
-            "**📈 Leveling & XP**\n`/level`, `/leaderboard`",
-            "**🖼️ Rank Cards (PNG)**\n`/rank`, `/rankcard set`, `/rankcard bg`, `/rankcard reset`",
-            "**🛠️ Utility**\n`/ping`, `/toss`, `/help`",
+            f"**🎂 Birthdays**\n{_row('/birthday', '/calendar')}\n{_row('/birthday-modify', '/birthday-remove')}",
+            f"**📈 Leveling & XP**\n{_row('/level', '/leaderboard')}",
+            f"**🖼️ Rank Cards (PNG)**\n{_row('/rank', '/rankcard set', '/rankcard bg', '/rankcard reset')}",
+            f"**🛠️ Utility**\n{_row('/ping', '/toss', '/help')}",
         ]
         footer = "13 user commands"
 
