@@ -24,7 +24,7 @@ MENU_SETTINGS = {
 }
 
 MAX_DROPDOWN_OPTIONS = 25
-ANNIV_REMOVE_EMOJI = "🚫"
+ANNIV_REMOVE_EMOJI = "\U0001F6C7"
 
 
 # ==============================================================================
@@ -273,8 +273,8 @@ async def send_role_post_preview(
             discord.Embed(
                 description=(
                     "# ✦ Remove your Role.\n"
-                    "-# Click the 🚫 button below to remove all your anniversary roles. "
-                    "You can reassign yourself a role at any time."
+                    "-# This will remove your anniversary role, "
+                    "but you can reassign yourself a role at any time."
                 ),
                 color=embed_color,
             )
@@ -489,13 +489,16 @@ def _build_anniv_buttons_view(roles_list: list[dict]) -> discord.ui.View:
     for idx, item in enumerate(items):
         role_id = int(item["role_id"])
         btn_kwargs = {
-            "label": item["label"][:80],
             "style": discord.ButtonStyle.secondary,
             "custom_id": f"anniv_role_btn:{role_id}",
             "row": idx // cols,
         }
         if item.get("emoji"):
+            btn_kwargs["label"] = None
             btn_kwargs["emoji"] = item["emoji"]
+        else:
+            # Discord requires at least a label or emoji on a button
+            btn_kwargs["label"] = item["label"][:80]
 
         btn = discord.ui.Button(**btn_kwargs)
 
@@ -509,12 +512,11 @@ def _build_anniv_buttons_view(roles_list: list[dict]) -> discord.ui.View:
 
 
 def _build_anniv_remove_view() -> discord.ui.View:
-    """Single persistent 🚫 button under the Remove your Role embed."""
+    """Single persistent sleek remove button under the Remove your Role embed."""
     view = discord.ui.View(timeout=None)
     btn = discord.ui.Button(
-        label="Remove Role",
-        emoji=ANNIV_REMOVE_EMOJI,
-        style=discord.ButtonStyle.danger,
+        label=ANNIV_REMOVE_EMOJI,
+        style=discord.ButtonStyle.secondary,
         custom_id="anniv_role_remove_all",
     )
 
@@ -573,13 +575,13 @@ async def post_role_menu(
 
     update_fields = {"message_id": sent_msg.id}
 
-    # Anniversary roles also posts a second embed with a 🚫 button to remove all anniversary roles
+    # Anniversary roles also posts a second embed with a sleek remove button
     if collection_name == "anniv_roles":
         remove_embed = discord.Embed(
             description=(
                 "# ✦ Remove your Role.\n"
-                "-# Click the 🚫 button below to remove all your anniversary roles. "
-                "You can reassign yourself a role at any time."
+                "-# This will remove your anniversary role, "
+                "but you can reassign yourself a role at any time."
             ),
             color=embed_color,
         )
