@@ -25,7 +25,6 @@ from functions.birthdays import (
     get_ist_now,
     get_user_birthday,
     list_birthday_messages,
-    list_birthdays,
     remove_birthday_message,
     start_birthday_loop,
     sync_ntp_time,
@@ -289,13 +288,6 @@ async def birthday_calendar(interaction: discord.Interaction, days: app_commands
     else:
         await interaction.response.send_message(result, ephemeral=True)
 
-
-@client.tree.command(name="birthday_list", description="List saved birthdays (upcoming first)")
-@app_commands.guild_only()
-async def birthday_list(interaction: discord.Interaction):
-    is_admin = isinstance(interaction.user, discord.Member) and interaction.user.guild_permissions.administrator
-    _, reply = await list_birthdays(is_admin=is_admin)
-    await interaction.response.send_message(reply, ephemeral=True)
 
 
 @client.tree.command(name="birthday_set", description="Configure birthday announcement channel, role, and ping time")
@@ -893,7 +885,7 @@ async def help_cmd(interaction: discord.Interaction):
 
             "# 🎂 Birthdays\n"
             "### User Commands\n"
-            "`/birthday`, `/birthday_modify`, `/birthday_remove`, `/birthday_calendar`, `/birthday_list`\n"
+            "`/birthday`, `/birthday_modify`, `/birthday_remove`, `/birthday_calendar`\n"
             "### Admin Commands\n"
             "`/birthday_set`, `/birthday_add_message`, `/birthday_messages`, `/birthday_remove_message`, `/birthday_test`\n\n"
 
@@ -921,14 +913,14 @@ async def help_cmd(interaction: discord.Interaction):
             "### Admin Commands\n"
             "`/honeypot_create`, `/honeypot_list`, `/honeypot_log`"
         )
-        footer = "44 total commands • 14 User | 30 Admin"
+        footer = "43 total commands • 13 User | 30 Admin"
     else:
         description = (
             "# 🎭 Auto Roles\n"
             "*Use the posted role dropdown/buttons & remove button*\n\n"
 
             "# 🎂 Birthdays\n"
-            "`/birthday`, `/birthday_modify`, `/birthday_remove`, `/birthday_calendar`, `/birthday_list`\n\n"
+            "`/birthday`, `/birthday_modify`, `/birthday_remove`, `/birthday_calendar`\n\n"
 
             "# 📈 Leveling & XP\n"
             "`/level`, `/leaderboard`\n\n"
@@ -939,7 +931,7 @@ async def help_cmd(interaction: discord.Interaction):
             "# 🛠️ Utility\n"
             "`/ping`, `/toss`, `/help`"
         )
-        footer = "14 user commands"
+        footer = "13 user commands"
 
     embed = discord.Embed(
         title="Help",

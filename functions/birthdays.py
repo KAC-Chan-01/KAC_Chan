@@ -408,18 +408,16 @@ async def build_birthday_calendar(guild: discord.Guild, within_days: int = 30) -
         embed.description = f"No birthdays in the next **{within_days}** days."
         return True, embed
 
+    today_floor = datetime(now_ist.year, now_ist.month, now_ist.day, tzinfo=IST)
     lines = []
     for away, month, day, uid in upcoming[:25]:
         member = guild.get_member(uid)
         who = member.mention if member else f"<@{uid}>"
-        date_label = f"{MONTH_NAMES[month]} {day}"
-        if away == 0:
-            when = "🎉 **Today!**"
-        elif away == 1:
-            when = "Tomorrow"
-        else:
-            when = f"in {away} days"
-        lines.append(f"• {who} — **{date_label}** ({when})")
+        next_bday = _effective_date(day, month, now_ist.year)
+        if next_bday < today_floor:
+            next_bday = _effective_date(day, month, now_ist.year + 1)
+        next_ts = int(next_bday.timestamp())
+        lines.append(f"• {who} — <t:{next_ts}:D> <t:{next_ts}:R>")
 
     embed.description = "\n".join(lines)
     if len(upcoming) > 25:
@@ -917,7 +915,7 @@ async def build_birthday_modify_panel(
                 discord.SelectOption(
                     label="Show to other users",
                     value="show",
-                    description="Visible on public commands like /birthday_calendar and /birthday_list",
+                    description="Visible on public commands like /birthday_calendar",
                     emoji="👁️",
                     default=(not state["privacy"]),
                 ),
