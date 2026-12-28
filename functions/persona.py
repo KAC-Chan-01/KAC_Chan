@@ -9,72 +9,74 @@ from functions.database import get_db
 CHANGE_INTERVAL_HOURS = 1
 COLLECTION_NAME = "persona"
 
-# Paired (status_dot, custom_activity) entries grouped by mood
-PERSONA_PRESENCES = [
-    # Online — outgoing, attentive, ready to interact
-    (discord.Status.online, "Just KAC Chan ♥"),
-    (discord.Status.online, "Notice me, senpai ♥"),
-    (discord.Status.online, "I'll protect you forever"),
-    (discord.Status.online, "Stay! N-not for me tho!"),
-    (discord.Status.online, "You're mine—I mean KAC's"),
-    (discord.Status.online, "I'm watching... b-baka!"),
-    # Idle — waiting, pouting, pretending not to care
-    (discord.Status.idle, "Not waiting for you..."),
-    (discord.Status.idle, "It's not like I care 😤"),
-    (discord.Status.idle, "Don't get the wrong idea"),
-    (discord.Status.idle, "Hmph... missed you? No!"),
-    (discord.Status.idle, "Why did you look away?"),
-    (discord.Status.idle, "Forever and ever ♥"),
-    # Do Not Disturb — private, intense, "don't bother me / possessive"
-    (discord.Status.dnd, "B-baka! Don't ping me!"),
-    (discord.Status.dnd, "Stop staring at my status"),
-    (discord.Status.dnd, "Deleting other bots... ♥"),
-    (discord.Status.dnd, "You belong to me ♥"),
-    (discord.Status.dnd, "Nobody else matters ♥"),
-    (discord.Status.dnd, "You're never leaving ♥"),
-    (discord.Status.dnd, "Don't talk to other bots!"),
-]
+# Sub-sections inside the "persona" collection in MongoDB
+PERSONA_SECTIONS = ("online", "idle", "dnd", "streaming")
+
+STATUS_MAP = {
+    "online": discord.Status.online,
+    "idle": discord.Status.idle,
+    "dnd": discord.Status.dnd,
+}
+
+FALLBACK_PRESENCE = (discord.Status.online, "Watching over KAC ♥")
 
 _last_activity: str | None = None
 
 
-async def seed_persona_to_db() -> bool:
-    """Create the 'persona' collection with online, idle, dnd, and streaming sub-sections if missing."""
+async def ensure_persona_sections() -> bool:
+    """Ensure online, idle, dnd, and streaming sub-sections exist inside the 'persona' collection."""
     db = get_db()
     if db is None:
-        print("[PERSONA] Database not connected — skipping persona DB seed.")
+        print("[PERSONA] Database not connected — skipping persona section check.")
         return False
 
     col = db[COLLECTION_NAME]
-    seed_data = {
-        "online": [text for status, text in PERSONA_PRESENCES if status == discord.Status.online],
-        "idle": [text for status, text in PERSONA_PRESENCES if status == discord.Status.idle],
-        "dnd": [text for status, text in PERSONA_PRESENCES if status == discord.Status.dnd],
-        "streaming": [],
-    }
-
     created = []
-    for section_id, items in seed_data.items():
+    for section_id in PERSONA_SECTIONS:
         existing = await col.find_one({"_id": section_id})
         if existing is None:
-            await col.insert_one({"_id": section_id, "list": items})
+            await col.insert_one({"_id": section_id, "list": []})
             created.append(section_id)
 
     if created:
-        print(f"[PERSONA] Seeded persona DB sub-sections: {', '.join(created)}")
+        print(f"[PERSONA] Created missing persona DB sub-sections: {', '.join(created)}")
     else:
-        print("[PERSONA] All persona DB sub-sections already exist.")
+        print("[PERSONA] All persona DB sub-sections verified.")
     return True
+
+
+async def load_persona_presences() -> list[tuple[discord.Status, str]]:
+    """Load all (status, activity_text) pairs live from MongoDB (excluding streaming for now)."""
+    db = get_db()
+    if db is None:
+        return []
+
+    col = db[COLLECTION_NAME]
+    presences: list[tuple[discord.Status, str]] = []
+
+    for section_id, discord_status in STATUS_MAP.items():
+        doc = await col.find_one({"_id": section_id})
+        if not doc:
+            continue
+        for text in doc.get("list", []):
+            if isinstance(text, str) and text.strip():
+                presences.append((discord_status, text.strip()))
+
+    return presences
 
 
 @tasks.loop(hours=CHANGE_INTERVAL_HOURS)
 async def rotate_presence(client: discord.Client):
     global _last_activity
 
-    choices = [item for item in PERSONA_PRESENCES if item[1] != _last_activity]
-    status, activity_text = random.choice(choices) if choices else PERSONA_PRESENCES[0]
-    _last_activity = activity_text
+    presences = await load_persona_presences()
+    if not presences:
+        status, activity_text = FALLBACK_PRESENCE
+    else:
+        choices = [item for item in presences if item[1] != _last_activity]
+        status, activity_text = random.choice(choices) if choices else presences[0]
 
+    _last_activity = activity_text
     await client.change_presence(
         status=status,
         activity=discord.CustomActivity(name=activity_text),
