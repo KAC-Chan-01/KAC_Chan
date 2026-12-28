@@ -8,13 +8,11 @@ from discord.ext import commands
 from dotenv import load_dotenv
 
 from functions.auto_roles import (
-    add_menu_role,
     build_role_add_panel,
     build_role_remove_panel,
     build_role_setup_modal,
     ensure_role_sections,
     register_role_views,
-    remove_menu_role,
     send_role_post_preview,
 )
 from functions.birthdays import (
@@ -232,23 +230,29 @@ async def anniversary_role_set(interaction: discord.Interaction, channel: discor
 @client.tree.command(name="anniversary_role_add", description="Add or update a role in the Anniversary Roles menu")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
-@app_commands.describe(role="Role to add", description="Short description for the role", emoji="Optional emoji (e.g. ✨ or <:name:id>)")
-async def anniversary_role_add(interaction: discord.Interaction, role: discord.Role, description: str, emoji: str | None = None):
+async def anniversary_role_add(interaction: discord.Interaction):
     if not interaction.user.guild_permissions.administrator:
         return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
-    _, reply = await add_menu_role("anniv_roles", role, description, emoji)
-    await interaction.response.send_message(reply, ephemeral=True)
+    ok, result = await build_role_add_panel("anniv_roles")
+    if ok:
+        embed, view = result
+        await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+    else:
+        await interaction.response.send_message(result, ephemeral=True)
 
 
-@client.tree.command(name="anniversary_role_remove", description="Remove a role from the Anniversary Roles menu")
+@client.tree.command(name="anniversary_role_remove", description="Remove one or more roles from the Anniversary Roles menu")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
-@app_commands.describe(role="Role to remove")
-async def anniversary_role_remove(interaction: discord.Interaction, role: discord.Role):
+async def anniversary_role_remove(interaction: discord.Interaction):
     if not interaction.user.guild_permissions.administrator:
         return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
-    _, reply = await remove_menu_role("anniv_roles", role)
-    await interaction.response.send_message(reply, ephemeral=True)
+    ok, result = await build_role_remove_panel("anniv_roles")
+    if ok:
+        embed, view = result
+        await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+    else:
+        await interaction.response.send_message(result, ephemeral=True)
 
 
 @client.tree.command(name="anniversary_role_post", description="Preview Anniversary Roles embed ephemerally, then confirm to post")
