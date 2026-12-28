@@ -904,57 +904,74 @@ async def toss(interaction: discord.Interaction):
     await interaction.response.send_message(result, delete_after=180)
 
 
-@client.tree.command(name="help", description="View all bot commands grouped by feature (User & Admin)")
+@client.tree.command(name="help", description="View available bot commands grouped by feature")
 async def help_cmd(interaction: discord.Interaction):
-    description = (
-        "# 🎭 Auto Roles\n"
-        "### User Commands\n"
-        "*Use the posted role dropdown/buttons & 🚫 button*\n"
-        "### Admin Commands\n"
-        "`/basic_role_set`, `/basic_role_modify`, `/basic_role_post`\n"
-        "`/anniversary_role_set`, `/anniversary_role_modify`, `/anniversary_role_post`\n\n"
-
-        "# 🎂 Birthdays\n"
-        "### User Commands\n"
-        "`/birthday`, `/remove_birthday`, `/birthday_calendar`, `/birthday_list`\n"
-        "### Admin Commands\n"
-        "`/birthday_add`, `/birthday_remove`, `/birthday_set`, `/birthday_add_message`, `/birthday_messages`, `/birthday_remove_message`, `/birthday_test`\n\n"
-
-        "# 📈 Leveling, XP & Role Rewards\n"
-        "### User Commands\n"
-        "`/level`, `/leaderboard`\n"
-        "### Admin Commands\n"
-        "`/xp_give`, `/xp_remove`, `/xp_reset`, `/xp_config`, `/xp_set_rates`, `/xp_set_curve`, `/xp_exclude`, `/xp_mult_role`, `/xp_mult_event`, `/xp_reward_set`, `/xp_reward_sync`\n\n"
-
-        "# 🖼️ Rank Cards (PNG)\n"
-        "### User Commands\n"
-        "`/rank`, `/rankcard_set`, `/rankcard_bg`, `/rankcard_reset`\n"
-        "### Admin Commands\n"
-        "*None*\n\n"
-
-        "# 🛠️ Utility & Admin Tools\n"
-        "### User Commands\n"
-        "`/ping`, `/toss`, `/help`\n"
-        "### Admin Commands\n"
-        "`/status`, `/hello`, `/getuser`, `/getuserpic`, `/say`"
-    )
-
     is_admin = isinstance(interaction.user, discord.Member) and interaction.user.guild_permissions.administrator
+
     if is_admin:
-        description += (
-            "\n\n# 🛡️ Honeypot\n"
+        description = (
+            "# 🎭 Auto Roles\n"
+            "### User Commands\n"
+            "*Use the posted role dropdown/buttons & remove button*\n"
+            "### Admin Commands\n"
+            "`/basic_role_set`, `/basic_role_modify`, `/basic_role_post`\n"
+            "`/anniversary_role_set`, `/anniversary_role_modify`, `/anniversary_role_post`\n\n"
+
+            "# 🎂 Birthdays\n"
+            "### User Commands\n"
+            "`/birthday`, `/remove_birthday`, `/birthday_calendar`, `/birthday_list`\n"
+            "### Admin Commands\n"
+            "`/birthday_add`, `/birthday_remove`, `/birthday_set`, `/birthday_add_message`, `/birthday_messages`, `/birthday_remove_message`, `/birthday_test`\n\n"
+
+            "# 📈 Leveling, XP & Role Rewards\n"
+            "### User Commands\n"
+            "`/level`, `/leaderboard`\n"
+            "### Admin Commands\n"
+            "`/xp_give`, `/xp_remove`, `/xp_reset`, `/xp_config`, `/xp_set_rates`, `/xp_set_curve`, `/xp_exclude`, `/xp_mult_role`, `/xp_mult_event`, `/xp_reward_set`, `/xp_reward_sync`\n\n"
+
+            "# 🖼️ Rank Cards (PNG)\n"
+            "### User Commands\n"
+            "`/rank`, `/rankcard_set`, `/rankcard_bg`, `/rankcard_reset`\n"
+            "### Admin Commands\n"
+            "*None*\n\n"
+
+            "# 🛠️ Utility & Admin Tools\n"
+            "### User Commands\n"
+            "`/ping`, `/toss`, `/help`\n"
+            "### Admin Commands\n"
+            "`/status`, `/hello`, `/getuser`, `/getuserpic`, `/say`\n\n"
+
+            "# 🛡️ Honeypot\n"
             "### User Commands\n"
             "*None*\n"
             "### Admin Commands\n"
             "`/honeypot_create`, `/honeypot_list`, `/honeypot_log`"
         )
+        footer = "45 total commands • 13 User | 32 Admin"
+    else:
+        description = (
+            "# 🎭 Auto Roles\n"
+            "*Use the posted role dropdown/buttons & remove button*\n\n"
+
+            "# 🎂 Birthdays\n"
+            "`/birthday`, `/remove_birthday`, `/birthday_calendar`, `/birthday_list`\n\n"
+
+            "# 📈 Leveling & XP\n"
+            "`/level`, `/leaderboard`\n\n"
+
+            "# 🖼️ Rank Cards (PNG)\n"
+            "`/rank`, `/rankcard_set`, `/rankcard_bg`, `/rankcard_reset`\n\n"
+
+            "# 🛠️ Utility\n"
+            "`/ping`, `/toss`, `/help`"
+        )
+        footer = "13 user commands"
 
     embed = discord.Embed(
         title="Help",
         description=description,
         color=discord.Color.blurple(),
     )
-    footer = "45 total commands • 13 User | 32 Admin" if is_admin else "42 total commands • 13 User | 29 Admin"
     embed.set_footer(text=footer)
     await interaction.response.send_message(embed=embed, ephemeral=True)
 
