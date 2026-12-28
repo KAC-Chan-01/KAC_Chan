@@ -41,6 +41,13 @@ MENU_SETTINGS = {
 
 MAX_DROPDOWN_OPTIONS = 25
 ANNIV_REMOVE_EMOJI = "<:None:1262992717315571744>"
+SERVER_ICON_EMOJI_ID = 821442181784010813
+
+
+def _server_footer(guild: discord.Guild) -> str:
+    emoji = guild.get_emoji(SERVER_ICON_EMOJI_ID)
+    icon = str(emoji) if emoji is not None else f"<:kac:{SERVER_ICON_EMOJI_ID}>"
+    return f"{icon} {guild.name}"
 
 
 # ==============================================================================
@@ -572,7 +579,7 @@ async def send_role_post_preview(
     # Container 1: Main role menu preview
     main_container = discord.ui.Container(accent_color=accent_color)
     main_container.add_item(discord.ui.TextDisplay(message_text))
-    main_container.add_item(discord.ui.TextDisplay(f"-# {guild.name}"))
+    main_container.add_item(discord.ui.TextDisplay(f"-# {_server_footer(guild)}"))
     view.add_item(main_container)
 
     # Container 2 (Anniversary only): Remove your Role preview
@@ -931,11 +938,12 @@ async def post_role_menu(
     meta = MENU_SETTINGS[collection_name]
     accent_color = parse_hex_color(config_doc.get("color"), meta["default_color"])
 
+    footer_text = _server_footer(guild)
     try:
         if collection_name == "anniv_roles":
-            layout = _build_anniv_buttons_layout(roles_list, message_text, accent_color, guild.name)
+            layout = _build_anniv_buttons_layout(roles_list, message_text, accent_color, footer_text)
         else:
-            layout = _build_dropdown_layout(collection_name, roles_list, message_text, accent_color, guild.name)
+            layout = _build_dropdown_layout(collection_name, roles_list, message_text, accent_color, footer_text)
         sent_msg = await channel.send(view=layout)
     except Exception as e:
         return False, f"Failed to post menu (check your emojis or channel permissions): {e}"
