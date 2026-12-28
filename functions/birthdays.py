@@ -149,11 +149,12 @@ MONTH_NAMES = [
 
 
 def validate_birthday_date(day: int, month: int, year: int | None, today_ist: datetime) -> str | None:
-    """Return an error string if the date is invalid or in the future, or None if valid."""
+    """Return an error string if the date is invalid, or None if valid."""
     if not (1 <= month <= 12):
         return "Month must be between 1 and 12."
-    if year is not None and not (1900 <= year <= today_ist.year):
-        return f"Birth year must be between 1900 and {today_ist.year}."
+    max_year = max(today_ist.year, 2027)
+    if year is not None and not (1900 <= year <= max_year):
+        return f"Birth year must be between 1900 and {max_year}."
 
     # Use year 2000 (a leap year) when birth year is omitted so Feb 29 is allowed
     check_year = year if year is not None else 2000
@@ -161,9 +162,6 @@ def validate_birthday_date(day: int, month: int, year: int | None, today_ist: da
         datetime(check_year, month, day)
     except ValueError:
         return f"`{day:02d}/{month:02d}` is not a valid calendar date."
-
-    if year == today_ist.year and (month, day) > (today_ist.month, today_ist.day):
-        return "That birthday date is in the future."
 
     return None
 
@@ -630,6 +628,356 @@ async def build_birthday_config_panel() -> tuple[bool, tuple[discord.Embed, disc
     view.add_item(confirm_btn)
     view.add_item(exit_btn)
 
+    return True, (_make_embed(), view)
+
+
+_YEARS_DESC = list(range(2027, 1899, -1))
+_YEAR_PAGE_SIZE = 22
+_YEAR_TOTAL_PAGES = (len(_YEARS_DESC) + _YEAR_PAGE_SIZE - 1) // _YEAR_PAGE_SIZE
+
+
+async def build_birthday_modify_panel(
+    invoker_id: int,
+    is_admin: bool = False,
+) -> tuple[bool, tuple[discord.Embed, discord.ui.View] | str]:
+    """Build an ephemeral dynamic Add/Modify birthday panel with Day/Month/Year/Privacy dropdowns."""
+    col = _get_collection()
+    if col is None:
+        return False, "Database is not connected."
+
+    await ensure_birthday_sections()
+    users_doc = await col.find_one({"_id": "users"}) or {}
+    entries = users_doc.get("entries", {})
+
+    state: dict = {
+        "step": "choose",
+        "mode": None,
+        "target_id": invoker_id,
+        "day": None,
+        "month": None,
+        "year": None,
+        "privacy": False,
+        "day_page": 0,
+        "year_page": 0,
+    }
+
+    def _load_target_into_state(uid: int) -> bool:
+        entry = entries.get(str(uid))
+        if entry:
+            state["day"] = int(entry["day"])
+            state["month"] = int(entry["month"])
+            state["year"] = int(entry["year"]) if entry.get("year") is not None else None
+            state["privacy"] = bool(entry.get("privacy", False))
+            state["day_page"] = 0 if state["day"] <= 20 else 1
+            if state["year"] is not None and 1900 <= state["year"] <= 2027:
+                state["year_page"] = (2027 - state["year"]) // _YEAR_PAGE_SIZE
+            else:
+                state["year_page"] = 0
+            return True
+        state["day"] = None
+        state["month"] = None
+        state["year"] = None
+        state["privacy"] = False
+        state["day_page"] = 0
+        state["year_page"] = 0
+        return False
+
+    def _make_embed(status_note: str | None = None, color: discord.Color = discord.Color.blurple()) -> discord.Embed:
+        target_mention = f"<@{state['target_id']}>"
+        if state["step"] == "choose":
+            has_existing = str(state["target_id"]) in entries
+            status_txt = "Saved ✅" if has_existing else "Not set yet"
+            embed = discord.Embed(
+                title="🎂 Birthday Modify",
+                description=(
+                    "Choose **Add Birthday** or **Modify Birthday** below."
+                    + ("\n*(Admins can also pick another member from the user dropdown.)*" if is_admin else "")
+                ),
+                color=color,
+            )
+            embed.add_field(name="Target User", value=f"{target_mention} ({status_txt})", inline=False)
+        else:
+            mode_label = "Add Birthday" if state["mode"] == "add" else "Modify Birthday"
+            day_str = f"`{state['day']:02d}`" if state["day"] is not None else "*Not selected*"
+            month_str = f"`{MONTH_NAMES[state['month']]}`" if state["month"] is not None else "*Not selected*"
+            year_str = f"`{state['year']}`" if state["year"] is not None else "*None (Optional)*"
+            priv_str = "Hide from other users 🔒" if state["privacy"] else "Show to other users 👁️"
+            embed = discord.Embed(
+                title=f"🎂 {mode_label}",
+                description=f"Setting birthday for {target_mention}. Select **Day**, **Month**, optional **Year**, and **Privacy**, then click **Confirm**.",
+                color=color,
+            )
+            embed.add_field(name="Day", value=day_str, inline=True)
+            embed.add_field(name="Month", value=month_str, inline=True)
+            embed.add_field(name="Year (Optional)", value=year_str, inline=True)
+            embed.add_field(name="Privacy", value=priv_str, inline=False)
+
+        if status_note:
+            embed.set_footer(text=status_note)
+        return embed
+
+    view = discord.ui.View(timeout=300)
+
+    async def on_exit(interaction: discord.Interaction):
+        for item in view.children:
+            item.disabled = True
+        view.stop()
+        await interaction.response.edit_message(
+            embed=_make_embed("Exited without saving changes.", color=discord.Color.light_grey()),
+            view=view,
+        )
+
+    def _rebuild_view():
+        view.clear_items()
+
+        if state["step"] == "choose":
+            mode_select = discord.ui.Select(
+                placeholder="Choose Add or Modify...",
+                min_values=1,
+                max_values=1,
+                options=[
+                    discord.SelectOption(
+                        label="Add Birthday",
+                        value="add",
+                        description="Set a new birthday",
+                        emoji="➕",
+                    ),
+                    discord.SelectOption(
+                        label="Modify Birthday",
+                        value="modify",
+                        description="Update an existing birthday or privacy setting",
+                        emoji="✏️",
+                    ),
+                ],
+                row=0,
+            )
+
+            async def on_mode_select(interaction: discord.Interaction):
+                chosen_mode = mode_select.values[0]
+                has_existing = _load_target_into_state(state["target_id"])
+                state["step"] = "form"
+                note = None
+                if chosen_mode == "modify" and not has_existing:
+                    state["mode"] = "add"
+                    note = "No birthday saved yet — switched to Add Birthday."
+                else:
+                    state["mode"] = chosen_mode
+                _rebuild_view()
+                await interaction.response.edit_message(embed=_make_embed(note), view=view)
+
+            mode_select.callback = on_mode_select
+            view.add_item(mode_select)
+
+            if is_admin:
+                user_select = discord.ui.UserSelect(
+                    placeholder="Admin: select another member (optional, defaults to you)...",
+                    min_values=0,
+                    max_values=1,
+                    row=1,
+                )
+
+                async def on_user_select(interaction: discord.Interaction):
+                    state["target_id"] = user_select.values[0].id if user_select.values else invoker_id
+                    await interaction.response.edit_message(embed=_make_embed(), view=view)
+
+                user_select.callback = on_user_select
+                view.add_item(user_select)
+                exit_row = 2
+            else:
+                exit_row = 1
+
+            exit_btn = discord.ui.Button(label="Exit", style=discord.ButtonStyle.danger, row=exit_row)
+            exit_btn.callback = on_exit
+            view.add_item(exit_btn)
+            return
+
+        # --- FORM STEP (Rows 0–4) ---
+        # Row 0: Day dropdown (paginated 1-20 / 21-31 to stay within Discord's 25-option cap)
+        if state["day_page"] == 0:
+            day_options = [
+                discord.SelectOption(label=f"{d:02d}", value=str(d), default=(state["day"] == d))
+                for d in range(1, 21)
+            ]
+            day_options.append(discord.SelectOption(label="➡️ Days 21–31...", value="__next__"))
+            day_placeholder = "Select Day (1–20)..."
+        else:
+            day_options = [discord.SelectOption(label="⬅️ Days 1–20...", value="__prev__")]
+            day_options.extend(
+                discord.SelectOption(label=f"{d:02d}", value=str(d), default=(state["day"] == d))
+                for d in range(21, 32)
+            )
+            day_placeholder = "Select Day (21–31)..."
+
+        day_select = discord.ui.Select(
+            placeholder=day_placeholder,
+            min_values=1,
+            max_values=1,
+            options=day_options,
+            row=0,
+        )
+
+        async def on_day_select(interaction: discord.Interaction):
+            val = day_select.values[0]
+            if val == "__next__":
+                state["day_page"] = 1
+                _rebuild_view()
+                return await interaction.response.edit_message(embed=_make_embed("Showing days 21–31."), view=view)
+            if val == "__prev__":
+                state["day_page"] = 0
+                _rebuild_view()
+                return await interaction.response.edit_message(embed=_make_embed("Showing days 1–20."), view=view)
+            state["day"] = int(val)
+            _rebuild_view()
+            await interaction.response.edit_message(embed=_make_embed("Unsaved changes — click Confirm to save."), view=view)
+
+        day_select.callback = on_day_select
+        view.add_item(day_select)
+
+        # Row 1: Month dropdown (January–December)
+        month_options = [
+            discord.SelectOption(label=MONTH_NAMES[m], value=str(m), default=(state["month"] == m))
+            for m in range(1, 13)
+        ]
+        month_select = discord.ui.Select(
+            placeholder="Select Month...",
+            min_values=1,
+            max_values=1,
+            options=month_options,
+            row=1,
+        )
+
+        async def on_month_select(interaction: discord.Interaction):
+            state["month"] = int(month_select.values[0])
+            _rebuild_view()
+            await interaction.response.edit_message(embed=_make_embed("Unsaved changes — click Confirm to save."), view=view)
+
+        month_select.callback = on_month_select
+        view.add_item(month_select)
+
+        # Row 2: Year dropdown (optional, 2027 down to 1900 in descending order, 22 per page)
+        yp = max(0, min(_YEAR_TOTAL_PAGES - 1, state["year_page"]))
+        start_idx = yp * _YEAR_PAGE_SIZE
+        page_years = _YEARS_DESC[start_idx : start_idx + _YEAR_PAGE_SIZE]
+        year_options = [
+            discord.SelectOption(
+                label="None (Optional — no birth year)",
+                value="__none__",
+                default=(state["year"] is None),
+            )
+        ]
+        if yp > 0:
+            prev_hi = _YEARS_DESC[(yp - 1) * _YEAR_PAGE_SIZE]
+            prev_lo = _YEARS_DESC[yp * _YEAR_PAGE_SIZE - 1]
+            year_options.append(discord.SelectOption(label=f"⬅️ Newer years ({prev_hi}–{prev_lo})", value="__prev__"))
+        for y in page_years:
+            year_options.append(discord.SelectOption(label=str(y), value=str(y), default=(state["year"] == y)))
+        if yp < _YEAR_TOTAL_PAGES - 1:
+            next_start = (yp + 1) * _YEAR_PAGE_SIZE
+            next_hi = _YEARS_DESC[next_start]
+            next_lo = _YEARS_DESC[min(len(_YEARS_DESC) - 1, next_start + _YEAR_PAGE_SIZE - 1)]
+            year_options.append(discord.SelectOption(label=f"➡️ Older years ({next_hi}–{next_lo})", value="__next__"))
+
+        year_select = discord.ui.Select(
+            placeholder=f"Select Year ({page_years[0]}–{page_years[-1]}, optional)...",
+            min_values=1,
+            max_values=1,
+            options=year_options,
+            row=2,
+        )
+
+        async def on_year_select(interaction: discord.Interaction):
+            val = year_select.values[0]
+            if val == "__next__":
+                state["year_page"] = min(_YEAR_TOTAL_PAGES - 1, state["year_page"] + 1)
+                _rebuild_view()
+                return await interaction.response.edit_message(embed=_make_embed("Loaded older years."), view=view)
+            if val == "__prev__":
+                state["year_page"] = max(0, state["year_page"] - 1)
+                _rebuild_view()
+                return await interaction.response.edit_message(embed=_make_embed("Loaded newer years."), view=view)
+            state["year"] = None if val == "__none__" else int(val)
+            _rebuild_view()
+            await interaction.response.edit_message(embed=_make_embed("Unsaved changes — click Confirm to save."), view=view)
+
+        year_select.callback = on_year_select
+        view.add_item(year_select)
+
+        # Row 3: Privacy dropdown (Show / Hide)
+        privacy_select = discord.ui.Select(
+            placeholder="Select Privacy Setting...",
+            min_values=1,
+            max_values=1,
+            options=[
+                discord.SelectOption(
+                    label="Show to other users",
+                    value="show",
+                    description="Visible on public commands like /birthday_calendar and /birthday_list",
+                    emoji="👁️",
+                    default=(not state["privacy"]),
+                ),
+                discord.SelectOption(
+                    label="Hide from other users",
+                    value="hide",
+                    description="Hidden from other users (admins can still view)",
+                    emoji="🔒",
+                    default=state["privacy"],
+                ),
+            ],
+            row=3,
+        )
+
+        async def on_privacy_select(interaction: discord.Interaction):
+            state["privacy"] = (privacy_select.values[0] == "hide")
+            _rebuild_view()
+            await interaction.response.edit_message(embed=_make_embed("Unsaved changes — click Confirm to save."), view=view)
+
+        privacy_select.callback = on_privacy_select
+        view.add_item(privacy_select)
+
+        # Row 4: Confirm (green), Exit (red), Back (grey)
+        confirm_btn = discord.ui.Button(label="Confirm", style=discord.ButtonStyle.success, row=4)
+        exit_btn = discord.ui.Button(label="Exit", style=discord.ButtonStyle.danger, row=4)
+        back_btn = discord.ui.Button(label="← Back", style=discord.ButtonStyle.secondary, row=4)
+
+        async def on_confirm(interaction: discord.Interaction):
+            if state["day"] is None or state["month"] is None:
+                return await interaction.response.edit_message(
+                    embed=_make_embed("Please select both a Day and a Month first.", color=discord.Color.orange()),
+                    view=view,
+                )
+            ok, msg = await add_user_birthday(
+                state["target_id"],
+                state["day"],
+                state["month"],
+                state["year"],
+                state["privacy"],
+            )
+            if not ok:
+                return await interaction.response.edit_message(
+                    embed=_make_embed(msg, color=discord.Color.orange()),
+                    view=view,
+                )
+            for item in view.children:
+                item.disabled = True
+            view.stop()
+            await interaction.response.edit_message(
+                embed=_make_embed(msg, color=discord.Color.green()),
+                view=view,
+            )
+
+        async def on_back(interaction: discord.Interaction):
+            state["step"] = "choose"
+            _rebuild_view()
+            await interaction.response.edit_message(embed=_make_embed(), view=view)
+
+        confirm_btn.callback = on_confirm
+        exit_btn.callback = on_exit
+        back_btn.callback = on_back
+        view.add_item(confirm_btn)
+        view.add_item(exit_btn)
+        view.add_item(back_btn)
+
+    _rebuild_view()
     return True, (_make_embed(), view)
 
 

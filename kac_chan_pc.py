@@ -16,9 +16,9 @@ from functions.auto_roles import (
 )
 from functions.birthdays import (
     add_birthday_message,
-    add_user_birthday,
     build_birthday_calendar,
     build_birthday_config_panel,
+    build_birthday_modify_panel,
     build_test_birthday_message,
     ensure_birthday_sections,
     get_ist_now,
@@ -27,7 +27,6 @@ from functions.birthdays import (
     list_birthdays,
     remove_birthday_message,
     remove_user_birthday,
-    set_user_birthday_privacy,
     start_birthday_loop,
     sync_ntp_time,
 )
@@ -237,37 +236,26 @@ async def anniversary_role_post(interaction: discord.Interaction):
 
 
 # 5. Birthdays (Member Self-Service + Admin)
-@client.tree.command(name="birthday", description="Set/update your birthday, toggle privacy, or check a member's birthday")
+@client.tree.command(name="birthday", description="Check your own or a member's birthday")
 @app_commands.guild_only()
-@app_commands.describe(
-    user="Check a member's birthday (admins see private birthdays too)",
-    day="Day (1-31) — set or update your birthday",
-    month="Month (1-12) — set or update your birthday",
-    year="Optional birth year (e.g. 2002)",
-    privacy="Hide your birthday from public user commands? (default: False)",
-)
-async def birthday_self(
-    interaction: discord.Interaction,
-    user: discord.Member | None = None,
-    day: int | None = None,
-    month: int | None = None,
-    year: int | None = None,
-    privacy: bool | None = None,
-):
+@app_commands.describe(user="Member to check (leave empty for yourself; admins see private birthdays too)")
+async def birthday_self(interaction: discord.Interaction, user: discord.Member | None = None):
     is_admin = isinstance(interaction.user, discord.Member) and interaction.user.guild_permissions.administrator
-    if day is not None or month is not None:
-        if day is None or month is None:
-            return await interaction.response.send_message("Please provide both `day` and `month` to save your birthday.", ephemeral=True)
-        _, reply = await add_user_birthday(interaction.user.id, day, month, year, privacy)
-        return await interaction.response.send_message(reply, ephemeral=True)
-
-    if privacy is not None and user is None:
-        _, reply = await set_user_birthday_privacy(interaction.user.id, privacy)
-        return await interaction.response.send_message(reply, ephemeral=True)
-
     target = user or interaction.user
     _, reply = await get_user_birthday(target.id, interaction.user.id, is_admin=is_admin)
     await interaction.response.send_message(reply, ephemeral=True)
+
+
+@client.tree.command(name="birthday_modify", description="Add or modify your birthday and privacy setting")
+@app_commands.guild_only()
+async def birthday_modify(interaction: discord.Interaction):
+    is_admin = isinstance(interaction.user, discord.Member) and interaction.user.guild_permissions.administrator
+    ok, result = await build_birthday_modify_panel(interaction.user.id, is_admin=is_admin)
+    if ok:
+        embed, view = result
+        await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+    else:
+        await interaction.response.send_message(result, ephemeral=True)
 
 
 @client.tree.command(name="remove_birthday", description="Remove your own saved birthday")
@@ -286,23 +274,6 @@ async def birthday_calendar(interaction: discord.Interaction, days: app_commands
         await interaction.response.send_message(embed=result)
     else:
         await interaction.response.send_message(result, ephemeral=True)
-
-
-@client.tree.command(name="birthday_add", description="Add or update a member's birthday")
-@app_commands.guild_only()
-@app_commands.default_permissions(administrator=True)
-@app_commands.describe(
-    user="Select member",
-    day="Day (1-31)",
-    month="Month (1-12)",
-    year="Optional birth year (e.g. 2002)",
-    privacy="Hide this member's birthday from public user commands? (default: False)",
-)
-async def birthday_add(interaction: discord.Interaction, user: discord.Member, day: int, month: int, year: int | None = None, privacy: bool | None = None):
-    if not interaction.user.guild_permissions.administrator:
-        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
-    _, reply = await add_user_birthday(user.id, day, month, year, privacy)
-    await interaction.response.send_message(reply, ephemeral=True)
 
 
 @client.tree.command(name="birthday_remove", description="Remove a member's saved birthday")
@@ -919,9 +890,9 @@ async def help_cmd(interaction: discord.Interaction):
 
             "# 🎂 Birthdays\n"
             "### User Commands\n"
-            "`/birthday`, `/remove_birthday`, `/birthday_calendar`, `/birthday_list`\n"
+            "`/birthday`, `/birthday_modify`, `/remove_birthday`, `/birthday_calendar`, `/birthday_list`\n"
             "### Admin Commands\n"
-            "`/birthday_add`, `/birthday_remove`, `/birthday_set`, `/birthday_add_message`, `/birthday_messages`, `/birthday_remove_message`, `/birthday_test`\n\n"
+            "`/birthday_remove`, `/birthday_set`, `/birthday_add_message`, `/birthday_messages`, `/birthday_remove_message`, `/birthday_test`\n\n"
 
             "# 📈 Leveling, XP & Role Rewards\n"
             "### User Commands\n"
@@ -947,14 +918,14 @@ async def help_cmd(interaction: discord.Interaction):
             "### Admin Commands\n"
             "`/honeypot_create`, `/honeypot_list`, `/honeypot_log`"
         )
-        footer = "45 total commands • 13 User | 32 Admin"
+        footer = "45 total commands • 14 User | 31 Admin"
     else:
         description = (
             "# 🎭 Auto Roles\n"
             "*Use the posted role dropdown/buttons & remove button*\n\n"
 
             "# 🎂 Birthdays\n"
-            "`/birthday`, `/remove_birthday`, `/birthday_calendar`, `/birthday_list`\n\n"
+            "`/birthday`, `/birthday_modify`, `/remove_birthday`, `/birthday_calendar`, `/birthday_list`\n\n"
 
             "# 📈 Leveling & XP\n"
             "`/level`, `/leaderboard`\n\n"
@@ -965,7 +936,7 @@ async def help_cmd(interaction: discord.Interaction):
             "# 🛠️ Utility\n"
             "`/ping`, `/toss`, `/help`"
         )
-        footer = "13 user commands"
+        footer = "14 user commands"
 
     embed = discord.Embed(
         title="Help",
