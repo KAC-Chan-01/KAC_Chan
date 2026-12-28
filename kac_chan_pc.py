@@ -33,7 +33,7 @@ from functions.birthdays import (
     sync_ntp_time,
 )
 from functions.database import check_db_on_startup
-from functions.persona import start_persona_loop
+from functions.persona import seed_persona_to_db, start_persona_loop
 
 # 1. Load token from .env (or token.env) next to this file
 BASE_DIR = Path(__file__).resolve().parent
@@ -70,6 +70,7 @@ async def on_ready():
         db_ok = await check_db_on_startup(client, MONGO_URI, MONGO_DB)
         if db_ok:
             await ensure_birthday_sections()
+            await seed_persona_to_db()
         await sync_ntp_time()
         start_birthday_loop(client)
         register_role_views(client)

@@ -3,8 +3,11 @@ import random
 import discord
 from discord.ext import tasks
 
+from functions.database import get_db
+
 # How often KAC Chan changes her activity and status dot
 CHANGE_INTERVAL_HOURS = 1
+COLLECTION_NAME = "persona"
 
 # Paired (status_dot, custom_activity) entries grouped by mood
 PERSONA_PRESENCES = [
@@ -33,6 +36,35 @@ PERSONA_PRESENCES = [
 ]
 
 _last_activity: str | None = None
+
+
+async def seed_persona_to_db() -> bool:
+    """Create the 'persona' collection with online, idle, dnd, and streaming sub-sections if missing."""
+    db = get_db()
+    if db is None:
+        print("[PERSONA] Database not connected — skipping persona DB seed.")
+        return False
+
+    col = db[COLLECTION_NAME]
+    seed_data = {
+        "online": [text for status, text in PERSONA_PRESENCES if status == discord.Status.online],
+        "idle": [text for status, text in PERSONA_PRESENCES if status == discord.Status.idle],
+        "dnd": [text for status, text in PERSONA_PRESENCES if status == discord.Status.dnd],
+        "streaming": [],
+    }
+
+    created = []
+    for section_id, items in seed_data.items():
+        existing = await col.find_one({"_id": section_id})
+        if existing is None:
+            await col.insert_one({"_id": section_id, "list": items})
+            created.append(section_id)
+
+    if created:
+        print(f"[PERSONA] Seeded persona DB sub-sections: {', '.join(created)}")
+    else:
+        print("[PERSONA] All persona DB sub-sections already exist.")
+    return True
 
 
 @tasks.loop(hours=CHANGE_INTERVAL_HOURS)
