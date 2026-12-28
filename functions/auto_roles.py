@@ -572,7 +572,6 @@ async def send_role_post_preview(
     # Container 1: Main role menu preview
     main_container = discord.ui.Container(accent_color=accent_color)
     main_container.add_item(discord.ui.TextDisplay(message_text))
-    main_container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
     main_container.add_item(discord.ui.TextDisplay(f"-# {guild.name}"))
     view.add_item(main_container)
 
@@ -719,11 +718,10 @@ def _build_dropdown_layout(
     container = discord.ui.Container(accent_color=color)
     if message_text:
         container.add_item(discord.ui.TextDisplay(message_text))
-        if footer_text:
-            container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
-            container.add_item(discord.ui.TextDisplay(f"-# {footer_text}"))
         container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
     container.add_item(discord.ui.ActionRow(select))
+    if footer_text:
+        container.add_item(discord.ui.TextDisplay(f"-# {footer_text}"))
     view.add_item(container)
     return view
 
@@ -838,9 +836,6 @@ def _build_anniv_buttons_layout(
     container = discord.ui.Container(accent_color=color)
     if message_text:
         container.add_item(discord.ui.TextDisplay(message_text))
-        if footer_text:
-            container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
-            container.add_item(discord.ui.TextDisplay(f"-# {footer_text}"))
         container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
 
     # Group buttons into symmetric ActionRows (max 5 buttons per row)
@@ -867,6 +862,9 @@ def _build_anniv_buttons_layout(
             btn.callback = callback
             row_buttons.append(btn)
         container.add_item(discord.ui.ActionRow(*row_buttons))
+
+    if footer_text:
+        container.add_item(discord.ui.TextDisplay(f"-# {footer_text}"))
 
     view.add_item(container)
     return view
