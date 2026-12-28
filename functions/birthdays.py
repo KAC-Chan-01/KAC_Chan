@@ -503,6 +503,7 @@ async def build_birthday_config_panel() -> tuple[bool, tuple[discord.Embed, disc
     saved_channels: list[int] = list(channel_doc.get("channel_ids") or [])
     if not saved_channels and channel_doc.get("channel_id"):
         saved_channels = [int(channel_doc["channel_id"])]
+    saved_channels = saved_channels[:1]
     saved_role: int | None = role_doc.get("role_id")
     saved_hour: int = int(timer_doc.get("hour", 0)) % 24
 
@@ -513,15 +514,15 @@ async def build_birthday_config_panel() -> tuple[bool, tuple[discord.Embed, disc
     }
 
     def _make_embed(status_note: str | None = None, color: discord.Color = discord.Color.blurple()) -> discord.Embed:
-        ch_text = ", ".join(f"<#{cid}>" for cid in state["channel_ids"]) if state["channel_ids"] else "*Not set*"
+        ch_text = f"<#{state['channel_ids'][0]}>" if state["channel_ids"] else "*Not set*"
         role_text = f"<@&{state['role_id']}>" if state["role_id"] else "*None*"
         time_text = f"`{_format_hour_12h(state['hour'])}` (`{state['hour']:02d}:00 IST`)"
         embed = discord.Embed(
             title="🎂 Birthday Settings",
-            description="Choose the announcement channel(s), birthday role, and ping time below, then click **Confirm** to save.",
+            description="Choose the announcement channel, birthday role, and ping time below, then click **Confirm** to save.",
             color=color,
         )
-        embed.add_field(name="Announcement Channel(s)", value=ch_text, inline=False)
+        embed.add_field(name="Announcement Channel", value=ch_text, inline=False)
         embed.add_field(name="Birthday Role (1 max)", value=role_text, inline=True)
         embed.add_field(name="Ping Time (IST)", value=time_text, inline=True)
         if status_note:
@@ -530,24 +531,24 @@ async def build_birthday_config_panel() -> tuple[bool, tuple[discord.Embed, disc
 
     view = discord.ui.View(timeout=300)
 
-    # Row 0: Channel multi-select
+    # Row 0: Channel single-select
     ch_kwargs = {
-        "placeholder": "Select announcement channel(s)...",
+        "placeholder": "Select announcement channel...",
         "channel_types": [discord.ChannelType.text, discord.ChannelType.news],
         "min_values": 0,
-        "max_values": 5,
+        "max_values": 1,
         "row": 0,
     }
     try:
         ch_select = discord.ui.ChannelSelect(
             **ch_kwargs,
-            default_values=[discord.Object(id=cid) for cid in saved_channels[:5]],
+            default_values=[discord.Object(id=saved_channels[0])] if saved_channels else [],
         )
     except TypeError:
         ch_select = discord.ui.ChannelSelect(**ch_kwargs)
 
     async def on_channel_select(interaction: discord.Interaction):
-        state["channel_ids"] = [ch.id for ch in ch_select.values]
+        state["channel_ids"] = [ch_select.values[0].id] if ch_select.values else []
         await interaction.response.edit_message(embed=_make_embed("Unsaved changes — click Confirm to save."), view=view)
 
     ch_select.callback = on_channel_select
