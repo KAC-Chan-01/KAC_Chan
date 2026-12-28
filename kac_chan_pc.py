@@ -52,6 +52,12 @@ from functions.leveling import (
     update_xp_rates,
 )
 from functions.persona import ensure_persona_sections, start_persona_loop
+from functions.rank_card import (
+    generate_rank_card_file,
+    reset_card_prefs,
+    save_card_background,
+    save_card_prefs,
+)
 
 # 1. Load token from .env (or token.env) next to this file
 BASE_DIR = Path(__file__).resolve().parent
@@ -715,6 +721,94 @@ async def xp_reward_sync(interaction: discord.Interaction):
     await interaction.response.defer(ephemeral=True)
     _, reply = await sync_all_rewards(interaction.guild)
     await interaction.followup.send(reply, ephemeral=True)
+
+
+# --- Rank Cards (Pillow PNG) ---
+@client.tree.command(name="rank", description="View your (or a member's) custom PNG rank card")
+@app_commands.guild_only()
+@app_commands.describe(user="Member to check (defaults to yourself)", view="Show all tracks or focus on one")
+@app_commands.choices(
+    view=[
+        app_commands.Choice(name="All (Total + Chat + Voice)", value="all"),
+        app_commands.Choice(name="Total (Overall)", value="total"),
+        app_commands.Choice(name="Chat Only", value="chat"),
+        app_commands.Choice(name="Voice Only", value="voice"),
+    ]
+)
+async def rank_cmd(interaction: discord.Interaction, user: discord.Member | None = None, view: str = "all"):
+    await interaction.response.defer()
+    target = user or interaction.user
+    ok, result = await generate_rank_card_file(target, view)
+    if ok:
+        await interaction.followup.send(file=result)
+    else:
+        await interaction.followup.send(result, ephemeral=True)
+
+
+@client.tree.command(name="rankcard_set", description="Customize your PNG rank card theme, colors, bar style, and stats")
+@app_commands.guild_only()
+@app_commands.describe(
+    theme="Preset theme (or Custom to use your own hex colors)",
+    bar_style="Progress bar appearance",
+    accent_color="Custom hex accent color (e.g. #f472b6)",
+    bg_color="Custom hex background color (e.g. #141824)",
+    show_messages="Show message count pill",
+    show_voice="Show voice time pill",
+    show_joined="Show server join date pill",
+    show_birthday="Show saved birthday pill",
+)
+@app_commands.choices(
+    theme=[
+        app_commands.Choice(name="Midnight (Dark Navy)", value="midnight"),
+        app_commands.Choice(name="Sakura (Anime Pink/Plum)", value="sakura"),
+        app_commands.Choice(name="Paper (Clean Light)", value="paper"),
+        app_commands.Choice(name="Custom Colors", value="custom"),
+    ],
+    bar_style=[
+        app_commands.Choice(name="Rounded", value="rounded"),
+        app_commands.Choice(name="Square", value="square"),
+        app_commands.Choice(name="Striped", value="striped"),
+    ],
+)
+async def rankcard_set(
+    interaction: discord.Interaction,
+    theme: str | None = None,
+    bar_style: str | None = None,
+    accent_color: str | None = None,
+    bg_color: str | None = None,
+    show_messages: bool | None = None,
+    show_voice: bool | None = None,
+    show_joined: bool | None = None,
+    show_birthday: bool | None = None,
+):
+    _, reply = await save_card_prefs(
+        interaction.user.id,
+        theme=theme,
+        accent_color=accent_color,
+        bg_color=bg_color,
+        bar_style=bar_style,
+        show_messages=show_messages,
+        show_voice=show_voice,
+        show_joined=show_joined,
+        show_birthday=show_birthday,
+    )
+    await interaction.response.send_message(reply, ephemeral=True)
+
+
+@client.tree.command(name="rankcard_bg", description="Upload a custom background image for your rank card (or leave empty to remove)")
+@app_commands.guild_only()
+@app_commands.describe(image="PNG, JPG, or WebP image (under 5 MB; leave empty to clear)")
+async def rankcard_bg(interaction: discord.Interaction, image: discord.Attachment | None = None):
+    await interaction.response.defer(ephemeral=True)
+    _, reply = await save_card_background(interaction.user.id, image)
+    await interaction.followup.send(reply, ephemeral=True)
+
+
+@client.tree.command(name="rankcard_reset", description="Reset your rank card theme, colors, and background to defaults")
+@app_commands.guild_only()
+async def rankcard_reset(interaction: discord.Interaction):
+    _, reply = await reset_card_prefs(interaction.user.id)
+    await interaction.response.send_message(reply, ephemeral=True)
 
 
 # 7. Utility & Admin Commands
