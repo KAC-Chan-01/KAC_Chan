@@ -851,10 +851,10 @@ async def toss(interaction: discord.Interaction):
     await interaction.response.send_message(result, delete_after=180)
 
 
-@client.tree.command(name="roles", description="View all bot commands grouped by feature (User & Admin)")
-async def roles_help(interaction: discord.Interaction):
+@client.tree.command(name="help", description="View all bot commands grouped by feature (User & Admin)")
+async def help_cmd(interaction: discord.Interaction):
     embed = discord.Embed(
-        title="Roles",
+        title="Help",
         description="All available KAC Chan commands grouped by feature.",
         color=discord.Color.blurple(),
     )
@@ -908,7 +908,7 @@ async def roles_help(interaction: discord.Interaction):
         name="🛠️ Utility & Admin Tools",
         value=(
             "**User Commands**\n"
-            "`/ping`, `/toss`, `/roles`\n"
+            "`/ping`, `/toss`, `/help`\n"
             "**Admin Commands**\n"
             "`/hello`, `/getuser`, `/getuserpic`, `/say`"
         ),
