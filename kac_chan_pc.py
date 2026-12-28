@@ -19,6 +19,7 @@ from functions.birthdays import (
     add_birthday_message,
     add_user_birthday,
     build_birthday_calendar,
+    build_birthday_config_panel,
     build_test_birthday_message,
     ensure_birthday_sections,
     get_ist_now,
@@ -27,9 +28,6 @@ from functions.birthdays import (
     list_birthdays,
     remove_birthday_message,
     remove_user_birthday,
-    set_birthday_channel,
-    set_birthday_role,
-    set_birthday_time,
     set_user_birthday_privacy,
     start_birthday_loop,
     sync_ntp_time,
@@ -343,37 +341,18 @@ async def birthday_list(interaction: discord.Interaction):
     await interaction.response.send_message(reply, ephemeral=True)
 
 
-@client.tree.command(name="birthday_set_channel", description="Set the channel for birthday announcements")
+@client.tree.command(name="birthday_set", description="Configure birthday announcement channels, role, and daily ping time")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
-@app_commands.describe(channel="Channel where birthday messages will be sent")
-async def birthday_set_channel(interaction: discord.Interaction, channel: discord.TextChannel):
+async def birthday_set(interaction: discord.Interaction):
     if not interaction.user.guild_permissions.administrator:
         return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
-    _, reply = await set_birthday_channel(channel.id)
-    await interaction.response.send_message(reply, ephemeral=True)
-
-
-@client.tree.command(name="birthday_set_time", description="Set the daily birthday ping time (24-hour IST)")
-@app_commands.guild_only()
-@app_commands.default_permissions(administrator=True)
-@app_commands.describe(hour="Hour in 24-hour format (0-23)", minute="Minute (0-59)")
-async def birthday_set_time(interaction: discord.Interaction, hour: int, minute: int):
-    if not interaction.user.guild_permissions.administrator:
-        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
-    _, reply = await set_birthday_time(hour, minute)
-    await interaction.response.send_message(reply, ephemeral=True)
-
-
-@client.tree.command(name="birthday_set_role", description="Set (or clear) the birthday role assigned for the day")
-@app_commands.guild_only()
-@app_commands.default_permissions(administrator=True)
-@app_commands.describe(role="Role to assign on birthdays (leave empty to clear)")
-async def birthday_set_role(interaction: discord.Interaction, role: discord.Role | None = None):
-    if not interaction.user.guild_permissions.administrator:
-        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
-    _, reply = await set_birthday_role(role.id if role else None)
-    await interaction.response.send_message(reply, ephemeral=True)
+    ok, result = await build_birthday_config_panel()
+    if ok:
+        embed, view = result
+        await interaction.response.send_message(embed=embed, view=view, ephemeral=True)
+    else:
+        await interaction.response.send_message(result, ephemeral=True)
 
 
 @client.tree.command(name="birthday_add_message", description="Add a birthday message to the random pool")
@@ -956,7 +935,7 @@ async def help_cmd(interaction: discord.Interaction):
         "### User Commands\n"
         "`/birthday`, `/remove_birthday`, `/birthday_calendar`, `/birthday_list`\n"
         "### Admin Commands\n"
-        "`/birthday_add`, `/birthday_remove`, `/birthday_set_channel`, `/birthday_set_time`, `/birthday_set_role`, `/birthday_add_message`, `/birthday_messages`, `/birthday_remove_message`, `/birthday_test`\n\n"
+        "`/birthday_add`, `/birthday_remove`, `/birthday_set`, `/birthday_add_message`, `/birthday_messages`, `/birthday_remove_message`, `/birthday_test`\n\n"
 
         "# 📈 Leveling, XP & Role Rewards\n"
         "### User Commands\n"
@@ -992,7 +971,7 @@ async def help_cmd(interaction: discord.Interaction):
         description=description,
         color=discord.Color.blurple(),
     )
-    footer = "49 total commands • 13 User | 36 Admin" if is_admin else "46 total commands • 13 User | 33 Admin"
+    footer = "47 total commands • 13 User | 34 Admin" if is_admin else "44 total commands • 13 User | 31 Admin"
     embed.set_footer(text=footer)
     await interaction.response.send_message(embed=embed, ephemeral=True)
 

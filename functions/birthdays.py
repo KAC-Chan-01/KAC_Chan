@@ -425,13 +425,23 @@ async def build_birthday_calendar(guild: discord.Guild, within_days: int = 30) -
     return True, embed
 
 
+def _format_hour_12h(hour: int) -> str:
+    if hour == 0:
+        return "00:00 AM (Midnight)"
+    if hour < 12:
+        return f"{hour:02d}:00 AM"
+    if hour == 12:
+        return "12:00 PM (Noon)"
+    return f"{hour - 12:02d}:00 PM"
+
+
 async def set_birthday_channel(channel_id: int) -> tuple[bool, str]:
     col = _get_collection()
     if col is None:
         return False, "Database is not connected."
 
     await ensure_birthday_sections()
-    await col.update_one({"_id": "channel"}, {"$set": {"channel_id": channel_id}})
+    await col.update_one({"_id": "channel"}, {"$set": {"channel_id": channel_id, "channel_ids": [channel_id]}})
     return True, f"Birthday announcement channel set to <#{channel_id}>."
 
 
@@ -458,6 +468,168 @@ async def set_birthday_role(role_id: int | None) -> tuple[bool, str]:
     if role_id is None:
         return True, "Cleared the birthday role."
     return True, f"Birthday role set to <@&{role_id}>."
+
+
+async def save_birthday_config(channel_ids: list[int], role_id: int | None, hour: int) -> tuple[bool, str]:
+    col = _get_collection()
+    if col is None:
+        return False, "Database is not connected."
+
+    if not (0 <= hour <= 23):
+        return False, "Invalid hour selected."
+
+    await ensure_birthday_sections()
+    primary_channel = channel_ids[0] if channel_ids else None
+    await col.update_one(
+        {"_id": "channel"},
+        {"$set": {"channel_id": primary_channel, "channel_ids": channel_ids}},
+    )
+    await col.update_one({"_id": "role"}, {"$set": {"role_id": role_id}})
+    await col.update_one({"_id": "timer"}, {"$set": {"hour": hour, "minute": 0, "timezone": "IST"}})
+    return True, "Birthday settings saved."
+
+
+async def build_birthday_config_panel() -> tuple[bool, tuple[discord.Embed, discord.ui.View] | str]:
+    """Build an ephemeral interactive setup panel for birthday channels, role, and daily ping time."""
+    col = _get_collection()
+    if col is None:
+        return False, "Database is not connected."
+
+    await ensure_birthday_sections()
+    channel_doc = await col.find_one({"_id": "channel"}) or {}
+    role_doc = await col.find_one({"_id": "role"}) or {}
+    timer_doc = await col.find_one({"_id": "timer"}) or {}
+
+    saved_channels: list[int] = list(channel_doc.get("channel_ids") or [])
+    if not saved_channels and channel_doc.get("channel_id"):
+        saved_channels = [int(channel_doc["channel_id"])]
+    saved_role: int | None = role_doc.get("role_id")
+    saved_hour: int = int(timer_doc.get("hour", 0)) % 24
+
+    state = {
+        "channel_ids": saved_channels,
+        "role_id": saved_role,
+        "hour": saved_hour,
+    }
+
+    def _make_embed(status_note: str | None = None, color: discord.Color = discord.Color.blurple()) -> discord.Embed:
+        ch_text = ", ".join(f"<#{cid}>" for cid in state["channel_ids"]) if state["channel_ids"] else "*Not set*"
+        role_text = f"<@&{state['role_id']}>" if state["role_id"] else "*None*"
+        time_text = f"`{_format_hour_12h(state['hour'])}` (`{state['hour']:02d}:00 IST`)"
+        embed = discord.Embed(
+            title="🎂 Birthday Settings",
+            description="Choose the announcement channel(s), birthday role, and daily ping time below, then click **Confirm** to save.",
+            color=color,
+        )
+        embed.add_field(name="Announcement Channel(s)", value=ch_text, inline=False)
+        embed.add_field(name="Birthday Role (1 max)", value=role_text, inline=True)
+        embed.add_field(name="Daily Ping Time (IST)", value=time_text, inline=True)
+        if status_note:
+            embed.set_footer(text=status_note)
+        return embed
+
+    view = discord.ui.View(timeout=300)
+
+    # Row 0: Channel multi-select
+    ch_kwargs = {
+        "placeholder": "Select announcement channel(s)...",
+        "channel_types": [discord.ChannelType.text, discord.ChannelType.news],
+        "min_values": 0,
+        "max_values": 5,
+        "row": 0,
+    }
+    try:
+        ch_select = discord.ui.ChannelSelect(
+            **ch_kwargs,
+            default_values=[discord.Object(id=cid) for cid in saved_channels[:5]],
+        )
+    except TypeError:
+        ch_select = discord.ui.ChannelSelect(**ch_kwargs)
+
+    async def on_channel_select(interaction: discord.Interaction):
+        state["channel_ids"] = [ch.id for ch in ch_select.values]
+        await interaction.response.edit_message(embed=_make_embed("Unsaved changes — click Confirm to save."), view=view)
+
+    ch_select.callback = on_channel_select
+    view.add_item(ch_select)
+
+    # Row 1: Role single-select
+    role_kwargs = {
+        "placeholder": "Select 1 birthday role (optional)...",
+        "min_values": 0,
+        "max_values": 1,
+        "row": 1,
+    }
+    try:
+        role_select = discord.ui.RoleSelect(
+            **role_kwargs,
+            default_values=[discord.Object(id=saved_role)] if saved_role else [],
+        )
+    except TypeError:
+        role_select = discord.ui.RoleSelect(**role_kwargs)
+
+    async def on_role_select(interaction: discord.Interaction):
+        state["role_id"] = role_select.values[0].id if role_select.values else None
+        await interaction.response.edit_message(embed=_make_embed("Unsaved changes — click Confirm to save."), view=view)
+
+    role_select.callback = on_role_select
+    view.add_item(role_select)
+
+    # Row 2: Time select (00:00 AM to 11:00 PM in 1-hour intervals, 24 options)
+    time_options = [
+        discord.SelectOption(
+            label=_format_hour_12h(h),
+            value=str(h),
+            description=f"{h:02d}:00 IST",
+            default=(h == saved_hour),
+        )
+        for h in range(24)
+    ]
+    time_select = discord.ui.Select(
+        placeholder="Select daily birthday ping time (IST)...",
+        min_values=1,
+        max_values=1,
+        options=time_options,
+        row=2,
+    )
+
+    async def on_time_select(interaction: discord.Interaction):
+        chosen = int(time_select.values[0])
+        state["hour"] = chosen
+        for opt in time_select.options:
+            opt.default = (int(opt.value) == chosen)
+        await interaction.response.edit_message(embed=_make_embed("Unsaved changes — click Confirm to save."), view=view)
+
+    time_select.callback = on_time_select
+    view.add_item(time_select)
+
+    # Row 3: Confirm (green) and Exit (red) buttons
+    confirm_btn = discord.ui.Button(label="Confirm", style=discord.ButtonStyle.success, row=3)
+    exit_btn = discord.ui.Button(label="Exit", style=discord.ButtonStyle.danger, row=3)
+
+    async def on_confirm(interaction: discord.Interaction):
+        ok, msg = await save_birthday_config(state["channel_ids"], state["role_id"], state["hour"])
+        for item in view.children:
+            item.disabled = True
+        view.stop()
+        color = discord.Color.green() if ok else discord.Color.red()
+        await interaction.response.edit_message(embed=_make_embed(msg, color=color), view=view)
+
+    async def on_exit(interaction: discord.Interaction):
+        for item in view.children:
+            item.disabled = True
+        view.stop()
+        await interaction.response.edit_message(
+            embed=_make_embed("Exited without saving changes.", color=discord.Color.light_grey()),
+            view=view,
+        )
+
+    confirm_btn.callback = on_confirm
+    exit_btn.callback = on_exit
+    view.add_item(confirm_btn)
+    view.add_item(exit_btn)
+
+    return True, (_make_embed(), view)
 
 
 async def add_birthday_message(message: str) -> tuple[bool, str]:
@@ -552,7 +724,9 @@ async def birthday_check_loop(client: discord.Client):
 
     target_hour = timer_doc.get("hour", 0)
     target_minute = timer_doc.get("minute", 0)
-    channel_id = channel_doc.get("channel_id")
+    channel_ids = list(channel_doc.get("channel_ids") or [])
+    if not channel_ids and channel_doc.get("channel_id"):
+        channel_ids = [channel_doc["channel_id"]]
     role_id = role_doc.get("role_id")
     messages = messages_doc.get("list", [])
     entries = users_doc.get("entries", {})
@@ -560,14 +734,17 @@ async def birthday_check_loop(client: discord.Client):
     if not entries:
         return
 
-    channel = None
+    channels = []
     guild = None
-    if channel_id:
+    for cid in channel_ids:
         try:
-            channel = client.get_channel(channel_id) or await client.fetch_channel(channel_id)
-            guild = getattr(channel, "guild", None)
+            ch = client.get_channel(cid) or await client.fetch_channel(cid)
+            if ch is not None:
+                channels.append(ch)
+                if guild is None:
+                    guild = getattr(ch, "guild", None)
         except Exception as e:
-            print(f"[BDAY] Could not access birthday channel {channel_id}: {e}")
+            print(f"[BDAY] Could not access birthday channel {cid}: {e}")
 
     if guild is None and client.guilds:
         guild = client.guilds[0]
@@ -625,11 +802,11 @@ async def birthday_check_loop(client: discord.Client):
             month=data["month"],
         )
 
-        if channel is not None:
+        for ch in channels:
             try:
-                await channel.send(text)
+                await ch.send(text)
             except Exception as e:
-                print(f"[BDAY] Failed to send birthday message for {uid_str}: {e}")
+                print(f"[BDAY] Failed to send birthday message for {uid_str} in {ch.id}: {e}")
 
         has_role = False
         if member and bday_role:
