@@ -43,7 +43,9 @@ from functions.leveling import (
     handle_chat_xp,
     handle_voice_state_update,
     start_voice_xp_loop,
+    sync_all_rewards,
     update_event_multiplier,
+    update_level_reward,
     update_role_multiplier,
     update_xp_curve,
     update_xp_exclusion,
@@ -400,7 +402,7 @@ async def leaderboard_cmd(interaction: discord.Interaction, category: str = "tot
 async def xp_give(interaction: discord.Interaction, user: discord.Member, category: str, amount: app_commands.Range[int, 1, 10000000]):
     if not interaction.user.guild_permissions.administrator:
         return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
-    _, reply = await admin_modify_xp(user.id, category, amount)
+    _, reply = await admin_modify_xp(user, category, amount)
     await interaction.response.send_message(reply, ephemeral=True)
 
 
@@ -417,7 +419,7 @@ async def xp_give(interaction: discord.Interaction, user: discord.Member, catego
 async def xp_remove(interaction: discord.Interaction, user: discord.Member, category: str, amount: app_commands.Range[int, 1, 10000000]):
     if not interaction.user.guild_permissions.administrator:
         return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
-    _, reply = await admin_modify_xp(user.id, category, -amount)
+    _, reply = await admin_modify_xp(user, category, -amount)
     await interaction.response.send_message(reply, ephemeral=True)
 
 
@@ -435,17 +437,17 @@ async def xp_remove(interaction: discord.Interaction, user: discord.Member, cate
 async def xp_reset(interaction: discord.Interaction, user: discord.Member, category: str = "all"):
     if not interaction.user.guild_permissions.administrator:
         return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
-    _, reply = await admin_reset_xp(user.id, category)
+    _, reply = await admin_reset_xp(user, category)
     await interaction.response.send_message(reply, ephemeral=True)
 
 
-@client.tree.command(name="xp_config", description="View current leveling rates, curves, exclusions, and multipliers")
+@client.tree.command(name="xp_config", description="View current leveling rates, curves, exclusions, multipliers, and rewards")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
 async def xp_config(interaction: discord.Interaction):
     if not interaction.user.guild_permissions.administrator:
         return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
-    ok, result = await build_config_embed()
+    ok, result = await build_config_embed(interaction.guild)
     if ok:
         await interaction.response.send_message(embed=result, ephemeral=True)
     else:
@@ -660,6 +662,59 @@ async def xp_mult_event(
         return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
     _, reply = await update_event_multiplier(action, name, multiplier, categories, start, end, recurrence, stacking)
     await interaction.response.send_message(reply, ephemeral=True)
+
+
+@client.tree.command(name="xp_reward_set", description="Add/remove a level reward role or switch Stackable vs Progressive mode")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.describe(
+    action="Add/Remove a milestone role, or only update Settings",
+    category="Which level track unlocks this role",
+    level="Required level (1+)",
+    role="Role to award",
+    mode="Stackable (keep all earned) or Progressive (keep highest per category)",
+    enabled="Enable or disable automatic level role rewards",
+)
+@app_commands.choices(
+    action=[
+        app_commands.Choice(name="Add", value="add"),
+        app_commands.Choice(name="Remove", value="remove"),
+        app_commands.Choice(name="Settings Only", value="settings"),
+    ],
+    category=[
+        app_commands.Choice(name="Total (Overall)", value="total"),
+        app_commands.Choice(name="Chat", value="chat"),
+        app_commands.Choice(name="Voice", value="voice"),
+    ],
+    mode=[
+        app_commands.Choice(name="Stackable (keep all earned roles)", value="stackable"),
+        app_commands.Choice(name="Progressive (keep only highest per category)", value="progressive"),
+    ],
+)
+async def xp_reward_set(
+    interaction: discord.Interaction,
+    action: str,
+    category: str | None = None,
+    level: int | None = None,
+    role: discord.Role | None = None,
+    mode: str | None = None,
+    enabled: bool | None = None,
+):
+    if not interaction.user.guild_permissions.administrator:
+        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
+    _, reply = await update_level_reward(interaction.guild, action, category, level, role, mode, enabled)
+    await interaction.response.send_message(reply, ephemeral=True)
+
+
+@client.tree.command(name="xp_reward_sync", description="Bulk-sync level reward roles across all server members")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+async def xp_reward_sync(interaction: discord.Interaction):
+    if not interaction.user.guild_permissions.administrator:
+        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
+    _, reply = await sync_all_rewards(interaction.guild)
+    await interaction.followup.send(reply, ephemeral=True)
 
 
 # 7. Utility & Admin Commands

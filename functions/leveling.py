@@ -58,10 +58,18 @@ DEFAULT_MULTIPLIERS = {
     "events": [],                 # list of scheduled event dicts
 }
 
+DEFAULT_REWARDS = {
+    "_id": "rewards",
+    "enabled": True,
+    "mode": "stackable",          # stackable (keep all) | progressive (keep highest per category)
+    "roles": [],                  # [{"category": "total"|"chat"|"voice", "level": 5, "role_id": 123}]
+}
+
 # In-memory caches & runtime trackers
 _config_cache: dict = copy.deepcopy(DEFAULT_CONFIG)
 _curves_cache: dict = copy.deepcopy(DEFAULT_CURVES)
 _multipliers_cache: dict = copy.deepcopy(DEFAULT_MULTIPLIERS)
+_rewards_cache: dict = copy.deepcopy(DEFAULT_REWARDS)
 _curve_table_cache: dict[str, list[int]] = {}
 
 _chat_cooldowns: dict[int, float] = {}
@@ -69,7 +77,7 @@ _last_messages: dict[int, tuple[str, float]] = {}
 
 # Voice tracking: user_id -> {"last_tick_ms": int, "guild_id": int, "channel_id": int}
 _voice_sessions: dict[int, dict] = {}
-# Pending voice deltas waiting to flush to MongoDB: user_id -> {"ms": int, "role_ids": list[int]}
+# Pending voice deltas waiting to flush to MongoDB: user_id -> {"ms": int, "role_ids": list[int], "guild_id": int}
 _voice_pending: dict[int, dict] = {}
 _voice_tick_counter: int = 0
 _voice_client: discord.Client | None = None
@@ -85,8 +93,8 @@ def _col():
 
 
 async def reload_leveling_cache() -> bool:
-    """Refresh config, curves, and multipliers from MongoDB into memory."""
-    global _config_cache, _curves_cache, _multipliers_cache
+    """Refresh config, curves, multipliers, and rewards from MongoDB into memory."""
+    global _config_cache, _curves_cache, _multipliers_cache, _rewards_cache
     col = _col()
     if col is None:
         return False
@@ -94,6 +102,7 @@ async def reload_leveling_cache() -> bool:
     cfg = await col.find_one({"_id": "config"})
     crv = await col.find_one({"_id": "curves"})
     mul = await col.find_one({"_id": "multipliers"})
+    rew = await col.find_one({"_id": "rewards"})
 
     if cfg:
         _config_cache = cfg
@@ -102,6 +111,8 @@ async def reload_leveling_cache() -> bool:
         _curve_table_cache.clear()
     if mul:
         _multipliers_cache = mul
+    if rew:
+        _rewards_cache = rew
     return True
 
 
@@ -113,7 +124,7 @@ async def ensure_leveling_sections() -> bool:
         return False
 
     created = []
-    for doc in (DEFAULT_CONFIG, DEFAULT_CURVES, DEFAULT_MULTIPLIERS):
+    for doc in (DEFAULT_CONFIG, DEFAULT_CURVES, DEFAULT_MULTIPLIERS, DEFAULT_REWARDS):
         existing = await col.find_one({"_id": doc["_id"]})
         if existing is None:
             await col.insert_one(copy.deepcopy(doc))
@@ -457,7 +468,7 @@ async def handle_chat_xp(message: discord.Message) -> None:
     mult, _ = compute_multiplier(role_ids, "chat", now_ist)
     awarded = max(1, int(round(base_xp * mult)))
 
-    await _apply_xp_delta(user_id=user_id, chat_delta=awarded, msg_delta=1)
+    await _apply_xp_delta(user_id=user_id, chat_delta=awarded, msg_delta=1, member=message.author)
 
 
 # ==============================================================================
@@ -497,9 +508,10 @@ def _settle_voice_member(member: discord.Member, now_ms: int) -> None:
     session["last_tick_ms"] = now_ms
 
     if elapsed > 0:
-        entry = _voice_pending.setdefault(member.id, {"ms": 0, "role_ids": []})
+        entry = _voice_pending.setdefault(member.id, {"ms": 0, "role_ids": [], "guild_id": member.guild.id})
         entry["ms"] += elapsed
         entry["role_ids"] = [r.id for r in member.roles]
+        entry["guild_id"] = member.guild.id
 
 
 async def _flush_voice_user(user_id: int) -> None:
@@ -529,11 +541,15 @@ async def _flush_voice_user(user_id: int) -> None:
         mult, _ = compute_multiplier(pending["role_ids"], "voice", now_ist)
         voice_xp_gain = max(1, int(round(intervals * xp_per_interval * mult)))
 
+    guild = _voice_client.get_guild(pending.get("guild_id")) if _voice_client else None
+    member = guild.get_member(user_id) if guild else None
+
     await _apply_xp_delta(
         user_id=user_id,
         voice_delta=voice_xp_gain,
         voice_ms_delta=pending["ms"],
         voice_progress_ms=leftover_ms,
+        member=member,
     )
 
 
@@ -628,8 +644,9 @@ async def _apply_xp_delta(
     msg_delta: int = 0,
     voice_ms_delta: int = 0,
     voice_progress_ms: int | None = None,
+    member: discord.Member | None = None,
 ) -> dict | None:
-    """Apply XP/stat deltas atomically and keep cached levels synced."""
+    """Apply XP/stat deltas, keep cached levels synced, and update level reward roles on level change."""
     col = _col()
     if col is None:
         return None
@@ -644,9 +661,17 @@ async def _apply_xp_delta(
     cur_vms = int(existing.get("voice_ms", 0)) if existing else 0
     cur_vprog = int(existing.get("voice_progress_ms", 0)) if existing else 0
 
+    old_c_lvl = int(existing.get("chat_level", 0)) if existing else 0
+    old_v_lvl = int(existing.get("voice_level", 0)) if existing else 0
+    old_t_lvl = int(existing.get("total_level", 0)) if existing else 0
+
     new_chat = max(0, min(MAX_XP_CAP, cur_chat + chat_delta))
     new_voice = max(0, min(MAX_XP_CAP, cur_voice + voice_delta))
     new_total = min(MAX_XP_CAP, new_chat + new_voice)
+
+    new_c_lvl = level_for_xp("chat", new_chat)
+    new_v_lvl = level_for_xp("voice", new_voice)
+    new_t_lvl = level_for_xp("total", new_total)
 
     updated = {
         "_id": doc_id,
@@ -655,9 +680,9 @@ async def _apply_xp_delta(
         "chat_xp": new_chat,
         "voice_xp": new_voice,
         "total_xp": new_total,
-        "chat_level": level_for_xp("chat", new_chat),
-        "voice_level": level_for_xp("voice", new_voice),
-        "total_level": level_for_xp("total", new_total),
+        "chat_level": new_c_lvl,
+        "voice_level": new_v_lvl,
+        "total_level": new_t_lvl,
         "total_messages": max(0, cur_msgs + msg_delta),
         "voice_ms": max(0, cur_vms + voice_ms_delta),
         "voice_progress_ms": cur_vprog if voice_progress_ms is None else max(0, voice_progress_ms),
@@ -665,6 +690,10 @@ async def _apply_xp_delta(
     }
 
     await col.replace_one({"_id": doc_id}, updated, upsert=True)
+
+    if member is not None and (new_c_lvl != old_c_lvl or new_v_lvl != old_v_lvl or new_t_lvl != old_t_lvl):
+        await sync_member_rewards(member, updated)
+
     return updated
 
 
@@ -859,16 +888,16 @@ async def build_leaderboard_embed(
 # ADMIN XP & CONFIG COMMAND HELPERS
 # ==============================================================================
 
-async def admin_modify_xp(user_id: int, category: str, delta: int) -> tuple[bool, str]:
-    """Give or remove Chat or Voice XP for a member."""
+async def admin_modify_xp(member: discord.Member, category: str, delta: int) -> tuple[bool, str]:
+    """Give or remove Chat or Voice XP for a member and sync their reward roles."""
     col = _col()
     if col is None:
         return False, "MongoDB is not connected."
 
     if category == "chat":
-        updated = await _apply_xp_delta(user_id, chat_delta=delta)
+        updated = await _apply_xp_delta(member.id, chat_delta=delta, member=member)
     else:
-        updated = await _apply_xp_delta(user_id, voice_delta=delta)
+        updated = await _apply_xp_delta(member.id, voice_delta=delta, member=member)
 
     if not updated:
         return False, "Could not update user XP."
@@ -876,39 +905,46 @@ async def admin_modify_xp(user_id: int, category: str, delta: int) -> tuple[bool
     action = "Added" if delta >= 0 else "Removed"
     return (
         True,
-        f"{action} **{abs(delta):,} {category.title()} XP** for <@{user_id}>.\n"
+        f"{action} **{abs(delta):,} {category.title()} XP** for {member.mention}.\n"
         f"Now: **Chat** Lv.{updated['chat_level']} ({updated['chat_xp']:,} XP) | "
         f"**Voice** Lv.{updated['voice_level']} ({updated['voice_xp']:,} XP) | "
         f"**Total** Lv.{updated['total_level']} ({updated['total_xp']:,} XP)",
     )
 
 
-async def admin_reset_xp(user_id: int, category: str) -> tuple[bool, str]:
+async def admin_reset_xp(member: discord.Member, category: str) -> tuple[bool, str]:
     col = _col()
     if col is None:
         return False, "MongoDB is not connected."
 
-    doc_id = _user_doc_id(user_id)
+    doc_id = _user_doc_id(member.id)
     if category == "all":
         await col.delete_one({"_id": doc_id})
-        _voice_pending.pop(user_id, None)
-        return True, f"Reset **all** Chat & Voice XP stats for <@{user_id}>."
+        _voice_pending.pop(member.id, None)
+        await sync_member_rewards(member, {"total_level": 0, "chat_level": 0, "voice_level": 0})
+        return True, f"Reset **all** Chat & Voice XP stats for {member.mention}."
 
     existing = await col.find_one({"_id": doc_id})
     if not existing:
-        return True, f"<@{user_id}> has no saved XP to reset."
+        return True, f"{member.mention} has no saved XP to reset."
 
     if category == "chat":
-        await _apply_xp_delta(user_id, chat_delta=-int(existing.get("chat_xp", 0)), msg_delta=-int(existing.get("total_messages", 0)))
-    else:
-        _voice_pending.pop(user_id, None)
         await _apply_xp_delta(
-            user_id,
+            member.id,
+            chat_delta=-int(existing.get("chat_xp", 0)),
+            msg_delta=-int(existing.get("total_messages", 0)),
+            member=member,
+        )
+    else:
+        _voice_pending.pop(member.id, None)
+        await _apply_xp_delta(
+            member.id,
             voice_delta=-int(existing.get("voice_xp", 0)),
             voice_ms_delta=-int(existing.get("voice_ms", 0)),
             voice_progress_ms=0,
+            member=member,
         )
-    return True, f"Reset **{category.title()} XP** for <@{user_id}>."
+    return True, f"Reset **{category.title()} XP** for {member.mention}."
 
 
 async def update_xp_rates(
@@ -1171,7 +1207,224 @@ def _describe_curve(c: dict) -> str:
     return f"Polynomial (`{c.get('a', 5):g}L² + {c.get('b', 50):g}L + {c.get('c', 100):g}`, max {ml})"
 
 
-async def build_config_embed() -> tuple[bool, discord.Embed | str]:
+# ==============================================================================
+# LEVEL ROLE REWARDS ENGINE (STACKABLE / PROGRESSIVE)
+# ==============================================================================
+
+def _is_role_manageable(guild: discord.Guild, role: discord.Role | None) -> tuple[bool, str | None]:
+    if role is None:
+        return False, "Role no longer exists."
+    if role.is_default():
+        return False, "Cannot assign the @everyone role."
+    if role.managed:
+        return False, f"{role.mention} is managed by an integration/booster and cannot be assigned."
+    me = guild.me
+    if not me or not me.guild_permissions.manage_roles:
+        return False, "Bot is missing the `Manage Roles` permission."
+    if role >= me.top_role:
+        return False, f"{role.mention} is higher than or equal to my highest role ({me.top_role.mention})."
+    return True, None
+
+
+def _compute_reward_plan(guild: discord.Guild, member: discord.Member, levels: dict) -> tuple[list[discord.Role], list[discord.Role]]:
+    """Return (roles_to_add, roles_to_remove) touching ONLY configured reward roles."""
+    rew = _rewards_cache
+    if not rew.get("enabled", True):
+        return [], []
+
+    entries = rew.get("roles", [])
+    if not entries:
+        return [], []
+
+    mode = rew.get("mode", "stackable")
+    managed_ids: set[int] = set()
+    desired_ids: set[int] = set()
+
+    for cat in ("total", "chat", "voice"):
+        cat_level = int(levels.get(f"{cat}_level", 0))
+        cat_entries = [e for e in entries if e.get("category") == cat]
+        for e in cat_entries:
+            managed_ids.add(int(e["role_id"]))
+
+        earned = [e for e in cat_entries if cat_level >= int(e["level"])]
+        if not earned:
+            continue
+        if mode == "progressive":
+            best_level = max(int(e["level"]) for e in earned)
+            for e in earned:
+                if int(e["level"]) == best_level:
+                    desired_ids.add(int(e["role_id"]))
+        else:  # stackable
+            for e in earned:
+                desired_ids.add(int(e["role_id"]))
+
+    current_ids = {r.id for r in member.roles}
+    to_add: list[discord.Role] = []
+    to_remove: list[discord.Role] = []
+
+    for rid in desired_ids - current_ids:
+        role = guild.get_role(rid)
+        ok, _ = _is_role_manageable(guild, role)
+        if ok and role is not None:
+            to_add.append(role)
+
+    for rid in (managed_ids - desired_ids) & current_ids:
+        role = guild.get_role(rid)
+        ok, _ = _is_role_manageable(guild, role)
+        if ok and role is not None:
+            to_remove.append(role)
+
+    return to_add, to_remove
+
+
+async def sync_member_rewards(member: discord.Member, user_doc: dict | None = None) -> tuple[list[int], list[int]]:
+    """Sync level reward roles for a single member. Returns (added_ids, removed_ids)."""
+    if member.bot or not member.guild:
+        return [], []
+
+    if user_doc is None:
+        col = _col()
+        if col is None:
+            return [], []
+        user_doc = await col.find_one({"_id": _user_doc_id(member.id)}) or {}
+
+    to_add, to_remove = _compute_reward_plan(member.guild, member, user_doc)
+    added_ids: list[int] = []
+    removed_ids: list[int] = []
+
+    try:
+        if to_add:
+            await member.add_roles(*to_add, reason="KAC Chan Level Role Reward")
+            added_ids = [r.id for r in to_add]
+        if to_remove:
+            await member.remove_roles(*to_remove, reason="KAC Chan Level Role Reward Sync")
+            removed_ids = [r.id for r in to_remove]
+    except Exception as e:
+        print(f"[XP] Failed syncing reward roles for {member} ({member.id}): {e}")
+
+    return added_ids, removed_ids
+
+
+async def update_level_reward(
+    guild: discord.Guild,
+    action: str,
+    category: str | None = None,
+    level: int | None = None,
+    role: discord.Role | None = None,
+    mode: str | None = None,
+    enabled: bool | None = None,
+) -> tuple[bool, str]:
+    """Add/remove a milestone reward role or change reward mode/enabled status."""
+    col = _col()
+    if col is None:
+        return False, "MongoDB is not connected."
+
+    rew = copy.deepcopy(_rewards_cache)
+    roles_list = rew.setdefault("roles", [])
+    parts = []
+
+    if mode is not None:
+        rew["mode"] = mode
+        parts.append(f"Reward mode set to **{mode}**.")
+    if enabled is not None:
+        rew["enabled"] = enabled
+        parts.append(f"Level role rewards **{'enabled' if enabled else 'disabled'}**.")
+
+    if action == "add":
+        if not category or level is None or role is None:
+            return False, "To add a reward, provide `category`, `level`, and `role`."
+        if level < 1:
+            return False, "Milestone `level` must be at least 1."
+        ok, err = _is_role_manageable(guild, role)
+        if not ok:
+            return False, err
+
+        roles_list = [
+            e for e in roles_list
+            if not (e.get("category") == category and (int(e.get("role_id", 0)) == role.id or int(e.get("level", 0)) == level))
+        ]
+        roles_list.append({"category": category, "level": int(level), "role_id": role.id})
+        roles_list.sort(key=lambda e: (e["category"], int(e["level"])))
+        rew["roles"] = roles_list
+        parts.append(f"Added {role.mention} for **{category.title()} Level {level}**.")
+
+    elif action == "remove":
+        if role is None and (not category or level is None):
+            return False, "To remove a reward, provide a `role` (or `category` + `level`)."
+        before = len(roles_list)
+        if role is not None:
+            roles_list = [
+                e for e in roles_list
+                if not (int(e.get("role_id", 0)) == role.id and (category is None or e.get("category") == category))
+            ]
+        else:
+            roles_list = [
+                e for e in roles_list
+                if not (e.get("category") == category and int(e.get("level", 0)) == int(level))
+            ]
+        if len(roles_list) == before:
+            return False, "No matching level reward was found."
+        rew["roles"] = roles_list
+        parts.append("Removed matching level reward(s).")
+
+    if not parts:
+        return False, "Nothing to update."
+
+    await col.replace_one({"_id": "rewards"}, rew, upsert=True)
+    await reload_leveling_cache()
+    return True, " ".join(parts) + "\nRun `/xp_reward_sync` to apply changes to existing members."
+
+
+async def sync_all_rewards(guild: discord.Guild) -> tuple[bool, str]:
+    """Bulk-sync configured level reward roles across all current server members."""
+    col = _col()
+    if col is None:
+        return False, "MongoDB is not connected."
+
+    await reload_leveling_cache()
+    rew = _rewards_cache
+    if not rew.get("enabled", True):
+        return False, "Level role rewards are currently disabled."
+    if not rew.get("roles"):
+        return False, "No level reward roles are configured yet."
+
+    warnings = []
+    for entry in rew["roles"]:
+        r = guild.get_role(int(entry["role_id"]))
+        ok, err = _is_role_manageable(guild, r)
+        if not ok:
+            warnings.append(f"• {entry['category'].title()} Lv.{entry['level']} (<@&{entry['role_id']}>): {err}")
+
+    docs_by_uid: dict[int, dict] = {}
+    async for doc in col.find({"type": "member"}):
+        docs_by_uid[int(doc["user_id"])] = doc
+
+    updated_members = 0
+    total_added = 0
+    total_removed = 0
+    non_bot_count = 0
+
+    for member in guild.members:
+        if member.bot:
+            continue
+        non_bot_count += 1
+        user_doc = docs_by_uid.get(member.id, {"total_level": 0, "chat_level": 0, "voice_level": 0})
+        added, removed = await sync_member_rewards(member, user_doc)
+        if added or removed:
+            updated_members += 1
+            total_added += len(added)
+            total_removed += len(removed)
+
+    summary = (
+        f"Synced level reward roles across **{non_bot_count}** member(s).\n"
+        f"Updated **{updated_members}** member(s) (**+{total_added}** added, **-{total_removed}** removed)."
+    )
+    if warnings:
+        summary += "\n\n⚠️ **Skipped unmanageable role(s):**\n" + "\n".join(warnings[:10])
+    return True, summary
+
+
+async def build_config_embed(guild: discord.Guild | None = None) -> tuple[bool, discord.Embed | str]:
     col = _col()
     if col is None:
         return False, "MongoDB is not connected."
@@ -1180,6 +1433,7 @@ async def build_config_embed() -> tuple[bool, discord.Embed | str]:
     chat = _config_cache.get("chat", DEFAULT_CONFIG["chat"])
     voice = _config_cache.get("voice", DEFAULT_CONFIG["voice"])
     mul = _multipliers_cache
+    rew = _rewards_cache
     now_ist = await get_ist_now()
 
     embed = discord.Embed(title="⚙️ Leveling Configuration", color=discord.Color.teal())
@@ -1240,6 +1494,21 @@ async def build_config_embed() -> tuple[bool, discord.Embed | str]:
     embed.add_field(
         name=f"🎉 Event Multipliers (stacking: {mul.get('event_stacking', 'highest')})",
         value="\n".join(event_lines) if event_lines else "None",
+        inline=False,
+    )
+
+    reward_lines = []
+    for entry in rew.get("roles", []):
+        rid = int(entry["role_id"])
+        warn = ""
+        if guild is not None:
+            ok, _ = _is_role_manageable(guild, guild.get_role(rid))
+            if not ok:
+                warn = " ⚠️"
+        reward_lines.append(f"**{entry['category'].title()} Lv.{entry['level']}** → <@&{rid}>{warn}")
+    embed.add_field(
+        name=f"🎖️ Level Role Rewards ({'ON' if rew.get('enabled', True) else 'OFF'} • {rew.get('mode', 'stackable')})",
+        value="\n".join(reward_lines) if reward_lines else "None",
         inline=False,
     )
 
