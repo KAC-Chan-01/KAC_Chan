@@ -33,6 +33,22 @@ from functions.birthdays import (
     sync_ntp_time,
 )
 from functions.database import check_db_on_startup
+from functions.leveling import (
+    admin_modify_xp,
+    admin_reset_xp,
+    build_config_embed,
+    build_leaderboard_embed,
+    build_level_embed,
+    ensure_leveling_sections,
+    handle_chat_xp,
+    handle_voice_state_update,
+    start_voice_xp_loop,
+    update_event_multiplier,
+    update_role_multiplier,
+    update_xp_curve,
+    update_xp_exclusion,
+    update_xp_rates,
+)
 from functions.persona import ensure_persona_sections, start_persona_loop
 
 # 1. Load token from .env (or token.env) next to this file
@@ -51,6 +67,8 @@ if not TOKEN or TOKEN == "paste_your_discord_bot_token_here":
 # 2. Bot setup
 intents = discord.Intents.default()
 intents.voice_states = True
+intents.message_content = True
+intents.members = True
 
 client = commands.Bot(
     command_prefix="+",
@@ -72,10 +90,12 @@ async def on_ready():
             await ensure_birthday_sections()
             await ensure_persona_sections()
             await ensure_role_sections()
+            await ensure_leveling_sections()
         await sync_ntp_time()
         start_birthday_loop(client)
         await register_role_views(client)
         start_persona_loop(client)
+        start_voice_xp_loop(client)
         if GUILD_ID.isdigit():
             guild = discord.Object(id=int(GUILD_ID))
             client.tree.copy_global_to(guild=guild)
@@ -91,6 +111,17 @@ async def on_ready():
 @client.event
 async def on_raw_reaction_add(payload: discord.RawReactionActionEvent):
     await handle_anniv_remove_reaction(client, payload)
+
+
+@client.event
+async def on_message(message: discord.Message):
+    await handle_chat_xp(message)
+    await client.process_commands(message)
+
+
+@client.event
+async def on_voice_state_update(member: discord.Member, before: discord.VoiceState, after: discord.VoiceState):
+    await handle_voice_state_update(member, before, after)
 
 
 # 4. Auto Roles (Admin-Only & Ephemeral, MongoDB-backed)
@@ -317,7 +348,321 @@ async def bday_test(interaction: discord.Interaction, user: discord.Member):
     await interaction.response.send_message(reply, ephemeral=True)
 
 
-# 6. Utility & Admin Commands
+# 6. Leveling (Chat & Voice XP, Curves & Multipliers)
+@client.tree.command(name="level", description="View your (or a member's) Chat, Voice, and Total level")
+@app_commands.guild_only()
+@app_commands.describe(user="Member to check (defaults to yourself)", view="Show all together or filter to one category")
+@app_commands.choices(
+    view=[
+        app_commands.Choice(name="All (Total + Chat + Voice)", value="all"),
+        app_commands.Choice(name="Total (Overall)", value="total"),
+        app_commands.Choice(name="Chat Only", value="chat"),
+        app_commands.Choice(name="Voice Only", value="voice"),
+    ]
+)
+async def level_cmd(interaction: discord.Interaction, user: discord.Member | None = None, view: str = "all"):
+    target = user or interaction.user
+    ok, result = await build_level_embed(target, view)
+    if ok:
+        await interaction.response.send_message(embed=result)
+    else:
+        await interaction.response.send_message(result, ephemeral=True)
+
+
+@client.tree.command(name="leaderboard", description="View the server XP leaderboard")
+@app_commands.guild_only()
+@app_commands.describe(category="Rank by Total, Chat, or Voice XP", page="Page number (10 members per page)")
+@app_commands.choices(
+    category=[
+        app_commands.Choice(name="Total (Chat + Voice)", value="total"),
+        app_commands.Choice(name="Chat XP", value="chat"),
+        app_commands.Choice(name="Voice XP", value="voice"),
+    ]
+)
+async def leaderboard_cmd(interaction: discord.Interaction, category: str = "total", page: int = 1):
+    ok, result = await build_leaderboard_embed(interaction.guild, category, page)
+    if ok:
+        await interaction.response.send_message(embed=result)
+    else:
+        await interaction.response.send_message(result, ephemeral=True)
+
+
+@client.tree.command(name="xp_give", description="Give Chat or Voice XP to a member")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.describe(user="Target member", category="XP category", amount="Amount of XP to add")
+@app_commands.choices(
+    category=[
+        app_commands.Choice(name="Chat", value="chat"),
+        app_commands.Choice(name="Voice", value="voice"),
+    ]
+)
+async def xp_give(interaction: discord.Interaction, user: discord.Member, category: str, amount: app_commands.Range[int, 1, 10000000]):
+    if not interaction.user.guild_permissions.administrator:
+        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
+    _, reply = await admin_modify_xp(user.id, category, amount)
+    await interaction.response.send_message(reply, ephemeral=True)
+
+
+@client.tree.command(name="xp_remove", description="Remove Chat or Voice XP from a member")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.describe(user="Target member", category="XP category", amount="Amount of XP to remove")
+@app_commands.choices(
+    category=[
+        app_commands.Choice(name="Chat", value="chat"),
+        app_commands.Choice(name="Voice", value="voice"),
+    ]
+)
+async def xp_remove(interaction: discord.Interaction, user: discord.Member, category: str, amount: app_commands.Range[int, 1, 10000000]):
+    if not interaction.user.guild_permissions.administrator:
+        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
+    _, reply = await admin_modify_xp(user.id, category, -amount)
+    await interaction.response.send_message(reply, ephemeral=True)
+
+
+@client.tree.command(name="xp_reset", description="Reset a member's Chat, Voice, or all XP")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.describe(user="Target member", category="Which XP stats to reset")
+@app_commands.choices(
+    category=[
+        app_commands.Choice(name="All (Chat + Voice)", value="all"),
+        app_commands.Choice(name="Chat Only", value="chat"),
+        app_commands.Choice(name="Voice Only", value="voice"),
+    ]
+)
+async def xp_reset(interaction: discord.Interaction, user: discord.Member, category: str = "all"):
+    if not interaction.user.guild_permissions.administrator:
+        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
+    _, reply = await admin_reset_xp(user.id, category)
+    await interaction.response.send_message(reply, ephemeral=True)
+
+
+@client.tree.command(name="xp_config", description="View current leveling rates, curves, exclusions, and multipliers")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+async def xp_config(interaction: discord.Interaction):
+    if not interaction.user.guild_permissions.administrator:
+        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
+    ok, result = await build_config_embed()
+    if ok:
+        await interaction.response.send_message(embed=result, ephemeral=True)
+    else:
+        await interaction.response.send_message(result, ephemeral=True)
+
+
+@client.tree.command(name="xp_set_rates", description="Configure Chat and Voice XP rates and anti-spam rules")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.describe(
+    chat_enabled="Enable/disable Chat XP",
+    chat_min="Minimum XP per eligible message",
+    chat_max="Maximum XP per eligible message",
+    chat_cooldown="Seconds between XP-earning messages",
+    chat_min_length="Minimum message length (0 to disable)",
+    duplicate_guard="Block repeated identical messages for 5 min",
+    voice_enabled="Enable/disable Voice XP",
+    voice_xp="XP awarded per voice interval",
+    voice_interval="Voice interval in seconds (min 15)",
+)
+async def xp_set_rates(
+    interaction: discord.Interaction,
+    chat_enabled: bool | None = None,
+    chat_min: int | None = None,
+    chat_max: int | None = None,
+    chat_cooldown: int | None = None,
+    chat_min_length: int | None = None,
+    duplicate_guard: bool | None = None,
+    voice_enabled: bool | None = None,
+    voice_xp: int | None = None,
+    voice_interval: int | None = None,
+):
+    if not interaction.user.guild_permissions.administrator:
+        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
+    _, reply = await update_xp_rates(
+        chat_enabled=chat_enabled,
+        chat_min=chat_min,
+        chat_max=chat_max,
+        chat_cooldown=chat_cooldown,
+        chat_min_length=chat_min_length,
+        duplicate_guard=duplicate_guard,
+        voice_enabled=voice_enabled,
+        voice_xp=voice_xp,
+        voice_interval=voice_interval,
+    )
+    await interaction.response.send_message(reply, ephemeral=True)
+
+
+@client.tree.command(name="xp_set_curve", description="Set XP curve (polynomial, linear, exponential, or custom formula)")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.describe(
+    category="Which curve to update",
+    curve_type="Curve formula type",
+    param_a="Polynomial 'a' OR Linear/Exponential 'base'",
+    param_b="Polynomial 'b' OR Linear 'step' OR Exponential 'rate'",
+    param_c="Polynomial 'c' (flat offset)",
+    formula="Custom formula using 'level' (e.g. 5 * level^2 + 50 * level + 100)",
+    max_level="Maximum level cap (1-1000)",
+)
+@app_commands.choices(
+    category=[
+        app_commands.Choice(name="All (Total + Chat + Voice)", value="all"),
+        app_commands.Choice(name="Total", value="total"),
+        app_commands.Choice(name="Chat", value="chat"),
+        app_commands.Choice(name="Voice", value="voice"),
+    ],
+    curve_type=[
+        app_commands.Choice(name="Polynomial (a*L^2 + b*L + c)", value="polynomial"),
+        app_commands.Choice(name="Linear (base + step*L)", value="linear"),
+        app_commands.Choice(name="Exponential (base * rate^L)", value="exponential"),
+        app_commands.Choice(name="Custom Formula", value="custom"),
+    ],
+)
+async def xp_set_curve(
+    interaction: discord.Interaction,
+    category: str,
+    curve_type: str,
+    param_a: float | None = None,
+    param_b: float | None = None,
+    param_c: float | None = None,
+    formula: str | None = None,
+    max_level: int | None = None,
+):
+    if not interaction.user.guild_permissions.administrator:
+        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
+    _, reply = await update_xp_curve(category, curve_type, param_a, param_b, param_c, formula, max_level)
+    await interaction.followup.send(reply, ephemeral=True)
+
+
+@client.tree.command(name="xp_exclude", description="Add or remove excluded channels/roles from earning XP")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.describe(target="Chat, Voice, or Both", action="Add or Remove", channel="Channel to exclude", role="Role to exclude")
+@app_commands.choices(
+    target=[
+        app_commands.Choice(name="Both", value="both"),
+        app_commands.Choice(name="Chat", value="chat"),
+        app_commands.Choice(name="Voice", value="voice"),
+    ],
+    action=[
+        app_commands.Choice(name="Add", value="add"),
+        app_commands.Choice(name="Remove", value="remove"),
+    ],
+)
+async def xp_exclude(
+    interaction: discord.Interaction,
+    target: str,
+    action: str,
+    channel: discord.abc.GuildChannel | None = None,
+    role: discord.Role | None = None,
+):
+    if not interaction.user.guild_permissions.administrator:
+        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
+    _, reply = await update_xp_exclusion(
+        target,
+        action,
+        channel_id=channel.id if channel else None,
+        role_id=role.id if role else None,
+    )
+    await interaction.response.send_message(reply, ephemeral=True)
+
+
+@client.tree.command(name="xp_mult_role", description="Set or remove a role XP multiplier (or change stacking policy)")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.describe(
+    action="Set or Remove role multiplier",
+    role="Role to boost",
+    chat_mult="Chat XP multiplier (e.g. 1.5)",
+    voice_mult="Voice XP multiplier (e.g. 1.5)",
+    stacking="How multiple role multipliers combine",
+)
+@app_commands.choices(
+    action=[
+        app_commands.Choice(name="Set", value="set"),
+        app_commands.Choice(name="Remove", value="remove"),
+    ],
+    stacking=[
+        app_commands.Choice(name="Highest", value="highest"),
+        app_commands.Choice(name="Additive", value="additive"),
+        app_commands.Choice(name="Multiplicative", value="multiplicative"),
+    ],
+)
+async def xp_mult_role(
+    interaction: discord.Interaction,
+    action: str,
+    role: discord.Role | None = None,
+    chat_mult: float | None = None,
+    voice_mult: float | None = None,
+    stacking: str | None = None,
+):
+    if not interaction.user.guild_permissions.administrator:
+        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
+    _, reply = await update_role_multiplier(
+        action,
+        role_id=role.id if role else None,
+        chat_mult=chat_mult,
+        voice_mult=voice_mult,
+        stacking=stacking,
+    )
+    await interaction.response.send_message(reply, ephemeral=True)
+
+
+@client.tree.command(name="xp_mult_event", description="Add or remove a scheduled IST XP multiplier event")
+@app_commands.guild_only()
+@app_commands.default_permissions(administrator=True)
+@app_commands.describe(
+    action="Add or Remove an event",
+    name="Event name (e.g. Weekend 2x)",
+    multiplier="XP multiplier (e.g. 2.0)",
+    categories="Which XP tracks it boosts",
+    start="Start time in IST (YYYY-MM-DD HH:MM)",
+    end="End time in IST (YYYY-MM-DD HH:MM)",
+    recurrence="One-time, weekly, or yearly",
+    stacking="How multiple active events combine",
+)
+@app_commands.choices(
+    action=[
+        app_commands.Choice(name="Add", value="add"),
+        app_commands.Choice(name="Remove", value="remove"),
+    ],
+    categories=[
+        app_commands.Choice(name="Both (Chat + Voice)", value="both"),
+        app_commands.Choice(name="Chat Only", value="chat"),
+        app_commands.Choice(name="Voice Only", value="voice"),
+    ],
+    recurrence=[
+        app_commands.Choice(name="One-time", value="none"),
+        app_commands.Choice(name="Weekly", value="weekly"),
+        app_commands.Choice(name="Yearly", value="yearly"),
+    ],
+    stacking=[
+        app_commands.Choice(name="Highest", value="highest"),
+        app_commands.Choice(name="Additive", value="additive"),
+        app_commands.Choice(name="Multiplicative", value="multiplicative"),
+    ],
+)
+async def xp_mult_event(
+    interaction: discord.Interaction,
+    action: str,
+    name: str | None = None,
+    multiplier: float | None = None,
+    categories: str = "both",
+    start: str | None = None,
+    end: str | None = None,
+    recurrence: str = "none",
+    stacking: str | None = None,
+):
+    if not interaction.user.guild_permissions.administrator:
+        return await interaction.response.send_message("You don't have permission for this command.", ephemeral=True)
+    _, reply = await update_event_multiplier(action, name, multiplier, categories, start, end, recurrence, stacking)
+    await interaction.response.send_message(reply, ephemeral=True)
+
+
+# 7. Utility & Admin Commands
 @client.tree.command(name="ping", description="Check latency")
 async def ping(interaction: discord.Interaction):
     latency_ms = round(client.latency * 1000)

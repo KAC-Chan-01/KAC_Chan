@@ -1,0 +1,1246 @@
+import ast
+import bisect
+import copy
+import math
+import operator
+import random
+import time
+from datetime import datetime, timedelta
+
+import discord
+from discord.ext import tasks
+
+from functions.birthdays import IST, get_ist_now
+from functions.database import get_db
+
+COLLECTION_NAME = "leveling"
+
+VOICE_TICK_SECONDS = 15
+VOICE_MAX_GAP_MS = 35_000
+VOICE_FLUSH_TICKS = 4  # Flush pending voice XP to MongoDB every ~60s (4 x 15s)
+DUPLICATE_WINDOW_SEC = 300  # 5-minute duplicate message guard
+MAX_XP_CAP = 10**12
+MAX_MULTIPLIER = 100.0
+
+DEFAULT_CONFIG = {
+    "_id": "config",
+    "chat": {
+        "enabled": True,
+        "min_xp": 15,
+        "max_xp": 25,
+        "cooldown_sec": 60,
+        "min_length": 0,
+        "duplicate_guard": True,
+        "excluded_channels": [],
+        "excluded_roles": [],
+    },
+    "voice": {
+        "enabled": True,
+        "xp_per_interval": 10,
+        "interval_sec": 60,
+        "excluded_channels": [],
+        "excluded_roles": [],
+    },
+}
+
+DEFAULT_CURVES = {
+    "_id": "curves",
+    "total": {"type": "polynomial", "a": 5.0, "b": 50.0, "c": 100.0, "max_level": 100},
+    "chat": {"type": "polynomial", "a": 5.0, "b": 50.0, "c": 100.0, "max_level": 100},
+    "voice": {"type": "polynomial", "a": 5.0, "b": 50.0, "c": 100.0, "max_level": 100},
+}
+
+DEFAULT_MULTIPLIERS = {
+    "_id": "multipliers",
+    "role_stacking": "highest",   # highest | additive | multiplicative
+    "event_stacking": "highest",  # highest | additive | multiplicative
+    "roles": {},                  # str(role_id) -> {"chat": 1.5, "voice": 1.5}
+    "events": [],                 # list of scheduled event dicts
+}
+
+# In-memory caches & runtime trackers
+_config_cache: dict = copy.deepcopy(DEFAULT_CONFIG)
+_curves_cache: dict = copy.deepcopy(DEFAULT_CURVES)
+_multipliers_cache: dict = copy.deepcopy(DEFAULT_MULTIPLIERS)
+_curve_table_cache: dict[str, list[int]] = {}
+
+_chat_cooldowns: dict[int, float] = {}
+_last_messages: dict[int, tuple[str, float]] = {}
+
+# Voice tracking: user_id -> {"last_tick_ms": int, "guild_id": int, "channel_id": int}
+_voice_sessions: dict[int, dict] = {}
+# Pending voice deltas waiting to flush to MongoDB: user_id -> {"ms": int, "role_ids": list[int]}
+_voice_pending: dict[int, dict] = {}
+_voice_tick_counter: int = 0
+_voice_client: discord.Client | None = None
+
+
+# ==============================================================================
+# MONGODB INIT & CACHE HELPERS
+# ==============================================================================
+
+def _col():
+    db = get_db()
+    return db[COLLECTION_NAME] if db is not None else None
+
+
+async def reload_leveling_cache() -> bool:
+    """Refresh config, curves, and multipliers from MongoDB into memory."""
+    global _config_cache, _curves_cache, _multipliers_cache
+    col = _col()
+    if col is None:
+        return False
+
+    cfg = await col.find_one({"_id": "config"})
+    crv = await col.find_one({"_id": "curves"})
+    mul = await col.find_one({"_id": "multipliers"})
+
+    if cfg:
+        _config_cache = cfg
+    if crv:
+        _curves_cache = crv
+        _curve_table_cache.clear()
+    if mul:
+        _multipliers_cache = mul
+    return True
+
+
+async def ensure_leveling_sections() -> bool:
+    """Create missing leveling config sections and leaderboard indexes on startup."""
+    col = _col()
+    if col is None:
+        print("[XP] Skipping leveling setup (MongoDB not connected).")
+        return False
+
+    created = []
+    for doc in (DEFAULT_CONFIG, DEFAULT_CURVES, DEFAULT_MULTIPLIERS):
+        existing = await col.find_one({"_id": doc["_id"]})
+        if existing is None:
+            await col.insert_one(copy.deepcopy(doc))
+            created.append(doc["_id"])
+
+    # Indexes for fast /leaderboard sorting and /level rank counts
+    await col.create_index([("type", 1), ("total_xp", -1)])
+    await col.create_index([("type", 1), ("chat_xp", -1)])
+    await col.create_index([("type", 1), ("voice_xp", -1)])
+
+    await reload_leveling_cache()
+
+    if created:
+        print(f"[XP] Created missing leveling sections in MongoDB: {', '.join(created)}")
+    else:
+        print("[XP] Verified all leveling sections in MongoDB.")
+    return True
+
+
+def _user_doc_id(user_id: int) -> str:
+    return f"user:{user_id}"
+
+
+# ==============================================================================
+# SAFE XP CURVE ENGINE
+# ==============================================================================
+
+_SAFE_BINOPS = {
+    ast.Add: operator.add,
+    ast.Sub: operator.sub,
+    ast.Mult: operator.mul,
+    ast.Div: operator.truediv,
+    ast.FloorDiv: operator.floordiv,
+    ast.Mod: operator.mod,
+    ast.Pow: operator.pow,
+}
+
+_SAFE_UNARYOPS = {
+    ast.UAdd: operator.pos,
+    ast.USub: operator.neg,
+}
+
+_SAFE_FUNCS = {
+    "sqrt": math.sqrt,
+    "pow": math.pow,
+    "floor": math.floor,
+    "ceil": math.ceil,
+    "round": round,
+    "min": min,
+    "max": max,
+    "log": math.log,
+    "log10": math.log10,
+    "abs": abs,
+}
+
+
+def _eval_ast_node(node: ast.AST, level: int) -> float:
+    if isinstance(node, ast.Expression):
+        return _eval_ast_node(node.body, level)
+    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
+        return float(node.value)
+    if isinstance(node, ast.Name) and node.id == "level":
+        return float(level)
+    if isinstance(node, ast.BinOp) and type(node.op) in _SAFE_BINOPS:
+        left = _eval_ast_node(node.left, level)
+        right = _eval_ast_node(node.right, level)
+        if isinstance(node.op, ast.Pow) and abs(right) > 50:
+            raise ValueError("Exponent too large in formula.")
+        return float(_SAFE_BINOPS[type(node.op)](left, right))
+    if isinstance(node, ast.UnaryOp) and type(node.op) in _SAFE_UNARYOPS:
+        return float(_SAFE_UNARYOPS[type(node.op)](_eval_ast_node(node.operand, level)))
+    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _SAFE_FUNCS:
+        args = [_eval_ast_node(arg, level) for arg in node.args]
+        return float(_SAFE_FUNCS[node.func.id](*args))
+    raise ValueError("Unsupported syntax in formula.")
+
+
+def validate_custom_formula(formula: str) -> tuple[bool, str]:
+    """Verify a custom XP formula is safe and evaluates cleanly for sample levels."""
+    cleaned = formula.strip().replace("^", "**")
+    if not cleaned:
+        return False, "Formula cannot be empty."
+    try:
+        tree = ast.parse(cleaned, mode="eval")
+        for sample in (0, 1, 10, 50):
+            val = _eval_ast_node(tree, sample)
+            if not math.isfinite(val) or val <= 0:
+                return False, f"Formula must return a positive finite number (got {val} at level {sample})."
+        return True, "OK"
+    except Exception as e:
+        return False, f"Invalid formula: {e}"
+
+
+def xp_needed_for_next_level(curve: dict, level: int) -> int:
+    """Return XP required to advance from `level` to `level + 1`."""
+    ctype = curve.get("type", "polynomial")
+    try:
+        if ctype == "linear":
+            base = float(curve.get("base", 100))
+            step = float(curve.get("step", 50))
+            val = base + step * level
+        elif ctype == "exponential":
+            base = float(curve.get("base", 100))
+            rate = float(curve.get("rate", 1.25))
+            val = base * (rate ** level)
+        elif ctype == "custom":
+            formula = str(curve.get("formula", "5 * level^2 + 50 * level + 100")).replace("^", "**")
+            tree = ast.parse(formula, mode="eval")
+            val = _eval_ast_node(tree, level)
+        else:  # polynomial
+            a = float(curve.get("a", 5))
+            b = float(curve.get("b", 50))
+            c = float(curve.get("c", 100))
+            val = a * (level ** 2) + b * level + c
+    except Exception:
+        val = 5 * (level ** 2) + 50 * level + 100
+
+    if not math.isfinite(val) or val < 1:
+        return 1
+    return min(MAX_XP_CAP, int(round(val)))
+
+
+def _get_cumulative_table(category: str) -> list[int]:
+    """Return cached cumulative XP thresholds where table[L] = total XP needed to reach level L."""
+    if category in _curve_table_cache:
+        return _curve_table_cache[category]
+
+    curve = _curves_cache.get(category, DEFAULT_CURVES["total"])
+    max_level = max(1, min(1000, int(curve.get("max_level", 100))))
+
+    table = [0]
+    total = 0
+    for lvl in range(max_level):
+        step = xp_needed_for_next_level(curve, lvl)
+        total = min(MAX_XP_CAP, total + step)
+        table.append(total)
+        if total >= MAX_XP_CAP:
+            break
+
+    _curve_table_cache[category] = table
+    return table
+
+
+def level_for_xp(category: str, xp: int) -> int:
+    table = _get_cumulative_table(category)
+    if xp <= 0:
+        return 0
+    idx = bisect.bisect_right(table, xp) - 1
+    return max(0, min(idx, len(table) - 1))
+
+
+def get_progress(category: str, xp: int) -> dict:
+    """Compute level, rank-bar progress, and XP needed for next level."""
+    xp = max(0, int(xp))
+    table = _get_cumulative_table(category)
+    lvl = level_for_xp(category, xp)
+    max_lvl = len(table) - 1
+
+    if lvl >= max_lvl:
+        return {
+            "level": lvl,
+            "xp": xp,
+            "xp_into_level": 0,
+            "xp_for_next": 0,
+            "pct": 100.0,
+            "at_max": True,
+        }
+
+    floor_xp = table[lvl]
+    next_xp = table[lvl + 1]
+    span = max(1, next_xp - floor_xp)
+    into = max(0, xp - floor_xp)
+    pct = min(100.0, (into / span) * 100.0)
+    return {
+        "level": lvl,
+        "xp": xp,
+        "xp_into_level": into,
+        "xp_for_next": span,
+        "pct": pct,
+        "at_max": False,
+    }
+
+
+# ==============================================================================
+# MULTIPLIER ENGINE (ROLES + SCHEDULED IST EVENTS)
+# ==============================================================================
+
+def _parse_ist_dt(text: str) -> datetime | None:
+    for fmt in ("%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M", "%Y-%m-%d"):
+        try:
+            dt = datetime.strptime(text.strip(), fmt)
+            return dt.replace(tzinfo=IST)
+        except ValueError:
+            continue
+    return None
+
+
+def _is_event_active(ev: dict, now: datetime) -> bool:
+    if not ev.get("enabled", True):
+        return False
+    start = _parse_ist_dt(ev.get("start", ""))
+    end = _parse_ist_dt(ev.get("end", ""))
+    if not start or not end or end <= start:
+        return False
+
+    recurrence = ev.get("recurrence", "none")
+    if recurrence == "none":
+        return start <= now < end
+
+    if now.date() < start.date():
+        return False
+
+    duration = end - start
+    span_days = max(0, (end.date() - start.date()).days)
+
+    for offset in range(span_days + 2):
+        candidate_date = now.date() - timedelta(days=offset)
+        if candidate_date < start.date():
+            continue
+
+        matches = False
+        if recurrence == "weekly":
+            # Python weekday: Mon=0..Sun=6
+            days = ev.get("days") or [start.weekday()]
+            matches = candidate_date.weekday() in days
+        elif recurrence == "yearly":
+            if start.month == 2 and start.day == 29:
+                is_leap = (candidate_date.year % 4 == 0 and candidate_date.year % 100 != 0) or (candidate_date.year % 400 == 0)
+                target_day = 29 if is_leap else 28
+                matches = candidate_date.month == 2 and candidate_date.day == target_day
+            else:
+                matches = candidate_date.month == start.month and candidate_date.day == start.day
+
+        if matches:
+            window_start = datetime(
+                candidate_date.year, candidate_date.month, candidate_date.day,
+                start.hour, start.minute, tzinfo=IST,
+            )
+            window_end = window_start + duration
+            if window_start <= now < window_end:
+                return True
+    return False
+
+
+def _combine_multipliers(values: list[float], policy: str) -> float:
+    if not values:
+        return 1.0
+    if policy == "additive":
+        return max(0.0, 1.0 + sum(v - 1.0 for v in values))
+    if policy == "multiplicative":
+        result = 1.0
+        for v in values:
+            result *= v
+        return max(0.0, result)
+    return max(values)  # highest
+
+
+def compute_multiplier(role_ids: list[int], kind: str, now_ist: datetime) -> tuple[float, list[str]]:
+    """Return (total_multiplier, list_of_active_labels) for 'chat' or 'voice'."""
+    mul_cfg = _multipliers_cache
+    roles_map = mul_cfg.get("roles", {})
+    role_vals: list[float] = []
+    labels: list[str] = []
+
+    for rid in role_ids:
+        entry = roles_map.get(str(rid))
+        if entry and entry.get("enabled", True):
+            val = float(entry.get(kind, 1.0))
+            if val != 1.0:
+                role_vals.append(val)
+                labels.append(f"<@&{rid}> ({val:g}x)")
+
+    event_vals: list[float] = []
+    for ev in mul_cfg.get("events", []):
+        if kind in ev.get("categories", ["chat", "voice"]) and _is_event_active(ev, now_ist):
+            val = float(ev.get("multiplier", 1.0))
+            event_vals.append(val)
+            labels.append(f"{ev.get('name', 'Event')} ({val:g}x)")
+
+    role_mult = _combine_multipliers(role_vals, mul_cfg.get("role_stacking", "highest"))
+    event_mult = _combine_multipliers(event_vals, mul_cfg.get("event_stacking", "highest"))
+    total = min(MAX_MULTIPLIER, max(0.0, role_mult * event_mult))
+    return total, labels
+
+
+# ==============================================================================
+# LIVE CHAT XP HANDLER
+# ==============================================================================
+
+async def handle_chat_xp(message: discord.Message) -> None:
+    """Award chat XP for an eligible guild message."""
+    if message.author.bot or not message.guild or not isinstance(message.author, discord.Member):
+        return
+
+    col = _col()
+    if col is None:
+        return
+
+    chat_cfg = _config_cache.get("chat", DEFAULT_CONFIG["chat"])
+    if not chat_cfg.get("enabled", True):
+        return
+
+    if message.channel.id in chat_cfg.get("excluded_channels", []):
+        return
+
+    role_ids = [r.id for r in message.author.roles]
+    excluded_roles = set(chat_cfg.get("excluded_roles", []))
+    if excluded_roles and any(rid in excluded_roles for rid in role_ids):
+        return
+
+    content = (message.content or "").strip()
+    min_len = int(chat_cfg.get("min_length", 0))
+    if min_len > 0 and len(content) < min_len:
+        return
+
+    now_ts = time.time()
+    user_id = message.author.id
+
+    # 5-minute duplicate guard
+    norm_text = content.lower()
+    if chat_cfg.get("duplicate_guard", True) and norm_text:
+        last = _last_messages.get(user_id)
+        if last and last[0] == norm_text and (now_ts - last[1]) < DUPLICATE_WINDOW_SEC:
+            return
+        _last_messages[user_id] = (norm_text, now_ts)
+        if len(_last_messages) > 20_000:
+            _last_messages.clear()
+
+    # Cooldown check
+    cooldown = int(chat_cfg.get("cooldown_sec", 60))
+    last_award = _chat_cooldowns.get(user_id, 0.0)
+    if (now_ts - last_award) < cooldown:
+        return
+    _chat_cooldowns[user_id] = now_ts
+
+    min_xp = max(1, int(chat_cfg.get("min_xp", 15)))
+    max_xp = max(min_xp, int(chat_cfg.get("max_xp", 25)))
+    base_xp = random.randint(min_xp, max_xp)
+
+    now_ist = await get_ist_now()
+    mult, _ = compute_multiplier(role_ids, "chat", now_ist)
+    awarded = max(1, int(round(base_xp * mult)))
+
+    await _apply_xp_delta(user_id=user_id, chat_delta=awarded, msg_delta=1)
+
+
+# ==============================================================================
+# LIVE VOICE XP TRACKER (15s TICK, 35s GAP CAP, 60s ATLAS FLUSH)
+# ==============================================================================
+
+def _is_voice_eligible(member: discord.Member, channel: discord.abc.GuildChannel | None) -> bool:
+    if member.bot or channel is None:
+        return False
+    voice_cfg = _config_cache.get("voice", DEFAULT_CONFIG["voice"])
+    if not voice_cfg.get("enabled", True):
+        return False
+
+    vs = member.voice
+    if vs is None or vs.channel is None:
+        return False
+    if vs.self_mute or vs.self_deaf or vs.mute or vs.deaf:
+        return False
+    if member.guild.afk_channel and channel.id == member.guild.afk_channel.id:
+        return False
+    if channel.id in voice_cfg.get("excluded_channels", []):
+        return False
+
+    excluded_roles = set(voice_cfg.get("excluded_roles", []))
+    if excluded_roles and any(r.id in excluded_roles for r in member.roles):
+        return False
+    return True
+
+
+def _settle_voice_member(member: discord.Member, now_ms: int) -> None:
+    """Add bounded elapsed time since last tick into the pending buffer."""
+    session = _voice_sessions.get(member.id)
+    if not session:
+        return
+    elapsed = max(0, now_ms - session["last_tick_ms"])
+    elapsed = min(elapsed, VOICE_MAX_GAP_MS)
+    session["last_tick_ms"] = now_ms
+
+    if elapsed > 0:
+        entry = _voice_pending.setdefault(member.id, {"ms": 0, "role_ids": []})
+        entry["ms"] += elapsed
+        entry["role_ids"] = [r.id for r in member.roles]
+
+
+async def _flush_voice_user(user_id: int) -> None:
+    pending = _voice_pending.pop(user_id, None)
+    if not pending or pending["ms"] <= 0:
+        return
+
+    col = _col()
+    if col is None:
+        return
+
+    voice_cfg = _config_cache.get("voice", DEFAULT_CONFIG["voice"])
+    interval_ms = max(10_000, int(voice_cfg.get("interval_sec", 60)) * 1000)
+    xp_per_interval = max(1, int(voice_cfg.get("xp_per_interval", 10)))
+
+    doc_id = _user_doc_id(user_id)
+    existing = await col.find_one({"_id": doc_id})
+    prev_progress = int(existing.get("voice_progress_ms", 0)) if existing else 0
+
+    total_progress = prev_progress + pending["ms"]
+    intervals = total_progress // interval_ms
+    leftover_ms = total_progress % interval_ms
+
+    voice_xp_gain = 0
+    if intervals > 0:
+        now_ist = await get_ist_now()
+        mult, _ = compute_multiplier(pending["role_ids"], "voice", now_ist)
+        voice_xp_gain = max(1, int(round(intervals * xp_per_interval * mult)))
+
+    await _apply_xp_delta(
+        user_id=user_id,
+        voice_delta=voice_xp_gain,
+        voice_ms_delta=pending["ms"],
+        voice_progress_ms=leftover_ms,
+    )
+
+
+async def handle_voice_state_update(
+    member: discord.Member,
+    before: discord.VoiceState,
+    after: discord.VoiceState,
+) -> None:
+    """Start, settle, or stop voice XP tracking whenever a member's voice state changes."""
+    if member.bot:
+        return
+
+    now_ms = int(time.time() * 1000)
+    was_tracking = member.id in _voice_sessions
+
+    if was_tracking:
+        _settle_voice_member(member, now_ms)
+
+    if _is_voice_eligible(member, after.channel):
+        _voice_sessions[member.id] = {
+            "last_tick_ms": now_ms,
+            "guild_id": member.guild.id,
+            "channel_id": after.channel.id,
+        }
+    else:
+        _voice_sessions.pop(member.id, None)
+        if member.id in _voice_pending:
+            await _flush_voice_user(member.id)
+
+
+@tasks.loop(seconds=VOICE_TICK_SECONDS)
+async def voice_xp_loop():
+    global _voice_tick_counter
+    if _voice_client is None:
+        return
+
+    now_ms = int(time.time() * 1000)
+    active_ids = list(_voice_sessions.keys())
+
+    for user_id in active_ids:
+        session = _voice_sessions.get(user_id)
+        if not session:
+            continue
+        guild = _voice_client.get_guild(session["guild_id"])
+        member = guild.get_member(user_id) if guild else None
+
+        if member and _is_voice_eligible(member, member.voice.channel if member.voice else None):
+            _settle_voice_member(member, now_ms)
+        else:
+            _voice_sessions.pop(user_id, None)
+            if user_id in _voice_pending:
+                await _flush_voice_user(user_id)
+
+    _voice_tick_counter += 1
+    if _voice_tick_counter >= VOICE_FLUSH_TICKS:
+        _voice_tick_counter = 0
+        for uid in list(_voice_pending.keys()):
+            await _flush_voice_user(uid)
+
+
+def start_voice_xp_loop(client: discord.Client) -> None:
+    """Seed anyone already in voice channels and start the 15-second voice XP loop."""
+    global _voice_client
+    _voice_client = client
+    now_ms = int(time.time() * 1000)
+
+    seeded = 0
+    for guild in client.guilds:
+        for vc in guild.voice_channels:
+            for member in vc.members:
+                if _is_voice_eligible(member, vc):
+                    _voice_sessions[member.id] = {
+                        "last_tick_ms": now_ms,
+                        "guild_id": guild.id,
+                        "channel_id": vc.id,
+                    }
+                    seeded += 1
+
+    if not voice_xp_loop.is_running():
+        voice_xp_loop.start()
+        print(f"[XP] Started voice XP loop (tick={VOICE_TICK_SECONDS}s, seeded={seeded} active VC member(s)).")
+
+
+# ==============================================================================
+# SHARED USER XP WRITER & RECALCULATION
+# ==============================================================================
+
+async def _apply_xp_delta(
+    user_id: int,
+    chat_delta: int = 0,
+    voice_delta: int = 0,
+    msg_delta: int = 0,
+    voice_ms_delta: int = 0,
+    voice_progress_ms: int | None = None,
+) -> dict | None:
+    """Apply XP/stat deltas atomically and keep cached levels synced."""
+    col = _col()
+    if col is None:
+        return None
+
+    doc_id = _user_doc_id(user_id)
+    now_ts = int(time.time())
+
+    existing = await col.find_one({"_id": doc_id})
+    cur_chat = int(existing.get("chat_xp", 0)) if existing else 0
+    cur_voice = int(existing.get("voice_xp", 0)) if existing else 0
+    cur_msgs = int(existing.get("total_messages", 0)) if existing else 0
+    cur_vms = int(existing.get("voice_ms", 0)) if existing else 0
+    cur_vprog = int(existing.get("voice_progress_ms", 0)) if existing else 0
+
+    new_chat = max(0, min(MAX_XP_CAP, cur_chat + chat_delta))
+    new_voice = max(0, min(MAX_XP_CAP, cur_voice + voice_delta))
+    new_total = min(MAX_XP_CAP, new_chat + new_voice)
+
+    updated = {
+        "_id": doc_id,
+        "type": "member",
+        "user_id": user_id,
+        "chat_xp": new_chat,
+        "voice_xp": new_voice,
+        "total_xp": new_total,
+        "chat_level": level_for_xp("chat", new_chat),
+        "voice_level": level_for_xp("voice", new_voice),
+        "total_level": level_for_xp("total", new_total),
+        "total_messages": max(0, cur_msgs + msg_delta),
+        "voice_ms": max(0, cur_vms + voice_ms_delta),
+        "voice_progress_ms": cur_vprog if voice_progress_ms is None else max(0, voice_progress_ms),
+        "updated_at": now_ts,
+    }
+
+    await col.replace_one({"_id": doc_id}, updated, upsert=True)
+    return updated
+
+
+async def recalculate_all_levels() -> int:
+    """Recalculate stored levels for all members after a curve change."""
+    col = _col()
+    if col is None:
+        return 0
+
+    count = 0
+    async for doc in col.find({"type": "member"}):
+        c_xp = int(doc.get("chat_xp", 0))
+        v_xp = int(doc.get("voice_xp", 0))
+        t_xp = c_xp + v_xp
+        await col.update_one(
+            {"_id": doc["_id"]},
+            {
+                "$set": {
+                    "total_xp": t_xp,
+                    "chat_level": level_for_xp("chat", c_xp),
+                    "voice_level": level_for_xp("voice", v_xp),
+                    "total_level": level_for_xp("total", t_xp),
+                }
+            },
+        )
+        count += 1
+    return count
+
+
+# ==============================================================================
+# DISPLAY FORMATTERS (/level & /leaderboard)
+# ==============================================================================
+
+def _progress_bar(pct: float, length: int = 12) -> str:
+    filled = max(0, min(length, int(round((pct / 100.0) * length))))
+    return "█" * filled + "░" * (length - filled)
+
+
+def _format_voice_time(ms: int) -> str:
+    total_mins = max(0, int(ms // 60_000))
+    hours, mins = divmod(total_mins, 60)
+    if hours > 0:
+        return f"{hours}h {mins}m"
+    return f"{mins}m"
+
+
+async def _get_rank(field: str, xp: int) -> int:
+    col = _col()
+    if col is None:
+        return 1
+    higher = await col.count_documents({"type": "member", field: {"$gt": xp}})
+    return higher + 1
+
+
+async def build_level_embed(member: discord.Member, view: str = "all") -> tuple[bool, discord.Embed | str]:
+    """Build /level embed showing All (Total + Chat + Voice) or one individual category."""
+    col = _col()
+    if col is None:
+        return False, "MongoDB is not connected right now."
+
+    # Flush pending VC time for this user so their stats are up to date
+    if member.id in _voice_pending:
+        await _flush_voice_user(member.id)
+
+    doc = await col.find_one({"_id": _user_doc_id(member.id)})
+    chat_xp = int(doc.get("chat_xp", 0)) if doc else 0
+    voice_xp = int(doc.get("voice_xp", 0)) if doc else 0
+    total_xp = int(doc.get("total_xp", chat_xp + voice_xp)) if doc else 0
+    total_msgs = int(doc.get("total_messages", 0)) if doc else 0
+    voice_ms = int(doc.get("voice_ms", 0)) if doc else 0
+
+    t_prog = get_progress("total", total_xp)
+    c_prog = get_progress("chat", chat_xp)
+    v_prog = get_progress("voice", voice_xp)
+
+    embed = discord.Embed(color=discord.Color.blurple())
+    embed.set_author(name=f"{member.display_name}'s Level", icon_url=member.display_avatar.url)
+
+    def _fmt_block(prog: dict, rank: int, extra: str = "") -> str:
+        bar = _progress_bar(prog["pct"])
+        if prog["at_max"]:
+            line = f"**Level {prog['level']}** (MAX) • Rank **#{rank}**\n`{bar}` 100%\nTotal XP: **{prog['xp']:,}**"
+        else:
+            line = (
+                f"**Level {prog['level']}** • Rank **#{rank}**\n"
+                f"`{bar}` {prog['pct']:.0f}%\n"
+                f"{prog['xp_into_level']:,} / {prog['xp_for_next']:,} XP (Total: **{prog['xp']:,}**)"
+            )
+        return f"{line}\n{extra}" if extra else line
+
+    if view == "total":
+        rank = await _get_rank("total_xp", total_xp)
+        embed.title = "Overall Level (Chat + Voice)"
+        embed.description = _fmt_block(
+            t_prog,
+            rank,
+            f"💬 Chat: **{chat_xp:,} XP** (Lv.{c_prog['level']}) • 🎙️ Voice: **{voice_xp:,} XP** (Lv.{v_prog['level']})",
+        )
+    elif view == "chat":
+        rank = await _get_rank("chat_xp", chat_xp)
+        embed.title = "Chat Level"
+        embed.description = _fmt_block(c_prog, rank, f"💬 Counted Messages: **{total_msgs:,}**")
+    elif view == "voice":
+        rank = await _get_rank("voice_xp", voice_xp)
+        embed.title = "Voice Level"
+        embed.description = _fmt_block(v_prog, rank, f"🎙️ Active Voice Time: **{_format_voice_time(voice_ms)}**")
+    else:  # all
+        t_rank = await _get_rank("total_xp", total_xp)
+        c_rank = await _get_rank("chat_xp", chat_xp)
+        v_rank = await _get_rank("voice_xp", voice_xp)
+        embed.add_field(name="🏆 Overall (Total)", value=_fmt_block(t_prog, t_rank), inline=False)
+        embed.add_field(
+            name="💬 Chat",
+            value=_fmt_block(c_prog, c_rank, f"Messages: **{total_msgs:,}**"),
+            inline=True,
+        )
+        embed.add_field(
+            name="🎙️ Voice",
+            value=_fmt_block(v_prog, v_rank, f"Voice Time: **{_format_voice_time(voice_ms)}**"),
+            inline=True,
+        )
+
+    now_ist = await get_ist_now()
+    mult_c, labels_c = compute_multiplier([r.id for r in member.roles], "chat", now_ist)
+    mult_v, labels_v = compute_multiplier([r.id for r in member.roles], "voice", now_ist)
+    if mult_c != 1.0 or mult_v != 1.0:
+        embed.set_footer(text=f"Active Multipliers — Chat: {mult_c:g}x | Voice: {mult_v:g}x")
+
+    return True, embed
+
+
+async def build_leaderboard_embed(
+    guild: discord.Guild,
+    category: str = "total",
+    page: int = 1,
+    per_page: int = 10,
+) -> tuple[bool, discord.Embed | str]:
+    """Build paged /leaderboard embed sorted by total_xp, chat_xp, or voice_xp."""
+    col = _col()
+    if col is None:
+        return False, "MongoDB is not connected right now."
+
+    field_map = {
+        "total": ("total_xp", "total_level", "🏆 Overall Leaderboard (Chat + Voice)"),
+        "chat": ("chat_xp", "chat_level", "💬 Chat XP Leaderboard"),
+        "voice": ("voice_xp", "voice_level", "🎙️ Voice XP Leaderboard"),
+    }
+    xp_field, lvl_field, title = field_map.get(category, field_map["total"])
+
+    total_users = await col.count_documents({"type": "member", xp_field: {"$gt": 0}})
+    if total_users == 0:
+        return True, discord.Embed(
+            title=title,
+            description="No one has earned XP in this category yet.",
+            color=discord.Color.blurple(),
+        )
+
+    max_page = max(1, math.ceil(total_users / per_page))
+    page = max(1, min(page, max_page))
+    skip = (page - 1) * per_page
+
+    cursor = col.find({"type": "member", xp_field: {"$gt": 0}}).sort(xp_field, -1).skip(skip).limit(per_page)
+    rows = [doc async for doc in cursor]
+
+    medals = {1: "🥇", 2: "🥈", 3: "🥉"}
+    lines = []
+    for idx, doc in enumerate(rows, start=skip + 1):
+        uid = int(doc["user_id"])
+        member = guild.get_member(uid)
+        name = member.mention if member else f"<@{uid}>"
+        xp_val = int(doc.get(xp_field, 0))
+        lvl_val = int(doc.get(lvl_field, level_for_xp(category, xp_val)))
+        prefix = medals.get(idx, f"**#{idx}**")
+
+        if category == "total":
+            c_xp = int(doc.get("chat_xp", 0))
+            v_xp = int(doc.get("voice_xp", 0))
+            lines.append(f"{prefix} {name} — **Lv.{lvl_val}** (`{xp_val:,} XP` • 💬 {c_xp:,} | 🎙️ {v_xp:,})")
+        elif category == "voice":
+            v_time = _format_voice_time(int(doc.get("voice_ms", 0)))
+            lines.append(f"{prefix} {name} — **Lv.{lvl_val}** (`{xp_val:,} XP` • {v_time})")
+        else:
+            msgs = int(doc.get("total_messages", 0))
+            lines.append(f"{prefix} {name} — **Lv.{lvl_val}** (`{xp_val:,} XP` • {msgs:,} msgs)")
+
+    embed = discord.Embed(title=title, description="\n".join(lines), color=discord.Color.gold())
+    embed.set_footer(text=f"Page {page}/{max_page} • {total_users} ranked member(s)")
+    return True, embed
+
+
+# ==============================================================================
+# ADMIN XP & CONFIG COMMAND HELPERS
+# ==============================================================================
+
+async def admin_modify_xp(user_id: int, category: str, delta: int) -> tuple[bool, str]:
+    """Give or remove Chat or Voice XP for a member."""
+    col = _col()
+    if col is None:
+        return False, "MongoDB is not connected."
+
+    if category == "chat":
+        updated = await _apply_xp_delta(user_id, chat_delta=delta)
+    else:
+        updated = await _apply_xp_delta(user_id, voice_delta=delta)
+
+    if not updated:
+        return False, "Could not update user XP."
+
+    action = "Added" if delta >= 0 else "Removed"
+    return (
+        True,
+        f"{action} **{abs(delta):,} {category.title()} XP** for <@{user_id}>.\n"
+        f"Now: **Chat** Lv.{updated['chat_level']} ({updated['chat_xp']:,} XP) | "
+        f"**Voice** Lv.{updated['voice_level']} ({updated['voice_xp']:,} XP) | "
+        f"**Total** Lv.{updated['total_level']} ({updated['total_xp']:,} XP)",
+    )
+
+
+async def admin_reset_xp(user_id: int, category: str) -> tuple[bool, str]:
+    col = _col()
+    if col is None:
+        return False, "MongoDB is not connected."
+
+    doc_id = _user_doc_id(user_id)
+    if category == "all":
+        await col.delete_one({"_id": doc_id})
+        _voice_pending.pop(user_id, None)
+        return True, f"Reset **all** Chat & Voice XP stats for <@{user_id}>."
+
+    existing = await col.find_one({"_id": doc_id})
+    if not existing:
+        return True, f"<@{user_id}> has no saved XP to reset."
+
+    if category == "chat":
+        await _apply_xp_delta(user_id, chat_delta=-int(existing.get("chat_xp", 0)), msg_delta=-int(existing.get("total_messages", 0)))
+    else:
+        _voice_pending.pop(user_id, None)
+        await _apply_xp_delta(
+            user_id,
+            voice_delta=-int(existing.get("voice_xp", 0)),
+            voice_ms_delta=-int(existing.get("voice_ms", 0)),
+            voice_progress_ms=0,
+        )
+    return True, f"Reset **{category.title()} XP** for <@{user_id}>."
+
+
+async def update_xp_rates(
+    chat_enabled: bool | None = None,
+    chat_min: int | None = None,
+    chat_max: int | None = None,
+    chat_cooldown: int | None = None,
+    chat_min_length: int | None = None,
+    duplicate_guard: bool | None = None,
+    voice_enabled: bool | None = None,
+    voice_xp: int | None = None,
+    voice_interval: int | None = None,
+) -> tuple[bool, str]:
+    col = _col()
+    if col is None:
+        return False, "MongoDB is not connected."
+
+    cfg = copy.deepcopy(_config_cache)
+    chat = cfg.setdefault("chat", copy.deepcopy(DEFAULT_CONFIG["chat"]))
+    voice = cfg.setdefault("voice", copy.deepcopy(DEFAULT_CONFIG["voice"]))
+
+    if chat_enabled is not None:
+        chat["enabled"] = chat_enabled
+    if chat_min is not None:
+        chat["min_xp"] = max(1, chat_min)
+    if chat_max is not None:
+        chat["max_xp"] = max(chat["min_xp"], chat_max)
+    if chat["max_xp"] < chat["min_xp"]:
+        chat["max_xp"] = chat["min_xp"]
+    if chat_cooldown is not None:
+        chat["cooldown_sec"] = max(0, chat_cooldown)
+    if chat_min_length is not None:
+        chat["min_length"] = max(0, chat_min_length)
+    if duplicate_guard is not None:
+        chat["duplicate_guard"] = duplicate_guard
+
+    if voice_enabled is not None:
+        voice["enabled"] = voice_enabled
+    if voice_xp is not None:
+        voice["xp_per_interval"] = max(1, voice_xp)
+    if voice_interval is not None:
+        voice["interval_sec"] = max(15, voice_interval)
+
+    await col.replace_one({"_id": "config"}, cfg, upsert=True)
+    await reload_leveling_cache()
+    return True, "Updated leveling rates in MongoDB. Use `/xp_config` to review."
+
+
+async def update_xp_curve(
+    category: str,
+    curve_type: str,
+    param_a: float | None = None,
+    param_b: float | None = None,
+    param_c: float | None = None,
+    formula: str | None = None,
+    max_level: int | None = None,
+) -> tuple[bool, str]:
+    col = _col()
+    if col is None:
+        return False, "MongoDB is not connected."
+
+    if curve_type == "custom":
+        if not formula:
+            return False, "Provide a `formula` when using `custom` (e.g. `5 * level^2 + 50 * level + 100`)."
+        ok, err = validate_custom_formula(formula)
+        if not ok:
+            return False, err
+
+    curves = copy.deepcopy(_curves_cache)
+    targets = ["total", "chat", "voice"] if category == "all" else [category]
+
+    for key in targets:
+        old = curves.get(key, {})
+        ml = max(1, min(1000, int(max_level if max_level is not None else old.get("max_level", 100))))
+        if curve_type == "linear":
+            curves[key] = {
+                "type": "linear",
+                "base": float(param_a if param_a is not None else 100),
+                "step": float(param_b if param_b is not None else 50),
+                "max_level": ml,
+            }
+        elif curve_type == "exponential":
+            rate = float(param_b if param_b is not None else 1.25)
+            if rate <= 1.0 or rate > 5.0:
+                return False, "Exponential `param_b` (rate) must be between 1.01 and 5.0."
+            curves[key] = {
+                "type": "exponential",
+                "base": float(param_a if param_a is not None else 100),
+                "rate": rate,
+                "max_level": ml,
+            }
+        elif curve_type == "custom":
+            curves[key] = {"type": "custom", "formula": formula.strip(), "max_level": ml}
+        else:  # polynomial
+            curves[key] = {
+                "type": "polynomial",
+                "a": float(param_a if param_a is not None else 5),
+                "b": float(param_b if param_b is not None else 50),
+                "c": float(param_c if param_c is not None else 100),
+                "max_level": ml,
+            }
+
+    await col.replace_one({"_id": "curves"}, curves, upsert=True)
+    await reload_leveling_cache()
+    recalced = await recalculate_all_levels()
+    return True, f"Updated **{category}** curve to **{curve_type}** and recalculated levels for **{recalced}** member(s)."
+
+
+async def update_xp_exclusion(
+    target: str,
+    action: str,
+    channel_id: int | None = None,
+    role_id: int | None = None,
+) -> tuple[bool, str]:
+    col = _col()
+    if col is None:
+        return False, "MongoDB is not connected."
+    if channel_id is None and role_id is None:
+        return False, "Pick either a `channel` or a `role` to exclude/unexclude."
+
+    cfg = copy.deepcopy(_config_cache)
+    sections = ["chat", "voice"] if target == "both" else [target]
+
+    for sec in sections:
+        if channel_id is not None:
+            lst = cfg[sec].setdefault("excluded_channels", [])
+            if action == "add" and channel_id not in lst:
+                lst.append(channel_id)
+            elif action == "remove" and channel_id in lst:
+                lst.remove(channel_id)
+        if role_id is not None:
+            lst = cfg[sec].setdefault("excluded_roles", [])
+            if action == "add" and role_id not in lst:
+                lst.append(role_id)
+            elif action == "remove" and role_id in lst:
+                lst.remove(role_id)
+
+    await col.replace_one({"_id": "config"}, cfg, upsert=True)
+    await reload_leveling_cache()
+
+    what = f"<#{channel_id}>" if channel_id else f"<@&{role_id}>"
+    verb = "Added" if action == "add" else "Removed"
+    return True, f"{verb} {what} for **{target}** XP exclusions."
+
+
+async def update_role_multiplier(
+    action: str,
+    role_id: int | None = None,
+    chat_mult: float | None = None,
+    voice_mult: float | None = None,
+    stacking: str | None = None,
+) -> tuple[bool, str]:
+    col = _col()
+    if col is None:
+        return False, "MongoDB is not connected."
+
+    mul = copy.deepcopy(_multipliers_cache)
+    if stacking is not None:
+        mul["role_stacking"] = stacking
+
+    roles = mul.setdefault("roles", {})
+    msg_parts = []
+
+    if role_id is not None:
+        key = str(role_id)
+        if action == "remove":
+            roles.pop(key, None)
+            msg_parts.append(f"Removed multiplier for <@&{role_id}>.")
+        else:
+            c_val = max(0.0, min(MAX_MULTIPLIER, float(chat_mult if chat_mult is not None else 1.0)))
+            v_val = max(0.0, min(MAX_MULTIPLIER, float(voice_mult if voice_mult is not None else 1.0)))
+            roles[key] = {"chat": c_val, "voice": v_val, "enabled": True}
+            msg_parts.append(f"Set <@&{role_id}> multiplier to **Chat {c_val:g}x** / **Voice {v_val:g}x**.")
+
+    if stacking is not None:
+        msg_parts.append(f"Role stacking policy set to **{stacking}**.")
+
+    if not msg_parts:
+        return False, "Provide a `role` or a `stacking` policy to update."
+
+    await col.replace_one({"_id": "multipliers"}, mul, upsert=True)
+    await reload_leveling_cache()
+    return True, " ".join(msg_parts)
+
+
+async def update_event_multiplier(
+    action: str,
+    name: str | None = None,
+    multiplier: float | None = None,
+    categories: str = "both",
+    start: str | None = None,
+    end: str | None = None,
+    recurrence: str = "none",
+    stacking: str | None = None,
+) -> tuple[bool, str]:
+    col = _col()
+    if col is None:
+        return False, "MongoDB is not connected."
+
+    mul = copy.deepcopy(_multipliers_cache)
+    events = mul.setdefault("events", [])
+
+    if stacking is not None:
+        mul["event_stacking"] = stacking
+
+    if action == "remove":
+        if not name:
+            return False, "Provide the event `name` to remove."
+        before = len(events)
+        mul["events"] = [e for e in events if e.get("name", "").lower() != name.strip().lower()]
+        if len(mul["events"]) == before:
+            return False, f"No event named `{name}` was found."
+        await col.replace_one({"_id": "multipliers"}, mul, upsert=True)
+        await reload_leveling_cache()
+        return True, f"Removed XP event **{name}**."
+
+    if action == "add":
+        if not name or multiplier is None or not start or not end:
+            return False, "Adding an event requires `name`, `multiplier`, `start`, and `end` (IST: `YYYY-MM-DD HH:MM`)."
+        s_dt = _parse_ist_dt(start)
+        e_dt = _parse_ist_dt(end)
+        if not s_dt or not e_dt or e_dt <= s_dt:
+            return False, "Invalid dates. Use `YYYY-MM-DD HH:MM` in IST, and make sure `end` is after `start`."
+
+        cats = ["chat", "voice"] if categories == "both" else [categories]
+        new_ev = {
+            "name": name.strip(),
+            "multiplier": max(0.1, min(MAX_MULTIPLIER, float(multiplier))),
+            "categories": cats,
+            "start": s_dt.strftime("%Y-%m-%d %H:%M"),
+            "end": e_dt.strftime("%Y-%m-%d %H:%M"),
+            "recurrence": recurrence,
+            "days": [s_dt.weekday()] if recurrence == "weekly" else [],
+            "enabled": True,
+        }
+        # Replace existing event with same name if present
+        mul["events"] = [e for e in events if e.get("name", "").lower() != new_ev["name"].lower()]
+        mul["events"].append(new_ev)
+        await col.replace_one({"_id": "multipliers"}, mul, upsert=True)
+        await reload_leveling_cache()
+        return True, f"Saved event **{new_ev['name']}** (**{new_ev['multiplier']:g}x** on {', '.join(cats)}, `{new_ev['start']}` → `{new_ev['end']}` IST, recurrence: `{recurrence}`)."
+
+    if stacking is not None:
+        await col.replace_one({"_id": "multipliers"}, mul, upsert=True)
+        await reload_leveling_cache()
+        return True, f"Event stacking policy set to **{stacking}**."
+
+    return False, "Nothing to update."
+
+
+def _describe_curve(c: dict) -> str:
+    t = c.get("type", "polynomial")
+    ml = c.get("max_level", 100)
+    if t == "linear":
+        return f"Linear (`{c.get('base', 100):g} + {c.get('step', 50):g}·L`, max {ml})"
+    if t == "exponential":
+        return f"Exponential (`{c.get('base', 100):g} × {c.get('rate', 1.25):g}^L`, max {ml})"
+    if t == "custom":
+        return f"Custom (`{c.get('formula', '')}`, max {ml})"
+    return f"Polynomial (`{c.get('a', 5):g}L² + {c.get('b', 50):g}L + {c.get('c', 100):g}`, max {ml})"
+
+
+async def build_config_embed() -> tuple[bool, discord.Embed | str]:
+    col = _col()
+    if col is None:
+        return False, "MongoDB is not connected."
+
+    await reload_leveling_cache()
+    chat = _config_cache.get("chat", DEFAULT_CONFIG["chat"])
+    voice = _config_cache.get("voice", DEFAULT_CONFIG["voice"])
+    mul = _multipliers_cache
+    now_ist = await get_ist_now()
+
+    embed = discord.Embed(title="⚙️ Leveling Configuration", color=discord.Color.teal())
+
+    chat_excl_ch = ", ".join(f"<#{cid}>" for cid in chat.get("excluded_channels", [])) or "None"
+    chat_excl_rl = ", ".join(f"<@&{rid}>" for rid in chat.get("excluded_roles", [])) or "None"
+    embed.add_field(
+        name=f"💬 Chat XP ({'ON' if chat.get('enabled', True) else 'OFF'})",
+        value=(
+            f"XP/msg: **{chat['min_xp']}–{chat['max_xp']}** • Cooldown: **{chat['cooldown_sec']}s**\n"
+            f"Min length: **{chat['min_length']}** • Duplicate guard: **{'ON' if chat.get('duplicate_guard', True) else 'OFF'}**\n"
+            f"Excluded channels: {chat_excl_ch}\n"
+            f"Excluded roles: {chat_excl_rl}"
+        ),
+        inline=False,
+    )
+
+    voice_excl_ch = ", ".join(f"<#{cid}>" for cid in voice.get("excluded_channels", [])) or "None"
+    voice_excl_rl = ", ".join(f"<@&{rid}>" for rid in voice.get("excluded_roles", [])) or "None"
+    embed.add_field(
+        name=f"🎙️ Voice XP ({'ON' if voice.get('enabled', True) else 'OFF'})",
+        value=(
+            f"Rate: **{voice['xp_per_interval']} XP** per **{voice['interval_sec']}s** (unmuted & undeafened)\n"
+            f"Excluded channels: {voice_excl_ch}\n"
+            f"Excluded roles: {voice_excl_rl}"
+        ),
+        inline=False,
+    )
+
+    embed.add_field(
+        name="📈 XP Curves",
+        value=(
+            f"**Total:** {_describe_curve(_curves_cache.get('total', DEFAULT_CURVES['total']))}\n"
+            f"**Chat:** {_describe_curve(_curves_cache.get('chat', DEFAULT_CURVES['chat']))}\n"
+            f"**Voice:** {_describe_curve(_curves_cache.get('voice', DEFAULT_CURVES['voice']))}"
+        ),
+        inline=False,
+    )
+
+    roles_map = mul.get("roles", {})
+    role_lines = [
+        f"<@&{rid}> — Chat `{v.get('chat', 1):g}x` / Voice `{v.get('voice', 1):g}x`"
+        for rid, v in roles_map.items()
+    ]
+    embed.add_field(
+        name=f"✨ Role Multipliers (stacking: {mul.get('role_stacking', 'highest')})",
+        value="\n".join(role_lines) if role_lines else "None",
+        inline=False,
+    )
+
+    event_lines = []
+    for ev in mul.get("events", []):
+        active = "🟢 ACTIVE" if _is_event_active(ev, now_ist) else "⚪ Scheduled"
+        event_lines.append(
+            f"{active} **{ev['name']}** — `{ev['multiplier']:g}x` ({', '.join(ev.get('categories', []))}) "
+            f"`{ev['start']}` → `{ev['end']}` IST ({ev.get('recurrence', 'none')})"
+        )
+    embed.add_field(
+        name=f"🎉 Event Multipliers (stacking: {mul.get('event_stacking', 'highest')})",
+        value="\n".join(event_lines) if event_lines else "None",
+        inline=False,
+    )
+
+    return True, embed
