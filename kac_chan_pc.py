@@ -15,7 +15,6 @@ from functions.auto_roles import (
     post_role_menu,
     register_role_views,
     remove_menu_role,
-    seed_roles_to_db,
     view_role_menu,
 )
 from functions.birthdays import (
@@ -72,7 +71,6 @@ async def on_ready():
         if db_ok:
             await ensure_birthday_sections()
             await ensure_persona_sections()
-            await seed_roles_to_db()
             await ensure_role_sections()
         await sync_ntp_time()
         start_birthday_loop(client)
