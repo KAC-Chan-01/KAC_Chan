@@ -851,6 +851,74 @@ async def toss(interaction: discord.Interaction):
     await interaction.response.send_message(result, delete_after=180)
 
 
+@client.tree.command(name="roles", description="View all bot commands grouped by feature (User & Admin)")
+async def roles_help(interaction: discord.Interaction):
+    embed = discord.Embed(
+        title="Roles",
+        description="All available KAC Chan commands grouped by feature.",
+        color=discord.Color.blurple(),
+    )
+
+    embed.add_field(
+        name="🎭 Auto Roles (Basic & Anniversary)",
+        value=(
+            "**User Commands**\n"
+            "*Use the posted role dropdowns & 🚫 reaction*\n"
+            "**Admin Commands**\n"
+            "`/basic_role_set`, `/basic_role_add`, `/basic_role_remove`, `/basic_role_view`, `/basic_role_post`\n"
+            "`/anniv_role_set`, `/anniv_role_add`, `/anniv_role_remove`, `/anniv_role_view`, `/anniv_role_post`"
+        ),
+        inline=False,
+    )
+
+    embed.add_field(
+        name="🎂 Birthdays",
+        value=(
+            "**User Commands**\n"
+            "`/birthday`, `/remove_birthday`, `/bday_calendar`\n"
+            "**Admin Commands**\n"
+            "`/bday_add`, `/bday_remove`, `/bday_list`, `/bday_set_channel`, `/bday_set_time`, `/bday_set_role`, `/bday_add_message`, `/bday_messages`, `/bday_remove_message`, `/bday_test`"
+        ),
+        inline=False,
+    )
+
+    embed.add_field(
+        name="📈 Leveling, XP & Role Rewards",
+        value=(
+            "**User Commands**\n"
+            "`/level`, `/leaderboard`\n"
+            "**Admin Commands**\n"
+            "`/xp_give`, `/xp_remove`, `/xp_reset`, `/xp_config`, `/xp_set_rates`, `/xp_set_curve`, `/xp_exclude`, `/xp_mult_role`, `/xp_mult_event`, `/xp_reward_set`, `/xp_reward_sync`"
+        ),
+        inline=False,
+    )
+
+    embed.add_field(
+        name="🖼️ Rank Cards (PNG)",
+        value=(
+            "**User Commands**\n"
+            "`/rank`, `/rankcard_set`, `/rankcard_bg`, `/rankcard_reset`\n"
+            "**Admin Commands**\n"
+            "*None*"
+        ),
+        inline=False,
+    )
+
+    embed.add_field(
+        name="🛠️ Utility & Admin Tools",
+        value=(
+            "**User Commands**\n"
+            "`/ping`, `/toss`, `/roles`\n"
+            "**Admin Commands**\n"
+            "`/hello`, `/getuser`, `/getuserpic`, `/say`"
+        ),
+        inline=False,
+    )
+
+    embed.set_footer(text="47 total commands • 12 User | 35 Admin")
+    await interaction.response.send_message(embed=embed, ephemeral=True)
+
+
 @client.tree.command(name="hello", description="Simple test command")
 @app_commands.guild_only()
 @app_commands.default_permissions(administrator=True)
