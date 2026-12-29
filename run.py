@@ -114,7 +114,10 @@ def kill_bot_processes(process: subprocess.Popen | None = None):
 
 def start_bot() -> subprocess.Popen:
     print(f"[START] Launching {TARGET_SCRIPT}...")
-    return subprocess.Popen([sys.executable, str(REPO_DIR / TARGET_SCRIPT)], cwd=REPO_DIR)
+    env = os.environ.copy()
+    if sys.platform != "win32":
+        env.setdefault("MALLOC_ARENA_MAX", "2")
+    return subprocess.Popen([sys.executable, str(REPO_DIR / TARGET_SCRIPT)], cwd=REPO_DIR, env=env)
 
 
 def main():

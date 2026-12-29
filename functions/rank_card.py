@@ -9,6 +9,7 @@ import re
 import time
 import unicodedata
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import discord
@@ -725,8 +726,15 @@ _bg_cache = _AssetCache(RANK_BG_CACHE_MAX_BYTES, RANK_CACHE_TTL_SECONDS)
 _asset_cache = _AssetCache(RANK_ASSET_CACHE_MAX_BYTES, RANK_CACHE_TTL_SECONDS)
 _inflight_downloads: dict[str, asyncio.Task[tuple[bytes | None, str | None]]] = {}
 _image_semaphore = asyncio.Semaphore(MAX_CONCURRENT_IMAGE_OPS)
+# Single dedicated worker prevents Linux glibc from creating a new malloc arena per thread pool worker
+_render_executor = ThreadPoolExecutor(max_workers=1, thread_name_prefix="rank-render")
 _bg_in_use: dict[str, int] = {}
 _bg_pending_delete: set[str] = set()
+
+
+async def _run_image_job(func, *args):
+    loop = asyncio.get_running_loop()
+    return await loop.run_in_executor(_render_executor, func, *args)
 
 
 def get_rank_cache_stats() -> dict:
@@ -830,7 +838,7 @@ async def _fetch_asset_cached(
         data, color = cached
         if extract_color and color is None:
             async with _image_semaphore:
-                color = await asyncio.to_thread(_extract_dominant_color, data)
+                color = await _run_image_job(_extract_dominant_color, data)
             _asset_cache.set(cache_key, data, color)
         return data, color
 
@@ -862,7 +870,7 @@ async def _fetch_asset_cached(
                     return None, None
             if extract_color and data:
                 async with _image_semaphore:
-                    color = await asyncio.to_thread(_extract_dominant_color, data)
+                    color = await _run_image_job(_extract_dominant_color, data)
             if data:
                 _asset_cache.set(cache_key, data, color)
             return data, color
@@ -1029,7 +1037,7 @@ async def save_card_background(user_id: int, attachment: discord.Attachment | No
     try:
         raw = await attachment.read()
         async with _image_semaphore:
-            compressed, dominant_color = await asyncio.to_thread(_compress_background_sync, raw)
+            compressed, dominant_color = await _run_image_job(_compress_background_sync, raw)
         raw = None  # Release original upload buffer immediately before writing to disk
         new_bg_file, bg_size, bg_hash = await asyncio.to_thread(_write_bg_file_sync, user_id, compressed)
         kb = bg_size / 1024
@@ -1137,48 +1145,56 @@ def _interpolate_gradient_alpha(t: float) -> float:
     return 1.0
 
 
-def _build_vertical_gradient(
-    width: int,
-    height: int,
+def _composite_vertical_gradient_inplace(
+    surface: Image.Image,
     top_rgb: tuple[int, int, int],
     bot_rgb: tuple[int, int, int],
     has_bg_image: bool,
-) -> Image.Image:
-    """Build vertical gradient overlay matching exact spec opacity stops when a background image is used."""
-    grad_1d = Image.new("RGBA", (1, height))
-    try:
-        px = grad_1d.load()
-        for y in range(height):
-            t = y / max(1, height - 1)
-            # Shift color smoothly from top primary colour to darker bottom colour
-            ct = max(0.0, min(1.0, (t - 0.35) / 0.65)) if has_bg_image else t
-            r = int(round(top_rgb[0] + (bot_rgb[0] - top_rgb[0]) * ct))
-            g = int(round(top_rgb[1] + (bot_rgb[1] - top_rgb[1]) * ct))
-            b = int(round(top_rgb[2] + (bot_rgb[2] - top_rgb[2]) * ct))
-            a = int(round(_interpolate_gradient_alpha(t) * 255)) if has_bg_image else 255
-            px[0, y] = (r, g, b, a)
-        return grad_1d.resize((width, height), Image.Resampling.NEAREST)
-    finally:
-        grad_1d.close()
+) -> None:
+    """Composite vertical gradient in small horizontal strips to avoid a full-canvas allocation."""
+    width, height = surface.size
+    strip_h = 128
+    for y0 in range(0, height, strip_h):
+        bh = min(strip_h, height - y0)
+        grad_1d = Image.new("RGBA", (1, bh))
+        strip = None
+        try:
+            px = grad_1d.load()
+            for dy in range(bh):
+                y = y0 + dy
+                t = y / max(1, height - 1)
+                ct = max(0.0, min(1.0, (t - 0.35) / 0.65)) if has_bg_image else t
+                r = int(round(top_rgb[0] + (bot_rgb[0] - top_rgb[0]) * ct))
+                g = int(round(top_rgb[1] + (bot_rgb[1] - top_rgb[1]) * ct))
+                b = int(round(top_rgb[2] + (bot_rgb[2] - top_rgb[2]) * ct))
+                a = int(round(_interpolate_gradient_alpha(t) * 255)) if has_bg_image else 255
+                px[0, dy] = (r, g, b, a)
+            strip = grad_1d.resize((width, bh), Image.Resampling.NEAREST)
+            surface.alpha_composite(strip, (0, y0))
+        finally:
+            if strip is not None:
+                strip.close()
+            grad_1d.close()
 
 
-def _apply_fine_grain(surface: Image.Image, opacity: float = 0.04) -> Image.Image:
-    """Apply subtle fine-grained matte noise texture to the card surface only."""
+def _apply_fine_grain_inplace(surface: Image.Image, opacity: float = 0.04) -> None:
+    """Apply subtle fine-grained matte noise by tiling a 512x512 tile in-place."""
     w, h = surface.size
+    tile_sz = 512
     noise_raw = None
     noise_l = None
-    noise = None
     alpha_mask = None
-    grain_rgba = None
+    tile = None
     try:
-        noise_raw = Image.effect_noise((max(1, w // 2), max(1, h // 2)), 48)
+        noise_raw = Image.effect_noise((tile_sz, tile_sz), 48)
         noise_l = noise_raw.convert("L")
-        noise = noise_l.resize((w, h), Image.Resampling.BILINEAR)
-        alpha_mask = Image.new("L", (w, h), int(round(255 * opacity)))
-        grain_rgba = Image.merge("RGBA", (noise, noise, noise, alpha_mask))
-        return Image.alpha_composite(surface, grain_rgba)
+        alpha_mask = Image.new("L", (tile_sz, tile_sz), int(round(255 * opacity)))
+        tile = Image.merge("RGBA", (noise_l, noise_l, noise_l, alpha_mask))
+        for y in range(0, h, tile_sz):
+            for x in range(0, w, tile_sz):
+                surface.alpha_composite(tile, (x, y))
     finally:
-        for img in (grain_rgba, alpha_mask, noise, noise_l, noise_raw):
+        for img in (tile, alpha_mask, noise_l, noise_raw):
             if img is not None:
                 img.close()
 
@@ -1379,7 +1395,7 @@ def _render_card_sync(
 
         card_surface = Image.new("RGBA", (bw, bh), (*bg_top_rgb, 255))
         body_mask = None
-        full_surface = None
+        mask_crop = None
         try:
             if has_bg:
                 bg_buf = io.BytesIO(bg_bytes)
@@ -1399,46 +1415,40 @@ def _render_card_sync(
                 finally:
                     bg_buf.close()
 
-            grad = _build_vertical_gradient(bw, bh, bg_top_rgb, bg_bot_rgb, has_bg_image=has_bg)
-            try:
-                next_surface = Image.alpha_composite(card_surface, grad)
-                card_surface.close()
-                card_surface = next_surface
-            finally:
-                grad.close()
+            _composite_vertical_gradient_inplace(card_surface, bg_top_rgb, bg_bot_rgb, has_bg_image=has_bg)
 
-            # Subtle localized darkening behind profile text when a custom background is present
+            # Subtle localized darkening behind profile text (blurred at 1/4 scale to save ~39 MB RAM)
             if has_bg:
-                scrim_raw = Image.new("RGBA", (bw, bh), (0, 0, 0, 0))
+                sw, sh = max(1, bw // 4), max(1, bh // 4)
+                scrim_small = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
+                blurred_small = None
                 text_scrim = None
                 try:
-                    scdraw = ImageDraw.Draw(scrim_raw)
+                    scdraw = ImageDraw.Draw(scrim_small)
                     scdraw.ellipse(
-                        (bw // 2 - 420 * s, 210 * s, bw // 2 + 420 * s, 530 * s),
+                        (sw // 2 - 105 * s, int(round(52.5 * s)), sw // 2 + 105 * s, int(round(132.5 * s))),
                         fill=(bg_bot_rgb[0], bg_bot_rgb[1], bg_bot_rgb[2], 105),
                     )
-                    text_scrim = scrim_raw.filter(ImageFilter.GaussianBlur(radius=60 * s))
-                    next_surface = Image.alpha_composite(card_surface, text_scrim)
-                    card_surface.close()
-                    card_surface = next_surface
+                    blurred_small = scrim_small.filter(ImageFilter.GaussianBlur(radius=15 * s))
+                    text_scrim = blurred_small.resize((bw, bh), Image.Resampling.BILINEAR)
+                    card_surface.alpha_composite(text_scrim)
                 finally:
                     if text_scrim is not None:
                         text_scrim.close()
-                    scrim_raw.close()
+                    if blurred_small is not None:
+                        blurred_small.close()
+                    scrim_small.close()
 
-            # Fine-grained matte noise texture ONLY on the card surface (never on text, icons, or avatar)
-            grained = _apply_fine_grain(card_surface, opacity=0.04)
-            card_surface.close()
-            card_surface = grained
+            # Fine-grained matte noise texture ONLY on the card surface (tiled 256x256 in-place)
+            _apply_fine_grain_inplace(card_surface, opacity=0.04)
 
-            # 2. Composite card surface through rounded body + concave transparent avatar cutout mask
+            # 2. Composite card surface directly using cropped body mask (avoids 25 MB full_surface copy)
             body_mask = _build_card_body_mask(cw, ch, s)
-            full_surface = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
-            full_surface.paste(card_surface, (bx0, by0))
-            canvas.paste(full_surface, (0, 0), body_mask)
+            mask_crop = body_mask.crop((bx0, by0, bx0 + bw, by0 + bh))
+            canvas.paste(card_surface, (bx0, by0), mask_crop)
         finally:
-            if full_surface is not None:
-                full_surface.close()
+            if mask_crop is not None:
+                mask_crop.close()
             if body_mask is not None:
                 body_mask.close()
             card_surface.close()
@@ -1667,7 +1677,7 @@ async def _load_custom_background(user_id: int, prefs: dict, db) -> tuple[bytes 
         if data:
             if not dominant_color:
                 async with _image_semaphore:
-                    dominant_color = await asyncio.to_thread(_extract_dominant_color, data)
+                    dominant_color = await _run_image_job(_extract_dominant_color, data)
                 if dominant_color:
                     await db[COLLECTION_NAME].update_one(
                         {"_id": _card_doc_id(user_id)},
@@ -1691,7 +1701,7 @@ async def _load_custom_background(user_id: int, prefs: dict, db) -> tuple[bytes 
     try:
         new_bg_file, bg_size, bg_hash = await asyncio.to_thread(_write_bg_file_sync, user_id, legacy_bytes)
         async with _image_semaphore:
-            dominant_color = await asyncio.to_thread(_extract_dominant_color, legacy_bytes)
+            dominant_color = await _run_image_job(_extract_dominant_color, legacy_bytes)
         await db[COLLECTION_NAME].update_one(
             {"_id": _card_doc_id(user_id)},
             {
@@ -1855,7 +1865,7 @@ async def generate_rank_card_file(
         display_name = getattr(member, "nick", None) or member.display_name or member.name
 
         async with _image_semaphore:
-            png_bytes = await asyncio.to_thread(
+            png_bytes = await _run_image_job(
                 _render_card_sync,
                 display_name,
                 member.name,
