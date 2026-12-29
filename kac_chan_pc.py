@@ -39,7 +39,6 @@ from functions.honeypot import (
     handle_honeypot_channel_delete,
     handle_honeypot_message,
     list_honeypot_channels,
-    set_honeypot_log_channel,
     start_honeypot_loop,
 )
 from functions.leveling import (
@@ -749,15 +748,6 @@ async def honeypot_list(interaction: discord.Interaction):
     await interaction.response.send_message(view=view, ephemeral=True)
 
 
-@honeypot_group.command(name="log", description="Set or clear the private admin log channel for honeypot events")
-@app_commands.describe(channel="Admin-only channel for honeypot moderation logs (leave empty to clear)")
-async def honeypot_log(interaction: discord.Interaction, channel: discord.TextChannel | None = None):
-    if not isinstance(interaction.user, discord.Member) or not interaction.user.guild_permissions.administrator:
-        return await _deny_admin(interaction)
-    ok, reply = await set_honeypot_log_channel(channel)
-    await interaction.response.send_message(view=v2_result(ok, reply), ephemeral=True)
-
-
 @honeypot_group.command(name="logs", description="View paginated text logs of all honeypot events")
 @app_commands.describe(page="Page number to start on (default: 1)")
 async def honeypot_logs(
@@ -851,10 +841,10 @@ async def help_cmd(interaction: discord.Interaction):
             (
                 "**🛡️ Honeypot**\n"
                 "Admin:\n"
-                f"{_row('/honeypot config', '/honeypot list', '/honeypot logs', '/honeypot log')}"
+                f"{_row('/honeypot config', '/honeypot list', '/honeypot logs')}"
             ),
         ]
-        footer = "38 total commands • 13 User | 25 Admin"
+        footer = "37 total commands • 13 User | 24 Admin"
     else:
         sections = [
             "**🎭 Auto Roles**\n*Use the posted role dropdown/buttons & remove button*",
