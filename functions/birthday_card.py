@@ -1,9 +1,6 @@
-import asyncio
 import colorsys
-import hashlib
 import io
 import os
-import time
 from pathlib import Path
 
 import discord
@@ -22,18 +19,12 @@ from functions.rank_card import (
     BODY_Y0,
     CARD_HEIGHT,
     CARD_WIDTH,
-    MAX_BG_UPLOAD_BYTES,
     MONTH_FULL,
-    RANK_BG_CACHE_MAX_BYTES,
-    RANK_CACHE_TTL_SECONDS,
     SS,
-    _AssetCache,
     _apply_fine_grain_inplace,
     _build_card_body_mask,
     _build_char_runs,
-    _compress_background_sync,
     _draw_centered_text_auto,
-    _extract_dominant_color,
     _fetch_asset_cached,
     _hex_to_rgb,
     _hex_to_rgba,
@@ -43,7 +34,6 @@ from functions.rank_card import (
     _load_font,
     _measure_runs,
     _normalize_display_text,
-    _normalize_hex,
     _resolve_palette,
     _run_image_job,
     get_card_prefs,
@@ -104,177 +94,8 @@ BDAY_TRANSPARENCY_STOPS = (
     (1.00, 0.00),
 )
 
-BDAY_COLLECTION_NAME = "birthday"
-BDAY_TEMPLATE_DIR = Path(__file__).resolve().parent.parent / "data" / "birthday_templates"
-_template_cache = _AssetCache(RANK_BG_CACHE_MAX_BYTES, RANK_CACHE_TTL_SECONDS)
 _heading_font_cache: dict[int, ImageFont.FreeTypeFont | ImageFont.ImageFont] = {}
 _wish_font_cache: dict[int, ImageFont.FreeTypeFont | ImageFont.ImageFont] = {}
-
-
-# ==============================================================================
-# SERVER BIRTHDAY TEMPLATE STORAGE (/bday img)
-# ==============================================================================
-
-def _template_doc_id(guild_id: int) -> str:
-    return f"template:{guild_id}"
-
-
-def _template_full_path(filename: str | None) -> Path | None:
-    if not filename or Path(filename).name != filename:
-        return None
-    return BDAY_TEMPLATE_DIR / filename
-
-
-def _write_template_file_sync(guild_id: int, data: bytes) -> tuple[str, int, str]:
-    """Persist processed birthday template JPEG atomically and return (filename, size, sha256_prefix)."""
-    digest = hashlib.sha256(data).hexdigest()[:16]
-    filename = f"guild_{guild_id}_{digest}.jpg"
-    BDAY_TEMPLATE_DIR.mkdir(parents=True, exist_ok=True)
-    target = BDAY_TEMPLATE_DIR / filename
-    tmp = BDAY_TEMPLATE_DIR / f".{filename}.{os.getpid()}.{time.monotonic_ns()}.tmp"
-    try:
-        with open(tmp, "wb") as f:
-            f.write(data)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, target)
-    except Exception:
-        try:
-            if tmp.exists():
-                tmp.unlink()
-        except OSError:
-            pass
-        raise
-    return filename, len(data), digest
-
-
-def _read_template_file_sync(filename: str) -> bytes | None:
-    path = _template_full_path(filename)
-    if path is None or not path.is_file():
-        return None
-    try:
-        with open(path, "rb") as f:
-            return f.read()
-    except OSError:
-        return None
-
-
-def _delete_template_file_safe(filename: str | None) -> None:
-    path = _template_full_path(filename)
-    if path is None:
-        return
-    try:
-        if path.exists():
-            path.unlink()
-    except OSError:
-        pass
-
-
-async def save_birthday_template(guild_id: int, attachment: discord.Attachment | None) -> tuple[bool, str]:
-    """Save or clear the server's custom Birthday Wish Card background image template."""
-    db = get_db()
-    if db is None:
-        return False, "MongoDB is not connected."
-
-    col = db[BDAY_COLLECTION_NAME]
-    doc = await col.find_one({"_id": _template_doc_id(guild_id)}) or {}
-    old_file = doc.get("template_file")
-
-    if attachment is None:
-        await col.delete_one({"_id": _template_doc_id(guild_id)})
-        _template_cache.delete_prefix(f"{guild_id}:")
-        await asyncio.to_thread(_delete_template_file_safe, old_file)
-        return True, (
-            "Removed the server's Birthday Wish Card background template. "
-            "Birthday cards will now use each member's Rank Card background or Discord profile banner."
-        )
-
-    if attachment.size > MAX_BG_UPLOAD_BYTES:
-        return False, "Image is too large. Please upload an image under **5 MB**."
-
-    ctype = (attachment.content_type or "").lower()
-    fname = attachment.filename.lower()
-    if not (ctype.startswith("image/") or fname.endswith((".png", ".jpg", ".jpeg", ".webp"))):
-        return False, "Please upload a valid PNG, JPG, or WebP image."
-
-    raw: bytes | None = None
-    compressed: bytes | None = None
-    new_file: str | None = None
-    db_saved = False
-    try:
-        raw = await attachment.read()
-        async with _image_semaphore:
-            compressed, dominant_color = await _run_image_job(_compress_background_sync, raw)
-        raw = None
-        new_file, file_size, file_hash = await asyncio.to_thread(_write_template_file_sync, guild_id, compressed)
-        kb = file_size / 1024
-
-        await col.update_one(
-            {"_id": _template_doc_id(guild_id)},
-            {
-                "$set": {
-                    "type": "birthday_template",
-                    "guild_id": guild_id,
-                    "template_file": new_file,
-                    "template_size": file_size,
-                    "template_hash": file_hash,
-                    "template_dominant_color": dominant_color,
-                }
-            },
-            upsert=True,
-        )
-        db_saved = True
-        _template_cache.delete_prefix(f"{guild_id}:")
-        _template_cache.set(f"{guild_id}:{new_file}", compressed, dominant_color)
-        if old_file and old_file != new_file:
-            await asyncio.to_thread(_delete_template_file_safe, old_file)
-        return True, (
-            f"Saved the server Birthday Wish Card background template (optimized to **{kb:.1f} KB**)! "
-            "Run `/bday test` to preview it."
-        )
-    except Exception as e:
-        if not db_saved and new_file and new_file != old_file:
-            await asyncio.to_thread(_delete_template_file_safe, new_file)
-        return False, f"Could not process that image: `{e}`"
-    finally:
-        raw = None
-        compressed = None
-
-
-async def load_birthday_template(guild_id: int | None, db) -> tuple[bytes | None, str | None]:
-    """Load the server's uploaded Birthday Wish Card template bytes and dominant hex colour."""
-    if guild_id is None or db is None:
-        return None, None
-
-    col = db[BDAY_COLLECTION_NAME]
-    doc = await col.find_one({"_id": _template_doc_id(guild_id)})
-    if not doc:
-        return None, None
-
-    filename = doc.get("template_file")
-    dominant_color = doc.get("template_dominant_color")
-    if not filename:
-        return None, None
-
-    cache_key = f"{guild_id}:{filename}"
-    cached = _template_cache.get(cache_key)
-    if cached is not None:
-        return cached[0], dominant_color or cached[1]
-
-    data = await asyncio.to_thread(_read_template_file_sync, filename)
-    if not data:
-        return None, None
-
-    if not dominant_color:
-        async with _image_semaphore:
-            dominant_color = await _run_image_job(_extract_dominant_color, data)
-        if dominant_color:
-            await col.update_one(
-                {"_id": _template_doc_id(guild_id)},
-                {"$set": {"template_dominant_color": dominant_color}},
-            )
-    _template_cache.set(cache_key, data, dominant_color)
-    return data, dominant_color
 
 
 # ==============================================================================
@@ -1031,10 +852,6 @@ async def generate_birthday_card_bytes(
 ) -> bytes:
     """Fetch user prefs & assets and render the Birthday Wish Card PNG bytes."""
     db = get_db()
-    resolved_guild_id = guild_id if guild_id is not None else (
-        member.guild.id if isinstance(member, discord.Member) and member.guild else None
-    )
-
     prefs = await get_card_prefs(member.id)
     need_auto_color = (prefs.get("theme", "auto") == "auto") and not prefs.get("bg_color")
 
@@ -1057,15 +874,12 @@ async def generate_birthday_card_bytes(
         )
 
         # 2. Background Image Priority:
-        #    a) Server Birthday Wish Card template uploaded via /bday img (if set)
-        #    b) User's custom Rank Card background
-        #    c) User's guild Discord profile banner
-        #    d) User's global Discord profile banner
-        #    e) Avatar-derived / accent colour gradient
+        #    a) User's custom Rank Card background
+        #    b) User's guild Discord profile banner
+        #    c) User's global Discord profile banner
+        #    d) Avatar-derived / accent colour gradient
         fetched_user = None
-        active_bg_bytes, bg_color_auto = await load_birthday_template(resolved_guild_id, db)
-
-        if not active_bg_bytes and db is not None:
+        if db is not None:
             active_bg_bytes, bg_color_auto, _ = await _load_custom_background(member.id, prefs, db)
 
         if not active_bg_bytes:

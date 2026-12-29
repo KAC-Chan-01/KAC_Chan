@@ -14,7 +14,6 @@ from functions.auto_roles import (
     register_role_views,
     send_role_post_preview,
 )
-from functions.birthday_card import save_birthday_template
 from functions.birthdays import (
     add_birthday_message,
     build_birthday_calendar,
@@ -361,15 +360,6 @@ async def birthday_set(interaction: discord.Interaction):
     else:
         await interaction.response.send_message(view=v2_error(result), ephemeral=True)
 
-
-@bday_admin_group.command(name="img", description="Upload or remove the server's Birthday Wish Card background image template")
-@app_commands.describe(image="PNG, JPG, or WebP background template (leave empty to remove and use member's Rank Card background)")
-async def birthday_img(interaction: discord.Interaction, image: discord.Attachment | None = None):
-    if not interaction.user.guild_permissions.administrator:
-        return await _deny_admin(interaction)
-    await interaction.response.defer(ephemeral=True)
-    ok, reply = await save_birthday_template(interaction.guild_id, image)
-    await interaction.followup.send(view=v2_result(ok, reply), ephemeral=True)
 
 
 @bday_admin_message_group.command(name="add", description="Add a personalised birthday wish to this server's pool")
@@ -810,7 +800,7 @@ async def help_cmd(interaction: discord.Interaction):
                 f"{_row('/birthday view', '/calendar')}\n"
                 f"{_row('/birthday modify', '/birthday remove')}\n"
                 "Admin:\n"
-                f"{_row('/bday set', '/bday img', '/bday test')}\n"
+                f"{_row('/bday set', '/bday test')}\n"
                 f"{_row('/bday message add', '/bday message edit')}\n"
                 f"{_row('/bday message list', '/bday message remove')}"
             ),
@@ -837,7 +827,7 @@ async def help_cmd(interaction: discord.Interaction):
                 f"{_row('/honeypot create', '/honeypot list', '/honeypot log')}"
             ),
         ]
-        footer = "38 total commands • 13 User | 25 Admin"
+        footer = "37 total commands • 13 User | 24 Admin"
     else:
         sections = [
             "**🎭 Auto Roles**\n*Use the posted role dropdown/buttons & remove button*",
