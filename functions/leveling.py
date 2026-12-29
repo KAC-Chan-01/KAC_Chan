@@ -56,9 +56,9 @@ DEFAULT_CONFIG = {
 
 DEFAULT_CURVES = {
     "_id": "curves",
-    "total": {"type": "polynomial", "a": 5.0, "b": 50.0, "c": 100.0, "max_level": 100},
-    "chat": {"type": "polynomial", "a": 5.0, "b": 50.0, "c": 100.0, "max_level": 100},
-    "voice": {"type": "polynomial", "a": 5.0, "b": 50.0, "c": 100.0, "max_level": 100},
+    "total": {"type": "polynomial", "a": 5.0, "b": 50.0, "c": 100.0, "max_level": None},
+    "chat": {"type": "polynomial", "a": 5.0, "b": 50.0, "c": 100.0, "max_level": None},
+    "voice": {"type": "polynomial", "a": 5.0, "b": 50.0, "c": 100.0, "max_level": None},
 }
 
 DEFAULT_MULTIPLIERS = {
@@ -266,43 +266,45 @@ def xp_needed_for_next_level(curve: dict, level: int) -> int:
     return min(MAX_XP_CAP, int(round(val)))
 
 
-def _get_cumulative_table(category: str) -> list[int]:
-    """Return cached cumulative XP thresholds where table[L] = total XP needed to reach level L."""
-    if category in _curve_table_cache:
-        return _curve_table_cache[category]
-
+def _get_cumulative_table(category: str, target_xp: int = 0) -> list[int]:
+    """Return cached cumulative XP thresholds growing dynamically past level 100 with no level cap."""
     curve = _curves_cache.get(category, DEFAULT_CURVES["total"])
-    max_level = max(1, min(1000, int(curve.get("max_level", 100))))
+    table = _curve_table_cache.get(category)
+    if table is None:
+        table = [0]
+        _curve_table_cache[category] = table
 
-    table = [0]
-    total = 0
-    for lvl in range(max_level):
+    # Grow table dynamically until it covers target_xp + 1 next level (or MAX_XP_CAP)
+    needed_xp = min(MAX_XP_CAP, max(0, target_xp))
+    while table[-1] <= needed_xp and table[-1] < MAX_XP_CAP:
+        lvl = len(table) - 1
         step = xp_needed_for_next_level(curve, lvl)
-        total = min(MAX_XP_CAP, total + step)
-        table.append(total)
-        if total >= MAX_XP_CAP:
-            break
+        table.append(min(MAX_XP_CAP, table[-1] + step))
 
-    _curve_table_cache[category] = table
+    # Pre-warm at least 100 levels once for fast lookups on typical servers
+    while len(table) <= 100 and table[-1] < MAX_XP_CAP:
+        lvl = len(table) - 1
+        step = xp_needed_for_next_level(curve, lvl)
+        table.append(min(MAX_XP_CAP, table[-1] + step))
+
     return table
 
 
 def level_for_xp(category: str, xp: int) -> int:
-    table = _get_cumulative_table(category)
     if xp <= 0:
         return 0
+    table = _get_cumulative_table(category, target_xp=xp)
     idx = bisect.bisect_right(table, xp) - 1
     return max(0, min(idx, len(table) - 1))
 
 
 def get_progress(category: str, xp: int) -> dict:
-    """Compute level, rank-bar progress, and XP needed for next level."""
+    """Compute level, rank-bar progress, and XP needed for next level (no level cap)."""
     xp = max(0, int(xp))
-    table = _get_cumulative_table(category)
+    table = _get_cumulative_table(category, target_xp=xp)
     lvl = level_for_xp(category, xp)
-    max_lvl = len(table) - 1
 
-    if lvl >= max_lvl:
+    if lvl >= len(table) - 1 and table[-1] >= MAX_XP_CAP:
         return {
             "level": lvl,
             "xp": xp,
@@ -2155,3 +2157,234 @@ async def build_config_view(
         owner_id=owner_id,
     )
     return True, panel
+
+
+# ==============================================================================
+# INTERACTIVE /xp modify PANEL (ADD / REMOVE / RESET)
+# ==============================================================================
+
+class XpAmountModal(discord.ui.Modal, title="Enter XP Amount"):
+    amount_input = discord.ui.TextInput(
+        label="XP Amount (1 to 10,000,000)",
+        placeholder="e.g. 250",
+        required=True,
+        max_length=10,
+    )
+
+    def __init__(self, parent_view: "XpModifyView"):
+        super().__init__()
+        self.parent_view = parent_view
+        if parent_view.amount is not None:
+            self.amount_input.default = str(parent_view.amount)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        raw = (self.amount_input.value or "").strip().replace(",", "")
+        if not raw.isdigit():
+            await interaction.response.send_message(
+                view=v2_card("❌ Please enter a valid positive whole number.", accent=discord.Color.red()),
+                ephemeral=True,
+            )
+            return
+        val = int(raw)
+        if val < 1 or val > 10_000_000:
+            await interaction.response.send_message(
+                view=v2_card("❌ Amount must be between **1** and **10,000,000**.", accent=discord.Color.red()),
+                ephemeral=True,
+            )
+            return
+        self.parent_view.amount = val
+        self.parent_view._render()
+        await interaction.response.edit_message(view=self.parent_view)
+
+
+class XpModifyView(OwnedLayoutView):
+    """Interactive Components V2 /xp modify panel (User -> Action -> Category/Amount -> Confirm/Exit)."""
+
+    def __init__(self, guild: discord.Guild, owner_id: int | None = None):
+        super().__init__(owner_id=owner_id, timeout=300)
+        self.guild = guild
+        self.target_member: discord.Member | None = None
+        self.action: str | None = None       # "add" | "remove" | "reset"
+        self.category: str | None = None     # "chat" | "voice" | "all"
+        self.amount: int | None = None
+        self._render()
+
+    def _is_ready(self) -> bool:
+        if self.target_member is None or self.action is None or self.category is None:
+            return False
+        if self.action in ("add", "remove") and self.amount is None:
+            return False
+        return True
+
+    def _render(self) -> None:
+        self.clear_items()
+        container = discord.ui.Container(accent_color=ACCENT_TEAL)
+        container.add_item(discord.ui.TextDisplay(f"### {EMOJI_CONFIG} Modify Member XP"))
+
+        member_txt = self.target_member.mention if self.target_member else "*Not selected*"
+        action_labels = {"add": "➕ Add XP", "remove": "➖ Remove XP", "reset": "🔄 Reset XP"}
+        action_txt = action_labels.get(self.action, "*Select a user first*" if not self.target_member else "*Not selected*")
+        cat_labels = {"chat": "Chat XP", "voice": "Voice XP", "all": "All (Chat + Voice)"}
+        cat_txt = cat_labels.get(self.category, "*Not selected*")
+
+        lines = [
+            f"**Member:** {member_txt}",
+            f"**Action:** {action_txt}",
+        ]
+        if self.action is not None:
+            lines.append(f"**Category:** {cat_txt}")
+        if self.action in ("add", "remove"):
+            amt_txt = f"**{self.amount:,} XP**" if self.amount is not None else "*Not entered*"
+            lines.append(f"**Amount:** {amt_txt}")
+
+        container.add_item(discord.ui.TextDisplay("\n".join(lines)))
+        container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
+
+        # 1. User Select (always at top)
+        user_defaults = (
+            [discord.SelectDefaultValue(id=self.target_member.id, type=discord.SelectDefaultValueType.user)]
+            if self.target_member is not None
+            else []
+        )
+        user_select = discord.ui.UserSelect(
+            placeholder="1. Select member to modify...",
+            min_values=1,
+            max_values=1,
+            default_values=user_defaults,
+        )
+
+        async def on_user(interaction: discord.Interaction) -> None:
+            picked = user_select.values[0]
+            if isinstance(picked, discord.Member):
+                self.target_member = picked
+            else:
+                self.target_member = self.guild.get_member(picked.id)
+            if self.target_member is None:
+                await interaction.response.send_message(
+                    view=v2_card("❌ That user is not in this server.", accent=discord.Color.red()),
+                    ephemeral=True,
+                )
+                return
+            self._render()
+            await interaction.response.edit_message(view=self)
+
+        user_select.callback = on_user
+        container.add_item(discord.ui.ActionRow(user_select))
+
+        # 2. Action Select (disabled until a user is selected)
+        action_select = discord.ui.Select(
+            placeholder="2. Select action (Add, Remove, or Reset)..." if self.target_member else "2. Select a member above first...",
+            disabled=(self.target_member is None),
+            options=[
+                discord.SelectOption(label="Add XP", value="add", emoji="➕", default=(self.action == "add")),
+                discord.SelectOption(label="Remove XP", value="remove", emoji="➖", default=(self.action == "remove")),
+                discord.SelectOption(label="Reset XP", value="reset", emoji="🔄", default=(self.action == "reset")),
+            ],
+        )
+
+        async def on_action(interaction: discord.Interaction) -> None:
+            new_action = action_select.values[0]
+            if new_action != self.action:
+                self.action = new_action
+                self.category = "all" if new_action == "reset" else "chat"
+                if new_action == "reset":
+                    self.amount = None
+            self._render()
+            await interaction.response.edit_message(view=self)
+
+        action_select.callback = on_action
+        container.add_item(discord.ui.ActionRow(action_select))
+
+        # 3. Category Select (only shown once action is chosen)
+        if self.action is not None:
+            if self.action == "reset":
+                cat_options = [
+                    discord.SelectOption(label="All (Chat + Voice)", value="all", default=(self.category == "all")),
+                    discord.SelectOption(label="Chat Only", value="chat", default=(self.category == "chat")),
+                    discord.SelectOption(label="Voice Only", value="voice", default=(self.category == "voice")),
+                ]
+            else:
+                cat_options = [
+                    discord.SelectOption(label="Chat XP", value="chat", default=(self.category == "chat")),
+                    discord.SelectOption(label="Voice XP", value="voice", default=(self.category == "voice")),
+                ]
+
+            cat_select = discord.ui.Select(
+                placeholder="3. Select XP category...",
+                options=cat_options,
+            )
+
+            async def on_cat(interaction: discord.Interaction) -> None:
+                self.category = cat_select.values[0]
+                self._render()
+                await interaction.response.edit_message(view=self)
+
+            cat_select.callback = on_cat
+            container.add_item(discord.ui.ActionRow(cat_select))
+
+        # 4. Amount button (only for Add / Remove)
+        if self.action in ("add", "remove"):
+            amt_label = f"Edit Amount ({self.amount:,} XP)" if self.amount is not None else "Enter Amount"
+            amt_btn = discord.ui.Button(label=amt_label, style=discord.ButtonStyle.primary, emoji="✏️")
+
+            async def on_amt(interaction: discord.Interaction) -> None:
+                await interaction.response.send_modal(XpAmountModal(self))
+
+            amt_btn.callback = on_amt
+            container.add_item(discord.ui.ActionRow(amt_btn))
+
+        # 5. Exit (Red) & Confirm (Green)
+        container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
+        exit_btn = discord.ui.Button(label="Exit", style=discord.ButtonStyle.danger)
+        confirm_btn = discord.ui.Button(
+            label="Confirm",
+            style=discord.ButtonStyle.success,
+            disabled=not self._is_ready(),
+        )
+
+        async def on_exit(interaction: discord.Interaction) -> None:
+            self.stop()
+            await interaction.response.edit_message(
+                view=v2_card("✖️ Closed XP modify panel without making changes.", accent=discord.Color.light_grey())
+            )
+
+        async def on_confirm(interaction: discord.Interaction) -> None:
+            if self._locked or not self._is_ready():
+                await interaction.response.defer()
+                return
+            self._locked = True
+            try:
+                assert self.target_member is not None and self.category is not None
+                if self.action == "add":
+                    assert self.amount is not None
+                    ok, reply = await admin_modify_xp(self.target_member, self.category, self.amount)
+                elif self.action == "remove":
+                    assert self.amount is not None
+                    ok, reply = await admin_modify_xp(self.target_member, self.category, -self.amount)
+                else:
+                    ok, reply = await admin_reset_xp(self.target_member, self.category)
+
+                self.stop()
+                accent = discord.Color.green() if ok else discord.Color.red()
+                icon = "✅" if ok else "❌"
+                await interaction.response.edit_message(
+                    view=v2_card(f"{icon} {reply}", title=f"### {EMOJI_CONFIG} XP Updated" if ok else None, accent=accent)
+                )
+            finally:
+                self._locked = False
+
+        exit_btn.callback = on_exit
+        confirm_btn.callback = on_confirm
+        container.add_item(discord.ui.ActionRow(exit_btn, confirm_btn))
+
+        self.add_item(container)
+
+
+async def build_xp_modify_panel(
+    guild: discord.Guild,
+    owner_id: int | None = None,
+) -> tuple[bool, discord.ui.LayoutView | str]:
+    """Build interactive Components V2 /xp modify panel."""
+    if _col() is None:
+        return False, "MongoDB is not connected."
+    return True, XpModifyView(guild=guild, owner_id=owner_id)
