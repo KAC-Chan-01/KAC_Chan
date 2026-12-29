@@ -436,7 +436,7 @@ def register_display_mode_commands(guild: discord.abc.Snowflake | None = None) -
         async def rank_cmd(interaction: discord.Interaction, user: discord.Member | None = None):
             await interaction.response.defer()
             target = user or interaction.user
-            ok, result = await generate_rank_card_file(target, "total")
+            ok, result = await generate_rank_card_file(target, "total", bot=interaction.client)
             if ok:
                 await interaction.followup.send(file=result)
             else:
@@ -490,7 +490,7 @@ def register_display_mode_commands(guild: discord.abc.Snowflake | None = None) -
         async def rank_cmd(interaction: discord.Interaction, user: discord.Member | None = None, view: str = "auto"):
             await interaction.response.defer()
             target = user or interaction.user
-            ok, result = await generate_rank_card_file(target, view)
+            ok, result = await generate_rank_card_file(target, view, bot=interaction.client)
             if ok:
                 await interaction.followup.send(file=result)
             else:

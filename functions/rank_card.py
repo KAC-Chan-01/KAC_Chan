@@ -133,7 +133,7 @@ THEMES = {
 }
 
 DEFAULT_CARD_PREFS = {
-    "theme": "deep_purple",
+    "theme": "auto",
     "accent_color": None,
     "bg_color": None,
     "bar_style": "rounded",
@@ -204,23 +204,104 @@ def _derive_palette_from_bg(bg_hex: str, custom_accent: str | None = None) -> di
     }
 
 
-def _resolve_palette(prefs: dict) -> dict:
-    theme_name = prefs.get("theme", "deep_purple")
+def _extract_dominant_color(img_bytes: bytes | None) -> str | None:
+    """Extract a representative dark-card-friendly dominant hex colour, ignoring transparent pixels."""
+    if not img_bytes:
+        return None
+    try:
+        with Image.open(io.BytesIO(img_bytes)) as img:
+            rgba = img.convert("RGBA").resize((64, 64), Image.Resampling.BILINEAR)
+            pixels = list(rgba.getdata())
+    except Exception:
+        return None
+
+    opaque = [(r, g, b) for r, g, b, a in pixels if a >= 128]
+    if not opaque:
+        return None
+
+    # Quantize opaque pixels into coarse RGB buckets to find representative clusters
+    buckets: dict[tuple[int, int, int], list[int]] = {}
+    for r, g, b in opaque:
+        key = (r >> 4, g >> 4, b >> 4)
+        entry = buckets.get(key)
+        if entry is None:
+            buckets[key] = [r, g, b, 1]
+        else:
+            entry[0] += r
+            entry[1] += g
+            entry[2] += b
+            entry[3] += 1
+
+    best_score = -1.0
+    best_hls: tuple[float, float, float] | None = None
+    fallback_hls: tuple[float, float, float] | None = None
+    max_count = 0
+
+    for sum_r, sum_g, sum_b, count in buckets.values():
+        avg_r = sum_r / count / 255.0
+        avg_g = sum_g / count / 255.0
+        avg_b = sum_b / count / 255.0
+        h, l, s = colorsys.rgb_to_hls(avg_r, avg_g, avg_b)
+        if count > max_count:
+            max_count = count
+            fallback_hls = (h, l, s)
+        # Prefer colourful, non-extreme pixels over pure black/white/gray noise
+        if 0.08 <= l <= 0.90:
+            score = count * (0.45 + 1.35 * s)
+            if score > best_score:
+                best_score = score
+                best_hls = (h, l, s)
+
+    chosen = best_hls or fallback_hls
+    if chosen is None:
+        return None
+
+    h, l, s = chosen
+    # Clamp brightness & saturation so the derived card stays dark and highly readable
+    target_l = max(0.16, min(0.24, l * 0.65 + 0.07))
+    target_s = max(0.38, min(0.68, s if s > 0.12 else 0.42))
+    rr, gg, bb = colorsys.hls_to_rgb(h, target_l, target_s)
+    return f"#{int(round(rr * 255)):02x}{int(round(gg * 255)):02x}{int(round(bb * 255)):02x}"
+
+
+def _resolve_palette(
+    prefs: dict,
+    active_bg_bytes: bytes | None = None,
+    avatar_bytes: bytes | None = None,
+) -> dict:
+    """Resolve card colour palette using priority: manual -> active bg -> avatar -> deep purple."""
+    theme_name = prefs.get("theme", "auto")
     bg_override = prefs.get("bg_color")
     accent_override = prefs.get("accent_color")
 
-    if theme_name == "custom" and bg_override:
+    # 1. Manually selected custom card colour or explicit preset theme
+    if bg_override:
         return _derive_palette_from_bg(bg_override, custom_accent=accent_override)
 
-    base = copy.deepcopy(THEMES.get(theme_name, THEMES["deep_purple"]))
-    if bg_override:
-        base = _derive_palette_from_bg(bg_override, custom_accent=accent_override)
-    elif accent_override:
+    if theme_name in THEMES:
+        base = copy.deepcopy(THEMES[theme_name])
+        if accent_override:
+            base["chat_accent"] = accent_override
+            base["panel_border"] = accent_override
+            base["secondary_text"] = accent_override
+        base["light"] = _is_light_color(base["bg"])
+        return base
+
+    # 2. Auto-extracted colour from active background image
+    extracted = _extract_dominant_color(active_bg_bytes)
+    # 3. Auto-extracted colour from user's avatar
+    if not extracted:
+        extracted = _extract_dominant_color(avatar_bytes)
+    # 4. Fallback to default Deep Purple
+    if extracted:
+        return _derive_palette_from_bg(extracted, custom_accent=accent_override)
+
+    base = copy.deepcopy(THEMES["deep_purple"])
+    if accent_override:
         base["chat_accent"] = accent_override
         base["panel_border"] = accent_override
         base["secondary_text"] = accent_override
-
-    base["light"] = _is_light_color(base["bg"])
+    base["light"] = False
     return base
 
 
@@ -915,17 +996,19 @@ def _render_card_sync(
     view: str,
     stats: dict,
     prefs: dict,
+    active_bg_bytes: bytes | None = None,
 ) -> bytes:
     s = SS
     cw, ch = CARD_WIDTH * s, CARD_HEIGHT * s
-    palette = _resolve_palette(prefs)
-    has_bg = bool(prefs.get("bg_jpeg"))
+    bg_bytes = active_bg_bytes if active_bg_bytes is not None else prefs.get("bg_jpeg")
+    palette = _resolve_palette(prefs, active_bg_bytes=bg_bytes, avatar_bytes=avatar_bytes)
+    has_bg = bool(bg_bytes)
     is_light = False if has_bg else bool(palette.get("light", False))
 
     bg_top_rgb = _hex_to_rgb(palette["bg"])
     bg_bot_rgb = _hex_to_rgb(palette["bottom_bg"])
     prim_rgb = (255, 255, 255) if has_bg else _hex_to_rgb(palette["primary_text"])
-    sec_rgb = _hex_to_rgb("#d5a5fa") if has_bg and prefs.get("theme") == "deep_purple" else _hex_to_rgb(palette["secondary_text"])
+    sec_rgb = _hex_to_rgb(palette["secondary_text"])
     chat_rgb = _hex_to_rgb(palette["chat_accent"])
     voice_rgb = _hex_to_rgb(palette["voice_accent"])
     border_rgb = _hex_to_rgb(palette["panel_border"])
@@ -937,7 +1020,7 @@ def _render_card_sync(
     card_surface = Image.new("RGBA", (bw, bh), (*bg_top_rgb, 255))
     if has_bg:
         try:
-            with Image.open(io.BytesIO(prefs["bg_jpeg"])) as bg_img:
+            with Image.open(io.BytesIO(bg_bytes)) as bg_img:
                 fitted_bg = ImageOps.fit(bg_img.convert("RGBA"), (bw, bh), method=Image.Resampling.LANCZOS)
                 card_surface.paste(fitted_bg, (0, 0))
         except Exception:
@@ -985,13 +1068,24 @@ def _render_card_sync(
         fallback_av = Image.new("RGBA", (av_d, av_d), (*bg_top_rgb, 255))
         canvas.paste(fallback_av, (av_x, av_y), av_mask)
 
-    # 4. Centered Profile Information (Nickname -> @username -> Birthday)
+    # 4. Centered Profile Information (Nickname -> @username -> optional Birthday)
+    show_bday = bool(prefs.get("show_birthday", True) and stats.get("birthday"))
+    if show_bday:
+        nick_yc = NICK_YC
+        user_yc = USER_YC
+    else:
+        # Vertically recenter Nickname + Username between avatar cutout bottom and stats panels
+        area_mid = (AVATAR_CY + CUTOUT_R + PANEL_Y0) / 2  # 495.5px
+        line_gap = USER_YC - NICK_YC  # 75px
+        nick_yc = int(round(area_mid - line_gap / 2))  # 458px
+        user_yc = nick_yc + line_gap  # 533px
+
     draw = ImageDraw.Draw(canvas)
     text_max_w = (BODY_W - 120) * s
-    _draw_centered_text_auto(draw, AVATAR_CX * s, NICK_YC * s, display_name, 60 * s, 36 * s, "bold", (*prim_rgb, 255), text_max_w)
-    _draw_centered_text_auto(draw, AVATAR_CX * s, USER_YC * s, f"@{username}", 32 * s, 22 * s, "semibold", (*sec_rgb, 255), text_max_w)
+    _draw_centered_text_auto(draw, AVATAR_CX * s, nick_yc * s, display_name, 60 * s, 36 * s, "bold", (*prim_rgb, 255), text_max_w)
+    _draw_centered_text_auto(draw, AVATAR_CX * s, user_yc * s, f"@{username}", 32 * s, 22 * s, "semibold", (*sec_rgb, 255), text_max_w)
 
-    if prefs.get("show_birthday", True) and stats.get("birthday"):
+    if show_bday:
         bday_font = _load_font(28 * s, weight="semibold")
         bday_text = f"Birthday  •  {stats['birthday']}"
         icon_s = 30 * s
@@ -1106,7 +1200,11 @@ def _render_card_sync(
 # PUBLIC ENTRYPOINT FOR /rank
 # ==============================================================================
 
-async def generate_rank_card_file(member: discord.Member, view: str = "all") -> tuple[bool, discord.File | str]:
+async def generate_rank_card_file(
+    member: discord.Member,
+    view: str = "all",
+    bot: discord.Client | None = None,
+) -> tuple[bool, discord.File | str]:
     """Fetch user stats + birthday + card prefs and render a 1400x1120 transparent PNG discord.File."""
     db = get_db()
     if db is None:
@@ -1154,6 +1252,27 @@ async def generate_rank_card_file(member: discord.Member, view: str = "all") -> 
     except Exception:
         pass
 
+    # Background Image Priority:
+    # 1. Custom uploaded background
+    # 2. Server-specific Discord profile banner
+    # 3. Global Discord profile banner
+    # 4. None (card colour gradient with fine grain)
+    active_bg_bytes: bytes | None = prefs.get("bg_jpeg") or None
+    if not active_bg_bytes:
+        guild_banner = getattr(member, "guild_banner", None)
+        if guild_banner is not None:
+            try:
+                active_bg_bytes = await guild_banner.replace(size=1024, format="png").read()
+            except Exception:
+                active_bg_bytes = None
+    if not active_bg_bytes and bot is not None:
+        try:
+            fetched_user = await bot.fetch_user(member.id)
+            if fetched_user.banner is not None:
+                active_bg_bytes = await fetched_user.banner.replace(size=1024, format="png").read()
+        except Exception:
+            active_bg_bytes = None
+
     display_mode = get_display_mode()
     if display_mode == "overall":
         effective_view = "total"
@@ -1174,6 +1293,7 @@ async def generate_rank_card_file(member: discord.Member, view: str = "all") -> 
         effective_view,
         stats,
         prefs,
+        active_bg_bytes,
     )
 
     return True, discord.File(io.BytesIO(png_bytes), filename=f"rank_{member.id}.png")
@@ -1184,7 +1304,8 @@ async def generate_rank_card_file(member: discord.Member, view: str = "all") -> 
 # ==============================================================================
 
 _THEME_LABELS = {
-    "deep_purple": "Deep Purple (Default)",
+    "auto": "Auto (From Banner / Avatar)",
+    "deep_purple": "Deep Purple",
     "midnight": "Midnight (Dark Navy)",
     "sakura": "Sakura (Anime Pink/Plum)",
     "paper": "Paper (Clean Light)",
@@ -1261,7 +1382,7 @@ class RankCardSetView(OwnedLayoutView):
 
     def _render(self) -> None:
         self.clear_items()
-        theme = self.draft.get("theme", "deep_purple")
+        theme = self.draft.get("theme", "auto")
         accent = self.draft.get("accent_color") or "Theme Default"
         bg = self.draft.get("bg_color") or "Theme Default"
         show_bday = bool(self.draft.get("show_birthday", True))
