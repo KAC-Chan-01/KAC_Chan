@@ -490,13 +490,15 @@ async def xp_reset(interaction: discord.Interaction, user: discord.Member, categ
     await interaction.response.send_message(view=v2_result(ok, reply), ephemeral=True)
 
 
-@xp_group.command(name="config", description="View current leveling rates, curves, exclusions, multipliers, and rewards")
+@xp_group.command(name="config", description="Open interactive leveling config panel (Display Mode, Chat XP, Voice XP)")
 async def xp_config(interaction: discord.Interaction):
     if not interaction.user.guild_permissions.administrator:
         return await _deny_admin(interaction)
-    ok, result = await build_config_view(interaction.guild)
+    ok, result = await build_config_view(interaction.guild, owner_id=interaction.user.id)
     if ok:
         await interaction.response.send_message(view=result, ephemeral=True)
+        if isinstance(result, OwnedLayoutView):
+            result.message = await interaction.original_response()
     else:
         await interaction.response.send_message(view=v2_error(result), ephemeral=True)
 
@@ -511,7 +513,7 @@ async def xp_config(interaction: discord.Interaction):
     duplicate_guard="Block repeated identical messages for 5 min",
     voice_enabled="Enable/disable Voice XP",
     voice_xp="XP awarded per voice interval",
-    voice_interval="Voice interval in seconds (min 15)",
+    voice_interval="Voice interval in seconds (0-60)",
 )
 async def xp_set_rates(
     interaction: discord.Interaction,

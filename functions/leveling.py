@@ -34,10 +34,11 @@ MAX_MULTIPLIER = 100.0
 
 DEFAULT_CONFIG = {
     "_id": "config",
+    "display_mode": "chat_voice",
     "chat": {
         "enabled": True,
-        "min_xp": 15,
-        "max_xp": 25,
+        "min_xp": 10,
+        "max_xp": 10,
         "cooldown_sec": 60,
         "min_length": 0,
         "duplicate_guard": True,
@@ -139,6 +140,8 @@ async def ensure_leveling_sections() -> bool:
         if existing is None:
             await col.insert_one(copy.deepcopy(doc))
             created.append(doc["_id"])
+        elif doc["_id"] == "config" and "display_mode" not in existing:
+            await col.update_one({"_id": "config"}, {"$set": {"display_mode": "chat_voice"}})
 
     # Indexes for fast /leaderboard sorting and /level rank counts
     await col.create_index([("type", 1), ("total_xp", -1)])
@@ -156,6 +159,12 @@ async def ensure_leveling_sections() -> bool:
 
 def _user_doc_id(user_id: int) -> str:
     return f"user:{user_id}"
+
+
+def get_display_mode() -> str:
+    """Return active XP display mode: 'chat_voice' (default) or 'overall'."""
+    mode = str(_config_cache.get("display_mode", "chat_voice")).strip().lower()
+    return "overall" if mode == "overall" else "chat_voice"
 
 
 # ==============================================================================
@@ -534,7 +543,8 @@ async def _flush_voice_user(user_id: int) -> None:
         return
 
     voice_cfg = _config_cache.get("voice", DEFAULT_CONFIG["voice"])
-    interval_ms = max(10_000, int(voice_cfg.get("interval_sec", 60)) * 1000)
+    raw_interval_sec = max(0, int(voice_cfg.get("interval_sec", 60)))
+    interval_ms = raw_interval_sec * 1000 if raw_interval_sec > 0 else VOICE_TICK_SECONDS * 1000
     xp_per_interval = max(1, int(voice_cfg.get("xp_per_interval", 10)))
 
     doc_id = _user_doc_id(user_id)
@@ -798,8 +808,8 @@ async def _get_rank(field: str, xp: int) -> int:
     return higher + 1
 
 
-async def build_level_view(member: discord.Member, view: str = "all") -> tuple[bool, discord.ui.LayoutView | str]:
-    """Build /level Components V2 LayoutView showing All (Total + Chat + Voice) or one category."""
+async def build_level_view(member: discord.Member, view: str = "auto") -> tuple[bool, discord.ui.LayoutView | str]:
+    """Build /level Components V2 LayoutView respecting the server's XP display_mode."""
     col = _col()
     if col is None:
         return False, "MongoDB is not connected right now."
@@ -818,6 +828,14 @@ async def build_level_view(member: discord.Member, view: str = "all") -> tuple[b
     t_prog = get_progress("total", total_xp)
     c_prog = get_progress("chat", chat_xp)
     v_prog = get_progress("voice", voice_xp)
+    display_mode = get_display_mode()
+
+    if view in ("auto", "all"):
+        effective_view = "overall" if display_mode == "overall" else "chat_voice"
+    elif view == "total" and display_mode != "overall":
+        effective_view = "chat_voice"
+    else:
+        effective_view = view
 
     def _fmt_block(prog: dict, rank: int, extra: str = "") -> str:
         bar = _progress_bar(prog["pct"])
@@ -834,15 +852,15 @@ async def build_level_view(member: discord.Member, view: str = "all") -> tuple[b
     layout = discord.ui.LayoutView(timeout=None)
     container = discord.ui.Container(accent_color=ACCENT_PRIMARY)
 
-    if view == "total":
+    if effective_view in ("total", "overall"):
         rank = await _get_rank("total_xp", total_xp)
         header_text = (
             f"### {EMOJI_LEVELING} {member.display_name}'s Level\n"
-            f"**🏆 Overall Level (Chat + Voice)**\n"
+            f"**🏆 Overall Level**\n"
             + _fmt_block(
                 t_prog,
                 rank,
-                f"💬 Chat: **{chat_xp:,} XP** (Lv.{c_prog['level']}) • 🎙️ Voice: **{voice_xp:,} XP** (Lv.{v_prog['level']})",
+                f"💬 Messages: **{total_msgs:,}** • 🎙️ Active Voice Time: **{_format_voice_time(voice_ms)}**",
             )
         )
         container.add_item(
@@ -851,7 +869,7 @@ async def build_level_view(member: discord.Member, view: str = "all") -> tuple[b
                 accessory=discord.ui.Thumbnail(media=member.display_avatar.url),
             )
         )
-    elif view == "chat":
+    elif effective_view == "chat":
         rank = await _get_rank("chat_xp", chat_xp)
         header_text = (
             f"### {EMOJI_LEVELING} {member.display_name}'s Level\n"
@@ -864,7 +882,7 @@ async def build_level_view(member: discord.Member, view: str = "all") -> tuple[b
                 accessory=discord.ui.Thumbnail(media=member.display_avatar.url),
             )
         )
-    elif view == "voice":
+    elif effective_view == "voice":
         rank = await _get_rank("voice_xp", voice_xp)
         header_text = (
             f"### {EMOJI_LEVELING} {member.display_name}'s Level\n"
@@ -877,24 +895,17 @@ async def build_level_view(member: discord.Member, view: str = "all") -> tuple[b
                 accessory=discord.ui.Thumbnail(media=member.display_avatar.url),
             )
         )
-    else:  # all
-        t_rank = await _get_rank("total_xp", total_xp)
+    else:
         c_rank = await _get_rank("chat_xp", chat_xp)
         v_rank = await _get_rank("voice_xp", voice_xp)
         container.add_item(
             discord.ui.Section(
                 discord.ui.TextDisplay(
                     f"### {EMOJI_LEVELING} {member.display_name}'s Level\n"
-                    f"**🏆 Overall (Total)**\n"
-                    + _fmt_block(t_prog, t_rank)
+                    f"**💬 Chat**\n"
+                    + _fmt_block(c_prog, c_rank, f"Messages: **{total_msgs:,}**")
                 ),
                 accessory=discord.ui.Thumbnail(media=member.display_avatar.url),
-            )
-        )
-        container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
-        container.add_item(
-            discord.ui.TextDisplay(
-                f"**💬 Chat**\n{_fmt_block(c_prog, c_rank, f'Messages: **{total_msgs:,}**')}"
             )
         )
         container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
@@ -1016,6 +1027,46 @@ class LeaderboardView(OwnedLayoutView):
             discord.ui.TextDisplay(f"-# Page {page}/{max_page} • {total_users} ranked member(s)")
         )
 
+        if get_display_mode() == "chat_voice":
+            chat_tab = discord.ui.Button(
+                label="💬 Chat",
+                style=discord.ButtonStyle.primary if self.category == "chat" else discord.ButtonStyle.secondary,
+            )
+            voice_tab = discord.ui.Button(
+                label="🎙️ Voice",
+                style=discord.ButtonStyle.primary if self.category == "voice" else discord.ButtonStyle.secondary,
+            )
+
+            async def _switch_cat(interaction: discord.Interaction, target_cat: str) -> None:
+                if self._locked or target_cat == self.category:
+                    await interaction.response.defer()
+                    return
+                self._locked = True
+                try:
+                    ok, result = await _fetch_leaderboard_page(self.guild, target_cat, 1, self.per_page)
+                    if not ok:
+                        await interaction.response.send_message(
+                            view=v2_card(f"❌ {result}", accent=discord.Color.red()),
+                            ephemeral=True,
+                        )
+                        return
+                    self.category = target_cat
+                    self.page_data = result
+                    self._render()
+                    await interaction.response.edit_message(view=self)
+                finally:
+                    self._locked = False
+
+            async def on_chat_tab(interaction: discord.Interaction) -> None:
+                await _switch_cat(interaction, "chat")
+
+            async def on_voice_tab(interaction: discord.Interaction) -> None:
+                await _switch_cat(interaction, "voice")
+
+            chat_tab.callback = on_chat_tab
+            voice_tab.callback = on_voice_tab
+            container.add_item(discord.ui.ActionRow(chat_tab, voice_tab))
+
         if max_page > 1:
             prev_btn = discord.ui.Button(
                 label="◀ Previous",
@@ -1070,18 +1121,24 @@ class LeaderboardView(OwnedLayoutView):
 
 async def build_leaderboard_view(
     guild: discord.Guild,
-    category: str = "total",
+    category: str = "auto",
     page: int = 1,
     per_page: int = 10,
     owner_id: int | None = None,
 ) -> tuple[bool, discord.ui.LayoutView | str]:
-    """Build paged Components V2 /leaderboard view sorted by total_xp, chat_xp, or voice_xp."""
-    ok, result = await _fetch_leaderboard_page(guild, category, page, per_page)
+    """Build paged Components V2 /leaderboard view respecting display_mode."""
+    display_mode = get_display_mode()
+    if category in ("auto", "total"):
+        effective_category = "total" if display_mode == "overall" else "chat"
+    else:
+        effective_category = category
+
+    ok, result = await _fetch_leaderboard_page(guild, effective_category, page, per_page)
     if not ok:
         return False, result
     if result["total_users"] == 0:
         return True, v2_card(result["body"], title=f"### {result['title']}", accent=ACCENT_GOLD)
-    return True, LeaderboardView(guild, category, per_page, result, owner_id=owner_id)
+    return True, LeaderboardView(guild, effective_category, per_page, result, owner_id=owner_id)
 
 
 # ==============================================================================
@@ -1186,7 +1243,7 @@ async def update_xp_rates(
     if voice_xp is not None:
         voice["xp_per_interval"] = max(1, voice_xp)
     if voice_interval is not None:
-        voice["interval_sec"] = max(15, voice_interval)
+        voice["interval_sec"] = max(0, min(60, voice_interval))
 
     await col.replace_one({"_id": "config"}, cfg, upsert=True)
     await reload_leveling_cache()
@@ -1624,90 +1681,477 @@ async def sync_all_rewards(guild: discord.Guild) -> tuple[bool, str]:
     return True, summary
 
 
-async def build_config_view(guild: discord.Guild | None = None) -> tuple[bool, discord.ui.LayoutView | str]:
+def _display_mode_label(mode: str) -> str:
+    return "Overall XP" if mode == "overall" else "Chat & Voice XP"
+
+
+def _voice_interval_label(sec: int) -> str:
+    if sec <= 0:
+        return f"0s (every {VOICE_TICK_SECONDS}s tick)"
+    return f"{sec}s"
+
+
+def _xp_rate_options(selected_val: int) -> list[discord.SelectOption]:
+    values = list(range(5, 101, 5))
+    if selected_val not in values:
+        values.append(selected_val)
+        values.sort()
+    return [
+        discord.SelectOption(label=f"{v} XP", value=str(v), default=(v == selected_val))
+        for v in values[:25]
+    ]
+
+
+def _cooldown_options(selected_val: int) -> list[discord.SelectOption]:
+    values = list(range(10, 61, 5))
+    if selected_val not in values:
+        values.append(selected_val)
+        values.sort()
+    return [
+        discord.SelectOption(label=f"{v} seconds", value=str(v), default=(v == selected_val))
+        for v in values[:25]
+    ]
+
+
+def _min_length_options(selected_val: int) -> list[discord.SelectOption]:
+    values = list(range(0, 11))
+    if selected_val not in values:
+        values.append(selected_val)
+        values.sort()
+    return [
+        discord.SelectOption(
+            label="0 characters (no minimum)" if v == 0 else f"{v} character{'s' if v != 1 else ''}",
+            value=str(v),
+            default=(v == selected_val),
+        )
+        for v in values[:25]
+    ]
+
+
+def _voice_interval_options(selected_val: int) -> list[discord.SelectOption]:
+    values = [0, 10, 15, 20, 25, 30, 35, 40, 45, 50, 55, 60]
+    if selected_val not in values:
+        values.append(selected_val)
+        values.sort()
+    return [
+        discord.SelectOption(
+            label=_voice_interval_label(v),
+            value=str(v),
+            default=(v == selected_val),
+        )
+        for v in values[:25]
+    ]
+
+
+class XpConfigView(OwnedLayoutView):
+    """Interactive Components V2 /xp config panel with Overview, Chat XP, and Voice XP tabs."""
+
+    def __init__(
+        self,
+        guild: discord.Guild | None,
+        config_doc: dict,
+        multipliers_doc: dict,
+        rewards_doc: dict,
+        now_ist: datetime,
+        owner_id: int | None = None,
+    ):
+        super().__init__(owner_id=owner_id, timeout=300)
+        self.guild = guild
+        self.draft = copy.deepcopy(config_doc)
+        self.draft.setdefault("display_mode", "chat_voice")
+        self.draft.setdefault("chat", copy.deepcopy(DEFAULT_CONFIG["chat"]))
+        self.draft.setdefault("voice", copy.deepcopy(DEFAULT_CONFIG["voice"]))
+        self.mul = multipliers_doc
+        self.rew = rewards_doc
+        self.now_ist = now_ist
+        self.tab = "overview"
+        self.dirty = False
+        self._render()
+
+    def _add_nav_row(self, container: discord.ui.Container) -> None:
+        overview_btn = discord.ui.Button(
+            label="Overview",
+            style=discord.ButtonStyle.primary if self.tab == "overview" else discord.ButtonStyle.secondary,
+        )
+        chat_btn = discord.ui.Button(
+            label="💬 Chat XP",
+            style=discord.ButtonStyle.primary if self.tab == "chat" else discord.ButtonStyle.secondary,
+        )
+        voice_btn = discord.ui.Button(
+            label="🎙️ Voice XP",
+            style=discord.ButtonStyle.primary if self.tab == "voice" else discord.ButtonStyle.secondary,
+        )
+
+        async def _switch(interaction: discord.Interaction, target: str) -> None:
+            if self._locked:
+                await interaction.response.defer()
+                return
+            self.tab = target
+            self._render()
+            await interaction.response.edit_message(view=self)
+
+        async def on_overview(interaction: discord.Interaction) -> None:
+            await _switch(interaction, "overview")
+
+        async def on_chat(interaction: discord.Interaction) -> None:
+            await _switch(interaction, "chat")
+
+        async def on_voice(interaction: discord.Interaction) -> None:
+            await _switch(interaction, "voice")
+
+        overview_btn.callback = on_overview
+        chat_btn.callback = on_chat
+        voice_btn.callback = on_voice
+        container.add_item(discord.ui.ActionRow(overview_btn, chat_btn, voice_btn))
+
+    def _add_footer_actions(self, container: discord.ui.Container) -> None:
+        exit_btn = discord.ui.Button(label="Exit", style=discord.ButtonStyle.danger)
+        save_btn = discord.ui.Button(label="Confirm & Save", style=discord.ButtonStyle.success)
+
+        async def on_exit(interaction: discord.Interaction) -> None:
+            self.stop()
+            await interaction.response.edit_message(
+                view=v2_card("✖️ Closed leveling config without saving changes.", accent=discord.Color.light_grey())
+            )
+
+        async def on_save(interaction: discord.Interaction) -> None:
+            if self._locked:
+                await interaction.response.defer()
+                return
+            self._locked = True
+            try:
+                col = _col()
+                if col is None:
+                    await interaction.response.send_message(
+                        view=v2_card("❌ MongoDB is not connected.", accent=discord.Color.red()),
+                        ephemeral=True,
+                    )
+                    return
+                self.draft["_id"] = "config"
+                await col.replace_one({"_id": "config"}, self.draft, upsert=True)
+                await reload_leveling_cache()
+                self.stop()
+                chat = self.draft["chat"]
+                voice = self.draft["voice"]
+                mode_lbl = _display_mode_label(self.draft.get("display_mode", "chat_voice"))
+                summary = (
+                    f"✅ **Saved leveling configuration!**\n"
+                    f"Display Mode: **{mode_lbl}**\n"
+                    f"Chat XP: **{chat['min_xp']} XP/msg** • Cooldown: **{chat['cooldown_sec']}s** • "
+                    f"Min Len: **{chat['min_length']}** • Dup Guard: **{'ON' if chat.get('duplicate_guard', True) else 'OFF'}**\n"
+                    f"Voice XP: **{voice['xp_per_interval']} XP** per **{_voice_interval_label(int(voice.get('interval_sec', 60)))}**"
+                )
+                await interaction.response.edit_message(
+                    view=v2_card(summary, title=f"### {EMOJI_CONFIG} Leveling Configuration Saved", accent=discord.Color.green())
+                )
+            finally:
+                self._locked = False
+
+        exit_btn.callback = on_exit
+        save_btn.callback = on_save
+        container.add_item(discord.ui.ActionRow(exit_btn, save_btn))
+
+    def _render(self) -> None:
+        self.clear_items()
+        chat = self.draft["chat"]
+        voice = self.draft["voice"]
+        mode = self.draft.get("display_mode", "chat_voice")
+
+        container = discord.ui.Container(accent_color=ACCENT_TEAL)
+        dirty_tag = " • *Unsaved changes*" if self.dirty else ""
+        container.add_item(discord.ui.TextDisplay(f"### {EMOJI_CONFIG} Leveling Configuration{dirty_tag}"))
+        self._add_nav_row(container)
+        container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
+
+        if self.tab == "overview":
+            chat_excl_ch = ", ".join(f"<#{cid}>" for cid in chat.get("excluded_channels", [])) or "None"
+            chat_excl_rl = ", ".join(f"<@&{rid}>" for rid in chat.get("excluded_roles", [])) or "None"
+            voice_excl_ch = ", ".join(f"<#{cid}>" for cid in voice.get("excluded_channels", [])) or "None"
+            voice_excl_rl = ", ".join(f"<@&{rid}>" for rid in voice.get("excluded_roles", [])) or "None"
+
+            container.add_item(
+                discord.ui.TextDisplay(
+                    f"**Display Mode:** **{_display_mode_label(mode)}**\n"
+                    f"-# Controls what `/level`, `/leaderboard`, and `/rank` show to members.\n\n"
+                    f"**💬 Chat XP ({'ON' if chat.get('enabled', True) else 'OFF'})**\n"
+                    f"XP/msg: **{chat['min_xp']}** • Cooldown: **{chat['cooldown_sec']}s** • "
+                    f"Min length: **{chat['min_length']}** • Dup guard: **{'ON' if chat.get('duplicate_guard', True) else 'OFF'}**\n"
+                    f"Excluded channels: {chat_excl_ch}\n"
+                    f"Excluded roles: {chat_excl_rl}\n\n"
+                    f"**🎙️ Voice XP ({'ON' if voice.get('enabled', True) else 'OFF'})**\n"
+                    f"Rate: **{voice['xp_per_interval']} XP** per **{_voice_interval_label(int(voice.get('interval_sec', 60)))}** (unmuted & undeafened)\n"
+                    f"Excluded channels: {voice_excl_ch}\n"
+                    f"Excluded roles: {voice_excl_rl}"
+                )
+            )
+
+            mode_select = discord.ui.Select(
+                placeholder="Select XP display mode for users...",
+                options=[
+                    discord.SelectOption(
+                        label="Chat & Voice XP (Default)",
+                        value="chat_voice",
+                        description="Show Chat and Voice XP separately; hide Overall XP",
+                        default=(mode == "chat_voice"),
+                    ),
+                    discord.SelectOption(
+                        label="Overall XP",
+                        value="overall",
+                        description="Show combined Overall XP across /level, /leaderboard & /rank",
+                        default=(mode == "overall"),
+                    ),
+                ],
+            )
+
+            async def on_mode(interaction: discord.Interaction) -> None:
+                self.draft["display_mode"] = mode_select.values[0]
+                self.dirty = True
+                self._render()
+                await interaction.response.edit_message(view=self)
+
+            mode_select.callback = on_mode
+            container.add_item(discord.ui.ActionRow(mode_select))
+            container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
+
+            container.add_item(
+                discord.ui.TextDisplay(
+                    f"**{EMOJI_LEVELING} XP Curves** *(fixed formula)*\n"
+                    f"**Overall:** {_describe_curve(_curves_cache.get('total', DEFAULT_CURVES['total']))}\n"
+                    f"**Chat:** {_describe_curve(_curves_cache.get('chat', DEFAULT_CURVES['chat']))}\n"
+                    f"**Voice:** {_describe_curve(_curves_cache.get('voice', DEFAULT_CURVES['voice']))}"
+                )
+            )
+            container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
+
+            roles_map = self.mul.get("roles", {})
+            role_lines = [
+                f"<@&{rid}> — Chat `{v.get('chat', 1):g}x` / Voice `{v.get('voice', 1):g}x`"
+                for rid, v in roles_map.items()
+            ]
+            event_lines = []
+            for ev in self.mul.get("events", []):
+                active = "🟢 ACTIVE" if _is_event_active(ev, self.now_ist) else "⚪ Scheduled"
+                event_lines.append(
+                    f"{active} **{ev['name']}** — `{ev['multiplier']:g}x` ({', '.join(ev.get('categories', []))}) "
+                    f"`{ev['start']}` → `{ev['end']}` IST ({ev.get('recurrence', 'none')})"
+                )
+            reward_lines = []
+            for entry in self.rew.get("roles", []):
+                rid = int(entry["role_id"])
+                warn = ""
+                if self.guild is not None:
+                    ok, _ = _is_role_manageable(self.guild, self.guild.get_role(rid))
+                    if not ok:
+                        warn = " ⚠️"
+                reward_lines.append(f"**{entry['category'].title()} Lv.{entry['level']}** → <@&{rid}>{warn}")
+
+            container.add_item(
+                discord.ui.TextDisplay(
+                    f"**✨ Role Multipliers (stacking: {self.mul.get('role_stacking', 'highest')})**\n"
+                    + ("\n".join(role_lines) if role_lines else "None")
+                    + f"\n\n**🎉 Event Multipliers (stacking: {self.mul.get('event_stacking', 'highest')})**\n"
+                    + ("\n".join(event_lines) if event_lines else "None")
+                    + f"\n\n**🎖️ Level Role Rewards ({'ON' if self.rew.get('enabled', True) else 'OFF'} • {self.rew.get('mode', 'stackable')})**\n"
+                    + ("\n".join(reward_lines) if reward_lines else "None")
+                )
+            )
+
+        elif self.tab == "chat":
+            cur_xp = int(chat.get("min_xp", 10))
+            cur_cd = int(chat.get("cooldown_sec", 60))
+            cur_len = int(chat.get("min_length", 0))
+            cur_dup = bool(chat.get("duplicate_guard", True))
+            cur_ch = [int(c) for c in chat.get("excluded_channels", [])][:25]
+            cur_rl = [int(r) for r in chat.get("excluded_roles", [])][:25]
+
+            container.add_item(
+                discord.ui.TextDisplay(
+                    f"**💬 Chat XP Settings**\n"
+                    f"XP/msg: **{cur_xp}** • Cooldown: **{cur_cd}s** • "
+                    f"Min length: **{cur_len}** • Dup guard: **{'ON' if cur_dup else 'OFF'}**\n"
+                    f"Excluded channels: {', '.join(f'<#{c}>' for c in cur_ch) or 'None'}\n"
+                    f"Excluded roles: {', '.join(f'<@&{r}>' for r in cur_rl) or 'None'}"
+                )
+            )
+
+            xp_select = discord.ui.Select(
+                placeholder="XP per message (default: 10)",
+                options=_xp_rate_options(cur_xp),
+            )
+            cd_select = discord.ui.Select(
+                placeholder="Spam cooldown in seconds (default: 60s)",
+                options=_cooldown_options(cur_cd),
+            )
+            len_select = discord.ui.Select(
+                placeholder="Minimum chat length (default: 0)",
+                options=_min_length_options(cur_len),
+            )
+            dup_select = discord.ui.Select(
+                placeholder="Duplicate guard (default: On)",
+                options=[
+                    discord.SelectOption(label="Duplicate Guard: ON", value="on", description="Block repeated identical messages for 5 min", default=cur_dup),
+                    discord.SelectOption(label="Duplicate Guard: OFF", value="off", description="Allow repeated identical messages", default=not cur_dup),
+                ],
+            )
+            excl_ch_select = discord.ui.ChannelSelect(
+                placeholder="Excluded text channels (clear to allow all)",
+                channel_types=[discord.ChannelType.text],
+                min_values=0,
+                max_values=25,
+                default_values=[discord.SelectDefaultValue(id=c, type=discord.SelectDefaultValueType.channel) for c in cur_ch],
+            )
+            excl_rl_select = discord.ui.RoleSelect(
+                placeholder="Excluded roles for chat XP (clear to allow all)",
+                min_values=0,
+                max_values=25,
+                default_values=[discord.SelectDefaultValue(id=r, type=discord.SelectDefaultValueType.role) for r in cur_rl],
+            )
+
+            async def on_chat_xp(interaction: discord.Interaction) -> None:
+                val = int(xp_select.values[0])
+                self.draft["chat"]["min_xp"] = val
+                self.draft["chat"]["max_xp"] = val
+                self.dirty = True
+                self._render()
+                await interaction.response.edit_message(view=self)
+
+            async def on_chat_cd(interaction: discord.Interaction) -> None:
+                self.draft["chat"]["cooldown_sec"] = int(cd_select.values[0])
+                self.dirty = True
+                self._render()
+                await interaction.response.edit_message(view=self)
+
+            async def on_chat_len(interaction: discord.Interaction) -> None:
+                self.draft["chat"]["min_length"] = int(len_select.values[0])
+                self.dirty = True
+                self._render()
+                await interaction.response.edit_message(view=self)
+
+            async def on_chat_dup(interaction: discord.Interaction) -> None:
+                self.draft["chat"]["duplicate_guard"] = (dup_select.values[0] == "on")
+                self.dirty = True
+                self._render()
+                await interaction.response.edit_message(view=self)
+
+            async def on_chat_ch(interaction: discord.Interaction) -> None:
+                self.draft["chat"]["excluded_channels"] = [ch.id for ch in excl_ch_select.values]
+                self.dirty = True
+                self._render()
+                await interaction.response.edit_message(view=self)
+
+            async def on_chat_rl(interaction: discord.Interaction) -> None:
+                self.draft["chat"]["excluded_roles"] = [rl.id for rl in excl_rl_select.values]
+                self.dirty = True
+                self._render()
+                await interaction.response.edit_message(view=self)
+
+            xp_select.callback = on_chat_xp
+            cd_select.callback = on_chat_cd
+            len_select.callback = on_chat_len
+            dup_select.callback = on_chat_dup
+            excl_ch_select.callback = on_chat_ch
+            excl_rl_select.callback = on_chat_rl
+
+            container.add_item(discord.ui.ActionRow(xp_select))
+            container.add_item(discord.ui.ActionRow(cd_select))
+            container.add_item(discord.ui.ActionRow(len_select))
+            container.add_item(discord.ui.ActionRow(dup_select))
+            container.add_item(discord.ui.ActionRow(excl_ch_select))
+            container.add_item(discord.ui.ActionRow(excl_rl_select))
+
+        else:  # voice
+            cur_vxp = int(voice.get("xp_per_interval", 10))
+            cur_vint = int(voice.get("interval_sec", 60))
+            cur_vch = [int(c) for c in voice.get("excluded_channels", [])][:25]
+            cur_vrl = [int(r) for r in voice.get("excluded_roles", [])][:25]
+
+            container.add_item(
+                discord.ui.TextDisplay(
+                    f"**🎙️ Voice XP Settings**\n"
+                    f"-# Users must be unmuted and undeafened to earn Voice XP.\n"
+                    f"Rate: **{cur_vxp} XP** per **{_voice_interval_label(cur_vint)}**\n"
+                    f"Excluded channels: {', '.join(f'<#{c}>' for c in cur_vch) or 'None'}\n"
+                    f"Excluded roles: {', '.join(f'<@&{r}>' for r in cur_vrl) or 'None'}"
+                )
+            )
+
+            vxp_select = discord.ui.Select(
+                placeholder="XP per interval (default: 10)",
+                options=_xp_rate_options(cur_vxp),
+            )
+            vint_select = discord.ui.Select(
+                placeholder="Minimum time interval (default: 60s)",
+                options=_voice_interval_options(cur_vint),
+            )
+            vexcl_ch_select = discord.ui.ChannelSelect(
+                placeholder="Excluded voice channels (clear to allow all)",
+                channel_types=[discord.ChannelType.voice],
+                min_values=0,
+                max_values=25,
+                default_values=[discord.SelectDefaultValue(id=c, type=discord.SelectDefaultValueType.channel) for c in cur_vch],
+            )
+            vexcl_rl_select = discord.ui.RoleSelect(
+                placeholder="Excluded roles for voice XP (clear to allow all)",
+                min_values=0,
+                max_values=25,
+                default_values=[discord.SelectDefaultValue(id=r, type=discord.SelectDefaultValueType.role) for r in cur_vrl],
+            )
+
+            async def on_voice_xp(interaction: discord.Interaction) -> None:
+                self.draft["voice"]["xp_per_interval"] = int(vxp_select.values[0])
+                self.dirty = True
+                self._render()
+                await interaction.response.edit_message(view=self)
+
+            async def on_voice_int(interaction: discord.Interaction) -> None:
+                self.draft["voice"]["interval_sec"] = int(vint_select.values[0])
+                self.dirty = True
+                self._render()
+                await interaction.response.edit_message(view=self)
+
+            async def on_voice_ch(interaction: discord.Interaction) -> None:
+                self.draft["voice"]["excluded_channels"] = [ch.id for ch in vexcl_ch_select.values]
+                self.dirty = True
+                self._render()
+                await interaction.response.edit_message(view=self)
+
+            async def on_voice_rl(interaction: discord.Interaction) -> None:
+                self.draft["voice"]["excluded_roles"] = [rl.id for rl in vexcl_rl_select.values]
+                self.dirty = True
+                self._render()
+                await interaction.response.edit_message(view=self)
+
+            vxp_select.callback = on_voice_xp
+            vint_select.callback = on_voice_int
+            vexcl_ch_select.callback = on_voice_ch
+            vexcl_rl_select.callback = on_voice_rl
+
+            container.add_item(discord.ui.ActionRow(vxp_select))
+            container.add_item(discord.ui.ActionRow(vint_select))
+            container.add_item(discord.ui.ActionRow(vexcl_ch_select))
+            container.add_item(discord.ui.ActionRow(vexcl_rl_select))
+
+        container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
+        self._add_footer_actions(container)
+        self.add_item(container)
+
+
+async def build_config_view(
+    guild: discord.Guild | None = None,
+    owner_id: int | None = None,
+) -> tuple[bool, discord.ui.LayoutView | str]:
     col = _col()
     if col is None:
         return False, "MongoDB is not connected."
 
     await reload_leveling_cache()
-    chat = _config_cache.get("chat", DEFAULT_CONFIG["chat"])
-    voice = _config_cache.get("voice", DEFAULT_CONFIG["voice"])
-    mul = _multipliers_cache
-    rew = _rewards_cache
     now_ist = await get_ist_now()
-
-    layout = discord.ui.LayoutView(timeout=None)
-    container = discord.ui.Container(accent_color=ACCENT_TEAL)
-    container.add_item(discord.ui.TextDisplay(f"### {EMOJI_CONFIG} Leveling Configuration"))
-    container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
-
-    chat_excl_ch = ", ".join(f"<#{cid}>" for cid in chat.get("excluded_channels", [])) or "None"
-    chat_excl_rl = ", ".join(f"<@&{rid}>" for rid in chat.get("excluded_roles", [])) or "None"
-    voice_excl_ch = ", ".join(f"<#{cid}>" for cid in voice.get("excluded_channels", [])) or "None"
-    voice_excl_rl = ", ".join(f"<@&{rid}>" for rid in voice.get("excluded_roles", [])) or "None"
-
-    container.add_item(
-        discord.ui.TextDisplay(
-            f"**💬 Chat XP ({'ON' if chat.get('enabled', True) else 'OFF'})**\n"
-            f"XP/msg: **{chat['min_xp']}–{chat['max_xp']}** • Cooldown: **{chat['cooldown_sec']}s**\n"
-            f"Min length: **{chat['min_length']}** • Duplicate guard: **{'ON' if chat.get('duplicate_guard', True) else 'OFF'}**\n"
-            f"Excluded channels: {chat_excl_ch}\n"
-            f"Excluded roles: {chat_excl_rl}\n\n"
-            f"**🎙️ Voice XP ({'ON' if voice.get('enabled', True) else 'OFF'})**\n"
-            f"Rate: **{voice['xp_per_interval']} XP** per **{voice['interval_sec']}s** (unmuted & undeafened)\n"
-            f"Excluded channels: {voice_excl_ch}\n"
-            f"Excluded roles: {voice_excl_rl}"
-        )
+    panel = XpConfigView(
+        guild=guild,
+        config_doc=_config_cache,
+        multipliers_doc=_multipliers_cache,
+        rewards_doc=_rewards_cache,
+        now_ist=now_ist,
+        owner_id=owner_id,
     )
-    container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
-
-    container.add_item(
-        discord.ui.TextDisplay(
-            f"**{EMOJI_LEVELING} XP Curves**\n"
-            f"**Total:** {_describe_curve(_curves_cache.get('total', DEFAULT_CURVES['total']))}\n"
-            f"**Chat:** {_describe_curve(_curves_cache.get('chat', DEFAULT_CURVES['chat']))}\n"
-            f"**Voice:** {_describe_curve(_curves_cache.get('voice', DEFAULT_CURVES['voice']))}"
-        )
-    )
-    container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
-
-    roles_map = mul.get("roles", {})
-    role_lines = [
-        f"<@&{rid}> — Chat `{v.get('chat', 1):g}x` / Voice `{v.get('voice', 1):g}x`"
-        for rid, v in roles_map.items()
-    ]
-    event_lines = []
-    for ev in mul.get("events", []):
-        active = "🟢 ACTIVE" if _is_event_active(ev, now_ist) else "⚪ Scheduled"
-        event_lines.append(
-            f"{active} **{ev['name']}** — `{ev['multiplier']:g}x` ({', '.join(ev.get('categories', []))}) "
-            f"`{ev['start']}` → `{ev['end']}` IST ({ev.get('recurrence', 'none')})"
-        )
-    container.add_item(
-        discord.ui.TextDisplay(
-            f"**✨ Role Multipliers (stacking: {mul.get('role_stacking', 'highest')})**\n"
-            + ("\n".join(role_lines) if role_lines else "None")
-            + f"\n\n**🎉 Event Multipliers (stacking: {mul.get('event_stacking', 'highest')})**\n"
-            + ("\n".join(event_lines) if event_lines else "None")
-        )
-    )
-    container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
-
-    reward_lines = []
-    for entry in rew.get("roles", []):
-        rid = int(entry["role_id"])
-        warn = ""
-        if guild is not None:
-            ok, _ = _is_role_manageable(guild, guild.get_role(rid))
-            if not ok:
-                warn = " ⚠️"
-        reward_lines.append(f"**{entry['category'].title()} Lv.{entry['level']}** → <@&{rid}>{warn}")
-    container.add_item(
-        discord.ui.TextDisplay(
-            f"**🎖️ Level Role Rewards ({'ON' if rew.get('enabled', True) else 'OFF'} • {rew.get('mode', 'stackable')})**\n"
-            + ("\n".join(reward_lines) if reward_lines else "None")
-        )
-    )
-
-    layout.add_item(container)
-    return True, layout
+    return True, panel

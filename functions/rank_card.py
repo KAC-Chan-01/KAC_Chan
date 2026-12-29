@@ -16,6 +16,7 @@ from functions.leveling import (
     _get_rank,
     _user_doc_id,
     _voice_pending,
+    get_display_mode,
     get_progress,
 )
 
@@ -422,51 +423,40 @@ def _render_card_sync(
     bar_style = prefs.get("bar_style", "rounded")
 
     # Header: Display Name + @username + Primary Rank/Level
-    primary_key = "total" if view in ("all", "total") else view
-    primary = stats[primary_key]
-    rank_text = f"#{primary['rank']}   LV.{primary['level']}"
-    rank_w = int(draw.textlength(rank_text, font=f_rank))
+    if view == "chat_voice":
+        name_clean = _truncate_text(draw, display_name, f_name, cw - 10)
+        draw.text((cx0, 38), name_clean, font=f_name, fill=text_rgb)
+        draw.text((cx0, 74), f"@{username}", font=f_tag, fill=muted_rgb)
 
-    name_clean = _truncate_text(draw, display_name, f_name, max(120, cw - rank_w - 20))
-    draw.text((cx0, 38), name_clean, font=f_name, fill=text_rgb)
-    draw.text((cx0, 74), f"@{username}", font=f_tag, fill=muted_rgb)
-    draw.text((cx1 - rank_w, 42), rank_text, font=f_rank, fill=accent_rgb)
-
-    if view == "all":
-        # Main Overall bar
-        t = stats["total"]
-        t_xp_str = "MAX LEVEL" if t["at_max"] else f"{t['xp_into_level']:,} / {t['xp_for_next']:,} XP  ({t['pct']:.0f}%)"
-        draw.text((cx0, 108), "OVERALL (CHAT + VOICE)", font=f_label, fill=text_rgb)
-        tx_w = int(draw.textlength(t_xp_str, font=f_small))
-        draw.text((cx1 - tx_w, 110), t_xp_str, font=f_small, fill=muted_rgb)
-        _draw_progress_bar(canvas, (cx0, 136, cx1, 158), t["pct"], track_rgb, accent_rgb, bar_style)
-
-        # Two side-by-side mini bars: Chat & Voice
-        gap = 24
-        half_w = (cw - gap) // 2
         c = stats["chat"]
+        c_str = "MAX LEVEL" if c["at_max"] else f"{c['xp_into_level']:,} / {c['xp_for_next']:,} XP  ({c['pct']:.0f}%)"
+        draw.text((cx0, 112), f"CHAT  Lv.{c['level']}  (#{c['rank']})", font=f_label, fill=text_rgb)
+        draw.text((cx1 - int(draw.textlength(c_str, font=f_small)), 114), c_str, font=f_small, fill=muted_rgb)
+        _draw_progress_bar(canvas, (cx0, 140, cx1, 162), c["pct"], track_rgb, accent_rgb, bar_style)
+
         v = stats["voice"]
+        v_str = "MAX LEVEL" if v["at_max"] else f"{v['xp_into_level']:,} / {v['xp_for_next']:,} XP  ({v['pct']:.0f}%)"
+        draw.text((cx0, 182), f"VOICE  Lv.{v['level']}  (#{v['rank']})", font=f_label, fill=text_rgb)
+        draw.text((cx1 - int(draw.textlength(v_str, font=f_small)), 184), v_str, font=f_small, fill=muted_rgb)
+        _draw_progress_bar(canvas, (cx0, 210, cx1, 232), v["pct"], track_rgb, accent_rgb, bar_style)
 
-        # Chat block (left)
-        draw.text((cx0, 178), f"CHAT  Lv.{c['level']}  (#{c['rank']})", font=f_label, fill=text_rgb)
-        c_sub = f"{c['xp']:,} XP"
-        draw.text((cx0 + half_w - int(draw.textlength(c_sub, font=f_small)), 180), c_sub, font=f_small, fill=muted_rgb)
-        _draw_progress_bar(canvas, (cx0, 206, cx0 + half_w, 224), c["pct"], track_rgb, accent_rgb, bar_style)
-
-        # Voice block (right)
-        vx0 = cx0 + half_w + gap
-        draw.text((vx0, 178), f"VOICE  Lv.{v['level']}  (#{v['rank']})", font=f_label, fill=text_rgb)
-        v_sub = f"{v['xp']:,} XP"
-        draw.text((cx1 - int(draw.textlength(v_sub, font=f_small)), 180), v_sub, font=f_small, fill=muted_rgb)
-        _draw_progress_bar(canvas, (vx0, 206, cx1, 224), v["pct"], track_rgb, accent_rgb, bar_style)
-
-        pills_y = 258
+        pills_y = 262
     else:
+        primary_key = "total" if view in ("all", "total") else view
+        primary = stats[primary_key]
+        rank_text = f"#{primary['rank']}   LV.{primary['level']}"
+        rank_w = int(draw.textlength(rank_text, font=f_rank))
+
+        name_clean = _truncate_text(draw, display_name, f_name, max(120, cw - rank_w - 20))
+        draw.text((cx0, 38), name_clean, font=f_name, fill=text_rgb)
+        draw.text((cx0, 74), f"@{username}", font=f_tag, fill=muted_rgb)
+        draw.text((cx1 - rank_w, 42), rank_text, font=f_rank, fill=accent_rgb)
+
         # Single-track compact view
         label_map = {"total": "OVERALL XP", "chat": "CHAT XP", "voice": "VOICE XP"}
-        p = stats[view]
+        p = stats[primary_key]
         xp_str = f"Total: {p['xp']:,} XP (MAX)" if p["at_max"] else f"{p['xp_into_level']:,} / {p['xp_for_next']:,} XP  •  Total {p['xp']:,}"
-        draw.text((cx0, 118), label_map[view], font=f_label, fill=text_rgb)
+        draw.text((cx0, 118), label_map[primary_key], font=f_label, fill=text_rgb)
         draw.text((cx1 - int(draw.textlength(xp_str, font=f_small)), 120), xp_str, font=f_small, fill=muted_rgb)
         _draw_progress_bar(canvas, (cx0, 148, cx1, 174), p["pct"], track_rgb, accent_rgb, bar_style)
         pills_y = 200
@@ -562,12 +552,20 @@ async def generate_rank_card_file(member: discord.Member, view: str = "all") -> 
     except Exception:
         pass
 
+    display_mode = get_display_mode()
+    if view in ("auto", "all"):
+        effective_view = "total" if display_mode == "overall" else "chat_voice"
+    elif view == "total" and display_mode != "overall":
+        effective_view = "chat_voice"
+    else:
+        effective_view = view
+
     png_bytes = await asyncio.to_thread(
         _render_card_sync,
         member.display_name,
         member.name,
         avatar_bytes,
-        view,
+        effective_view,
         stats,
         prefs,
     )
