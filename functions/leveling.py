@@ -946,11 +946,43 @@ _LEADERBOARD_FIELDS = {
 }
 
 
+_user_name_cache: dict[int, str] = {}
+
+
+async def _resolve_leaderboard_name(
+    guild: discord.Guild,
+    uid: int,
+    bot: discord.Client | None = None,
+) -> str:
+    """Use silent <@uid> for current members; fall back to cached/fetched Discord name if they left."""
+    if guild.get_member(uid) is not None:
+        return f"<@{uid}>"
+
+    cached = _user_name_cache.get(uid)
+    if cached:
+        return cached
+
+    if bot is not None:
+        user = bot.get_user(uid)
+        if user is None:
+            try:
+                user = await bot.fetch_user(uid)
+            except (discord.NotFound, discord.HTTPException):
+                user = None
+        if user is not None:
+            resolved = discord.utils.escape_markdown(user.display_name or user.name)
+            _user_name_cache[uid] = resolved
+            return resolved
+
+    return f"User {uid}"
+
+
 async def _fetch_leaderboard_page(
     guild: discord.Guild,
     category: str,
     page: int,
     per_page: int,
+    bot: discord.Client | None = None,
 ) -> tuple[bool, dict | str]:
     col = _col()
     if col is None:
@@ -978,8 +1010,7 @@ async def _fetch_leaderboard_page(
     lines = []
     for idx, doc in enumerate(rows, start=skip + 1):
         uid = int(doc["user_id"])
-        member = guild.get_member(uid)
-        name = f"<@{uid}>"
+        name = await _resolve_leaderboard_name(guild, uid, bot=bot)
         xp_val = int(doc.get(xp_field, 0))
         lvl_val = int(doc.get(lvl_field, level_for_xp(category, xp_val)))
         prefix = medals.get(idx, f"**#{idx}**")
@@ -1004,12 +1035,14 @@ class LeaderboardView(OwnedLayoutView):
         per_page: int,
         page_data: dict,
         owner_id: int | None = None,
+        bot: discord.Client | None = None,
     ):
         super().__init__(owner_id=owner_id, timeout=180)
         self.guild = guild
         self.category = category
         self.per_page = per_page
         self.page_data = page_data
+        self.bot = bot
         self._render()
 
     def _render(self) -> None:
@@ -1038,7 +1071,9 @@ class LeaderboardView(OwnedLayoutView):
                     return
                 self._locked = True
                 try:
-                    ok, result = await _fetch_leaderboard_page(self.guild, target_cat, 1, self.per_page)
+                    ok, result = await _fetch_leaderboard_page(
+                        self.guild, target_cat, 1, self.per_page, bot=self.bot
+                    )
                     if not ok:
                         await interaction.response.send_message(
                             view=v2_card(f"❌ {result}", accent=discord.Color.red()),
@@ -1094,7 +1129,7 @@ class LeaderboardView(OwnedLayoutView):
                 try:
                     target_page = self.page_data["page"] + delta
                     ok, result = await _fetch_leaderboard_page(
-                        self.guild, self.category, target_page, self.per_page
+                        self.guild, self.category, target_page, self.per_page, bot=self.bot
                     )
                     if not ok:
                         await interaction.response.send_message(
@@ -1127,6 +1162,7 @@ async def build_leaderboard_view(
     page: int | None = 1,
     per_page: int = 15,
     owner_id: int | None = None,
+    bot: discord.Client | None = None,
 ) -> tuple[bool, discord.ui.LayoutView | str]:
     """Build paged Components V2 /leaderboard view respecting display_mode."""
     display_mode = get_display_mode()
@@ -1136,12 +1172,12 @@ async def build_leaderboard_view(
         effective_category = category
 
     target_page = 1 if page is None else page
-    ok, result = await _fetch_leaderboard_page(guild, effective_category, target_page, per_page)
+    ok, result = await _fetch_leaderboard_page(guild, effective_category, target_page, per_page, bot=bot)
     if not ok:
         return False, result
     if result["total_users"] == 0 and display_mode != "chat_voice":
         return True, v2_card(result["body"], title=f"### {result['title']}", accent=ACCENT_GOLD)
-    return True, LeaderboardView(guild, effective_category, per_page, result, owner_id=owner_id)
+    return True, LeaderboardView(guild, effective_category, per_page, result, owner_id=owner_id, bot=bot)
 
 
 # ==============================================================================

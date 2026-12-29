@@ -420,6 +420,7 @@ def register_display_mode_commands(guild: discord.abc.Snowflake | None = None) -
                 page=1 if page is None else page,
                 per_page=15,
                 owner_id=interaction.user.id,
+                bot=interaction.client,
             )
             if ok:
                 await interaction.response.send_message(view=result, allowed_mentions=discord.AllowedMentions.none())
@@ -472,6 +473,7 @@ def register_display_mode_commands(guild: discord.abc.Snowflake | None = None) -
                 page=1 if page is None else page,
                 per_page=15,
                 owner_id=interaction.user.id,
+                bot=interaction.client,
             )
             if ok:
                 await interaction.response.send_message(view=result, allowed_mentions=discord.AllowedMentions.none())
