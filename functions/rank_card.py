@@ -1,20 +1,21 @@
 import asyncio
+import colorsys
 import copy
 import io
+import math
 import os
 import re
 import unicodedata
 from pathlib import Path
 
 import discord
-from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
+from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 from functions.database import get_db
 from functions.leveling import (
     COLLECTION_NAME,
     _flush_voice_user,
     _format_voice_time,
-    _get_rank,
     _user_doc_id,
     _voice_pending,
     get_display_mode,
@@ -22,48 +23,120 @@ from functions.leveling import (
 )
 from functions.ui import ACCENT_PRIMARY, OwnedLayoutView, v2_card
 
-CARD_WIDTH = 920
-CARD_HEIGHT_ALL = 348
-CARD_HEIGHT_SINGLE = 276
+# ==============================================================================
+# CANVAS & DESIGN CONSTANTS (1400 x 1120px, 5:4 aspect ratio, 2x supersampled)
+# ==============================================================================
+
+CARD_WIDTH = 1400
+CARD_HEIGHT = 1120
+SS = 2  # Render internally at 2800x2240 and downsample for crisp anti-aliasing
+
+BODY_X0 = 30
+BODY_Y0 = 112
+BODY_W = 1340
+BODY_H = 960
+BODY_X1 = BODY_X0 + BODY_W  # 1370
+BODY_Y1 = BODY_Y0 + BODY_H  # 1072
+BODY_RADIUS = 65
+
+AVATAR_DIAM = 250
+AVATAR_R = AVATAR_DIAM // 2  # 125
+AVATAR_CX = CARD_WIDTH // 2  # 700
+AVATAR_CY = 160
+AVATAR_GAP = 11  # ~4.4% of avatar diameter (true alpha transparency)
+CUTOUT_R = AVATAR_R + AVATAR_GAP  # 136
+SHOULDER_R = 24  # Smooth fillet radius where cutout meets top edge
+
+NICK_YC = 430
+USER_YC = 505
+BDAY_YC = 575
+
+PANEL_Y0 = 695
+PANEL_W = 605
+PANEL_H = 305
+PANEL_RADIUS = 32
+PANEL_GAP = 36
+PANEL_PAD_X = 40
+BAR_H = 30
+
+# Total width of dual panels = 605 + 36 + 605 = 1246, centered inside 1400px -> x0 = 77
+DUAL_LEFT_X0 = (CARD_WIDTH - (PANEL_W * 2 + PANEL_GAP)) // 2  # 77
+DUAL_RIGHT_X0 = DUAL_LEFT_X0 + PANEL_W + PANEL_GAP  # 718
+
+# Background gradient stops from card body top (0%) to bottom (100%)
+BG_GRADIENT_STOPS = (
+    (0.00, 0.00),
+    (0.15, 0.05),
+    (0.25, 0.20),
+    (0.35, 0.45),
+    (0.45, 0.70),
+    (0.55, 0.95),
+    (0.60, 1.00),
+    (1.00, 1.00),
+)
+
 MAX_BG_UPLOAD_BYTES = 5 * 1024 * 1024  # 5 MB upload cap before compression
 
-MONTH_SHORT = ["", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+MONTH_FULL = [
+    "",
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+]
 
 THEMES = {
+    "deep_purple": {
+        "bg": "#351747",
+        "bottom_bg": "#19082e",
+        "primary_text": "#ffffff",
+        "secondary_text": "#d5a5fa",
+        "chat_accent": "#bf8af5",
+        "voice_accent": "#9af4bc",
+        "panel_border": "#dd9bff",
+    },
     "midnight": {
-        "bg": "#141824",
-        "panel": "#1d2336",
-        "accent": "#5865f2",
-        "text": "#f3f5fa",
-        "muted": "#9aa4bf",
-        "track": "#2a324d",
-        "light": False,
+        "bg": "#1d2747",
+        "bottom_bg": "#0c1124",
+        "primary_text": "#ffffff",
+        "secondary_text": "#b8c7ff",
+        "chat_accent": "#9eb4ff",
+        "voice_accent": "#9af4bc",
+        "panel_border": "#a6bcff",
     },
     "sakura": {
-        "bg": "#1f1622",
-        "panel": "#2b1e30",
-        "accent": "#f472b6",
-        "text": "#fdf2f8",
-        "muted": "#d4a5c2",
-        "track": "#3f2b47",
-        "light": False,
+        "bg": "#451c35",
+        "bottom_bg": "#1e0918",
+        "primary_text": "#ffffff",
+        "secondary_text": "#f9b8dc",
+        "chat_accent": "#f6a5d4",
+        "voice_accent": "#9af4bc",
+        "panel_border": "#ffaee0",
     },
     "paper": {
-        "bg": "#f3f4f8",
-        "panel": "#ffffff",
-        "accent": "#2563eb",
-        "text": "#181c26",
-        "muted": "#5e677a",
-        "track": "#dde2ec",
-        "light": True,
+        "bg": "#eef1f8",
+        "bottom_bg": "#cfd7eb",
+        "primary_text": "#181c2c",
+        "secondary_text": "#4b5575",
+        "chat_accent": "#7c6cf0",
+        "voice_accent": "#2eb872",
+        "panel_border": "#6d78a6",
     },
 }
 
 DEFAULT_CARD_PREFS = {
-    "theme": "midnight",
+    "theme": "deep_purple",
     "accent_color": None,
     "bg_color": None,
-    "bar_style": "rounded",  # rounded | square | striped
+    "bar_style": "rounded",
     "show_messages": True,
     "show_voice": True,
     "show_joined": True,
@@ -92,84 +165,156 @@ def _hex_to_rgb(hex_color: str) -> tuple[int, int, int]:
 
 def _is_light_color(hex_color: str) -> bool:
     r, g, b = _hex_to_rgb(hex_color)
-    luminance = (0.299 * r + 0.587 * g + 0.114 * b) / 255.0
-    return luminance > 0.62
+    return (0.299 * r + 0.587 * g + 0.114 * b) / 255.0 > 0.62
+
+
+def _derive_palette_from_bg(bg_hex: str, custom_accent: str | None = None) -> dict:
+    r, g, b = _hex_to_rgb(bg_hex)
+    h, l, s = colorsys.rgb_to_hls(r / 255.0, g / 255.0, b / 255.0)
+    is_light = _is_light_color(bg_hex)
+
+    def _hls_hex(hh: float, ll: float, ss: float) -> str:
+        rr, gg, bb = colorsys.hls_to_rgb(hh % 1.0, max(0.0, min(1.0, ll)), max(0.0, min(1.0, ss)))
+        return f"#{int(rr * 255):02x}{int(gg * 255):02x}{int(bb * 255):02x}"
+
+    if is_light:
+        bottom = _hls_hex(h, max(0.72, l - 0.14), min(0.45, s + 0.08))
+        primary_text = "#181c2c"
+        secondary_text = _hls_hex(h, 0.34, min(0.55, max(0.28, s)))
+        chat_accent = custom_accent or _hls_hex(h, 0.52, min(0.75, max(0.45, s + 0.2)))
+        voice_accent = "#2eb872"
+        panel_border = secondary_text
+    else:
+        bottom = _hls_hex(h, max(0.04, l - 0.10), min(0.85, s + 0.12))
+        primary_text = "#ffffff"
+        secondary_text = _hls_hex(h, min(0.84, max(0.76, l + 0.56)), min(0.88, max(0.45, s + 0.18)))
+        chat_accent = custom_accent or _hls_hex(h, min(0.78, max(0.72, l + 0.52)), min(0.86, max(0.52, s + 0.16)))
+        voice_accent = "#9af4bc"
+        panel_border = _hls_hex(h, 0.80, min(0.95, max(0.55, s + 0.2)))
+
+    return {
+        "bg": bg_hex,
+        "bottom_bg": bottom,
+        "primary_text": primary_text,
+        "secondary_text": secondary_text,
+        "chat_accent": chat_accent,
+        "voice_accent": voice_accent,
+        "panel_border": panel_border,
+        "light": is_light,
+    }
 
 
 def _resolve_palette(prefs: dict) -> dict:
-    theme_name = prefs.get("theme", "midnight")
-    base = copy.deepcopy(THEMES.get(theme_name, THEMES["midnight"]))
+    theme_name = prefs.get("theme", "deep_purple")
+    bg_override = prefs.get("bg_color")
+    accent_override = prefs.get("accent_color")
 
-    if theme_name == "custom" and prefs.get("bg_color"):
-        bg = prefs["bg_color"]
-        is_light = _is_light_color(bg)
-        r, g, b = _hex_to_rgb(bg)
-        shift = -14 if is_light else 14
-        panel_rgb = (max(0, min(255, r + shift)), max(0, min(255, g + shift)), max(0, min(255, b + shift)))
-        track_shift = -26 if is_light else 26
-        track_rgb = (max(0, min(255, r + track_shift)), max(0, min(255, g + track_shift)), max(0, min(255, b + track_shift)))
-        base = {
-            "bg": bg,
-            "panel": f"#{panel_rgb[0]:02x}{panel_rgb[1]:02x}{panel_rgb[2]:02x}",
-            "accent": prefs.get("accent_color") or "#5865f2",
-            "text": "#181c26" if is_light else "#f3f5fa",
-            "muted": "#5e677a" if is_light else "#a4aec8",
-            "track": f"#{track_rgb[0]:02x}{track_rgb[1]:02x}{track_rgb[2]:02x}",
-            "light": is_light,
-        }
-    else:
-        if prefs.get("accent_color"):
-            base["accent"] = prefs["accent_color"]
-        if prefs.get("bg_color"):
-            base["bg"] = prefs["bg_color"]
+    if theme_name == "custom" and bg_override:
+        return _derive_palette_from_bg(bg_override, custom_accent=accent_override)
 
+    base = copy.deepcopy(THEMES.get(theme_name, THEMES["deep_purple"]))
+    if bg_override:
+        base = _derive_palette_from_bg(bg_override, custom_accent=accent_override)
+    elif accent_override:
+        base["chat_accent"] = accent_override
+        base["panel_border"] = accent_override
+        base["secondary_text"] = accent_override
+
+    base["light"] = _is_light_color(base["bg"])
     return base
 
 
-def _find_font_path(bold: bool = False) -> str | None:
+def _find_font_path(weight: str = "regular") -> str | None:
+    """Resolve rounded geometric sans-serif fonts (Poppins / Nunito Sans / Geist / DejaVu / Segoe)."""
     base_dir = Path(__file__).resolve().parent.parent
-    candidates = [
-        # Optional bundled fonts in repo
-        str(base_dir / "assets" / "fonts" / ("Inter-Bold.ttf" if bold else "Inter-Regular.ttf")),
-        str(base_dir / "assets" / "fonts" / ("DejaVuSans-Bold.ttf" if bold else "DejaVuSans.ttf")),
-        # Windows
-        r"C:\Windows\Fonts\segoeuib.ttf" if bold else r"C:\Windows\Fonts\segoeui.ttf",
-        r"C:\Windows\Fonts\arialbd.ttf" if bold else r"C:\Windows\Fonts\arial.ttf",
-        # Linux / Proxmox LXC
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-        "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf" if bold else "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-    ]
-    for path in candidates:
-        if os.path.exists(path):
-            return path
+    fonts_dir = base_dir / "assets" / "fonts"
+
+    if weight == "bold":
+        bundled = [
+            "Poppins-Bold.ttf",
+            "NunitoSans-Bold.ttf",
+            "Geist-Bold.ttf",
+            "Inter-Bold.ttf",
+            "DejaVuSans-Bold.ttf",
+        ]
+        system = [
+            "/usr/share/fonts/truetype/poppins/Poppins-Bold.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Bold.ttf",
+            r"C:\Windows\Fonts\segoeuib.ttf",
+            r"C:\Windows\Fonts\arialbd.ttf",
+        ]
+    elif weight == "semibold":
+        bundled = [
+            "Poppins-SemiBold.ttf",
+            "NunitoSans-SemiBold.ttf",
+            "Geist-SemiBold.ttf",
+            "Poppins-Medium.ttf",
+            "Inter-SemiBold.ttf",
+            "Inter-Bold.ttf",
+            "DejaVuSans-Bold.ttf",
+        ]
+        system = [
+            "/usr/share/fonts/truetype/poppins/Poppins-SemiBold.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-SemiBold.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Medium.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Bold.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+            r"C:\Windows\Fonts\seguisb.ttf",
+            r"C:\Windows\Fonts\segoeuib.ttf",
+            r"C:\Windows\Fonts\arialbd.ttf",
+        ]
+    else:
+        bundled = [
+            "Poppins-Regular.ttf",
+            "NunitoSans-Regular.ttf",
+            "Geist-Regular.ttf",
+            "Inter-Regular.ttf",
+            "DejaVuSans.ttf",
+        ]
+        system = [
+            "/usr/share/fonts/truetype/poppins/Poppins-Regular.ttf",
+            "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
+            "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+            "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
+            r"C:\Windows\Fonts\segoeui.ttf",
+            r"C:\Windows\Fonts\arial.ttf",
+        ]
+
+    for fname in bundled:
+        p = str(fonts_dir / fname)
+        if os.path.exists(p):
+            return p
+    for p in system:
+        if os.path.exists(p):
+            return p
     return None
 
 
-def _load_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
-    path = _find_font_path(bold=bold)
+_font_cache: dict[tuple[int, str], ImageFont.FreeTypeFont | ImageFont.ImageFont] = {}
+
+
+def _load_font(size: int, weight: str = "regular") -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    key = (size, weight)
+    if key in _font_cache:
+        return _font_cache[key]
+    path = _find_font_path(weight=weight)
     if path:
         try:
-            return ImageFont.truetype(path, size=size)
+            f = ImageFont.truetype(path, size=size)
+            _font_cache[key] = f
+            return f
         except Exception:
             pass
     try:
-        return ImageFont.load_default(size=size)
+        f = ImageFont.load_default(size=size)
     except TypeError:
-        return ImageFont.load_default()
+        f = ImageFont.load_default()
+    _font_cache[key] = f
+    return f
 
 
-def _truncate_text(draw: ImageDraw.ImageDraw, text: str, font, max_width: int) -> str:
-    if draw.textlength(text, font=font) <= max_width:
-        return text
-    ellipsis = "..."
-    trimmed = text
-    while trimmed and draw.textlength(trimmed + ellipsis, font=font) > max_width:
-        trimmed = trimmed[:-1]
-    return (trimmed + ellipsis) if trimmed else ellipsis
-
-
-# Script-aware Unicode fallback fonts (zero extra Python dependencies)
 _FALLBACK_FONT_CANDIDATES: dict[str, list[str]] = {
     "bengali": [
         "/usr/share/fonts/truetype/noto/NotoSansBengali-Bold.ttf",
@@ -237,11 +382,11 @@ def _script_for_char(ch: str) -> str | None:
     if 0x0900 <= cp <= 0x097F:
         return "devanagari"
     if (
-        0x3000 <= cp <= 0x30FF  # CJK punctuation, Hiragana, Katakana
-        or 0x3400 <= cp <= 0x4DBF  # CJK Ext A
-        or 0x4E00 <= cp <= 0x9FFF  # CJK Unified Ideographs
-        or 0xAC00 <= cp <= 0xD7AF  # Hangul Syllables
-        or 0xFF00 <= cp <= 0xFFEF  # Fullwidth forms
+        0x3000 <= cp <= 0x30FF
+        or 0x3400 <= cp <= 0x4DBF
+        or 0x4E00 <= cp <= 0x9FFF
+        or 0xAC00 <= cp <= 0xD7AF
+        or 0xFF00 <= cp <= 0xFFEF
     ):
         return "cjk"
     if 0x0600 <= cp <= 0x06FF or 0x0750 <= cp <= 0x077F or 0xFB50 <= cp <= 0xFEFC:
@@ -252,56 +397,153 @@ def _script_for_char(ch: str) -> str | None:
 
 
 def _normalize_display_text(text: str) -> str:
-    """Convert fancy math/styled Unicode letters (e.g. 𝓐𝓵𝓲𝓬𝓮) to readable letters while keeping real scripts."""
+    """Convert fancy styled Unicode letters (e.g. 𝓐𝓵𝓲𝓬𝓮) to clean text while preserving real scripts."""
     normalized = unicodedata.normalize("NFKC", text)
     return normalized if normalized.strip() else text
 
 
-def _draw_text_with_fallback(
-    draw: ImageDraw.ImageDraw,
-    pos: tuple[int, int],
-    text: str,
-    primary_font,
-    size: int,
-    fill: tuple[int, int, int],
-    max_width: int,
-) -> None:
-    """Draw text using script-appropriate fallback fonts, truncating cleanly to max_width."""
-    text = _normalize_display_text(text)
-    char_fonts = []
+def _build_char_runs(text: str, primary_font, size: int):
+    items = []
     for ch in text:
         script = _script_for_char(ch)
         fb = _get_fallback_font(script, size) if script else None
-        char_fonts.append((ch, fb or primary_font))
+        items.append((ch, fb or primary_font))
+    return items
 
-    def _measure(items) -> float:
-        return sum(draw.textlength(c, font=f) for c, f in items)
 
-    if _measure(char_fonts) > max_width:
+def _measure_runs(draw: ImageDraw.ImageDraw, items) -> float:
+    return sum(draw.textlength(ch, font=f) for ch, f in items)
+
+
+def _draw_centered_text_auto(
+    draw: ImageDraw.ImageDraw,
+    cx: int,
+    cy: int,
+    text: str,
+    base_size: int,
+    min_size: int,
+    weight: str,
+    fill: tuple[int, int, int, int],
+    max_width: int,
+) -> None:
+    """Draw horizontally and vertically centered text, auto-shrinking font size for long names."""
+    clean = _normalize_display_text(text)
+    size = base_size
+    while size > min_size:
+        primary = _load_font(size, weight=weight)
+        items = _build_char_runs(clean, primary, size)
+        if _measure_runs(draw, items) <= max_width:
+            break
+        size -= 2 * SS
+
+    primary = _load_font(size, weight=weight)
+    items = _build_char_runs(clean, primary, size)
+    total_w = _measure_runs(draw, items)
+
+    if total_w > max_width:
         ellipsis = "..."
-        ell_w = draw.textlength(ellipsis, font=primary_font)
-        trimmed = char_fonts
-        while trimmed and _measure(trimmed) + ell_w > max_width:
-            trimmed = trimmed[:-1]
-        char_fonts = trimmed + [(c, primary_font) for c in ellipsis]
+        ell_w = draw.textlength(ellipsis, font=primary)
+        while items and _measure_runs(draw, items) + ell_w > max_width:
+            items.pop()
+        items.extend((c, primary) for c in ellipsis)
+        total_w = _measure_runs(draw, items)
 
-    # Group contiguous characters sharing the same font for crisp kerning
-    x, y = pos
-    run_text = []
+    bbox = draw.textbbox((0, 0), "Ag", font=primary)
+    text_h = bbox[3] - bbox[1]
+    x = int(round(cx - total_w / 2))
+    y = int(round(cy - text_h / 2 - bbox[1]))
+
+    run_chars = []
     run_font = None
-    for ch, f in char_fonts:
+    for ch, f in items:
         if f is run_font:
-            run_text.append(ch)
+            run_chars.append(ch)
         else:
-            if run_text and run_font is not None:
-                s = "".join(run_text)
-                draw.text((x, y), s, font=run_font, fill=fill)
-                x += int(draw.textlength(s, font=run_font))
-            run_text = [ch]
+            if run_chars and run_font is not None:
+                seg = "".join(run_chars)
+                draw.text((x, y), seg, font=run_font, fill=fill)
+                x += int(round(draw.textlength(seg, font=run_font)))
+            run_chars = [ch]
             run_font = f
-    if run_text and run_font is not None:
-        draw.text((x, y), "".join(run_text), font=run_font, fill=fill)
+    if run_chars and run_font is not None:
+        draw.text((x, y), "".join(run_chars), font=run_font, fill=fill)
 
+
+# ==============================================================================
+# VECTOR OUTLINE ICONS (DRAWN AT 2x SUPERSAMPLED RESOLUTION)
+# ==============================================================================
+
+def _draw_cake_icon(draw: ImageDraw.ImageDraw, x: int, y: int, size: int, color: tuple[int, int, int, int]) -> None:
+    """Clean rounded outline birthday cake icon with candles."""
+    sw = max(2, int(round(size * 0.08)))
+    # Base cake body
+    bx0, by0 = x + int(size * 0.14), y + int(size * 0.46)
+    bx1, by1 = x + int(size * 0.86), y + int(size * 0.88)
+    draw.rounded_rectangle((bx0, by0, bx1, by1), radius=max(2, int(size * 0.10)), outline=color, width=sw)
+    # Wavy frosting line across middle
+    mid_y = y + int(size * 0.64)
+    pts = [
+        (bx0 + sw // 2, mid_y),
+        (x + int(size * 0.30), mid_y + int(size * 0.06)),
+        (x + int(size * 0.50), mid_y - int(size * 0.04)),
+        (x + int(size * 0.70), mid_y + int(size * 0.06)),
+        (bx1 - sw // 2, mid_y),
+    ]
+    draw.line(pts, fill=color, width=sw, joint="curve")
+    # Candles (left, center, right)
+    for cx_frac in (0.34, 0.50, 0.66):
+        cx = x + int(size * cx_frac)
+        draw.line([(cx, by0), (cx, y + int(size * 0.28))], fill=color, width=sw)
+        fr = max(2, int(size * 0.06))
+        draw.ellipse((cx - fr, y + int(size * 0.12), cx + fr, y + int(size * 0.12) + fr * 2), outline=color, width=max(1, sw - 1))
+
+
+def _draw_chat_icon(draw: ImageDraw.ImageDraw, x: int, y: int, size: int, color: tuple[int, int, int, int]) -> None:
+    """Clean rounded outline speech bubble icon containing three dots."""
+    sw = max(2, int(round(size * 0.085)))
+    bx0, by0 = x + int(size * 0.08), y + int(size * 0.14)
+    bx1, by1 = x + int(size * 0.92), y + int(size * 0.76)
+    rad = int(size * 0.22)
+    draw.rounded_rectangle((bx0, by0, bx1, by1), radius=rad, outline=color, width=sw)
+    # Bubble tail
+    tail = [
+        (x + int(size * 0.28), by1 - 1),
+        (x + int(size * 0.22), y + int(size * 0.92)),
+        (x + int(size * 0.44), by1 - 1),
+    ]
+    draw.polygon(tail, outline=color, width=sw)
+    # Mask seam where tail meets bubble body
+    draw.line([(x + int(size * 0.29), by1 - 1), (x + int(size * 0.43), by1 - 1)], fill=(0, 0, 0, 0), width=sw + 2)
+    # Three dots inside bubble
+    dy = (by0 + by1) // 2
+    dr = max(2, int(size * 0.055))
+    for dx_frac in (0.34, 0.50, 0.66):
+        dx = x + int(size * dx_frac)
+        draw.ellipse((dx - dr, dy - dr, dx + dr, dy + dr), fill=color)
+
+
+def _draw_mic_icon(draw: ImageDraw.ImageDraw, x: int, y: int, size: int, color: tuple[int, int, int, int]) -> None:
+    """Clean rounded outline microphone icon."""
+    sw = max(2, int(round(size * 0.085)))
+    cx = x + size // 2
+    # Mic capsule
+    cw = int(size * 0.34)
+    draw.rounded_rectangle(
+        (cx - cw // 2, y + int(size * 0.08), cx + cw // 2, y + int(size * 0.58)),
+        radius=cw // 2,
+        outline=color,
+        width=sw,
+    )
+    # U-shaped cradle arc
+    ar = int(size * 0.28)
+    ay = y + int(size * 0.44)
+    draw.arc((cx - ar, ay - ar + int(size * 0.04), cx + ar, ay + ar), start=0, end=180, fill=color, width=sw)
+    # Stem & base
+    stem_top = ay + ar - 1
+    stem_bot = y + int(size * 0.88)
+    draw.line([(cx, stem_top), (cx, stem_bot)], fill=color, width=sw)
+    bw = int(size * 0.20)
+    draw.line([(cx - bw, stem_bot), (cx + bw, stem_bot)], fill=color, width=sw)
 
 
 # ==============================================================================
@@ -345,13 +587,13 @@ async def save_card_prefs(
     if accent_color is not None:
         norm = _normalize_hex(accent_color)
         if not norm:
-            return False, "Invalid `accent_color`. Use a 6-digit hex code like `#f472b6`."
+            return False, "Invalid `accent_color`. Use a 6-digit hex code like `#bf8af5`."
         prefs["accent_color"] = norm
 
     if bg_color is not None:
         norm = _normalize_hex(bg_color)
         if not norm:
-            return False, "Invalid `bg_color`. Use a 6-digit hex code like `#181a28`."
+            return False, "Invalid `bg_color`. Use a 6-digit hex code like `#351747`."
         prefs["bg_color"] = norm
 
     if theme is not None:
@@ -380,9 +622,9 @@ async def save_card_prefs(
 def _compress_background_sync(raw_bytes: bytes) -> bytes:
     with Image.open(io.BytesIO(raw_bytes)) as img:
         rgb = ImageOps.exif_transpose(img).convert("RGB")
-        fitted = ImageOps.fit(rgb, (CARD_WIDTH, CARD_HEIGHT_ALL), method=Image.Resampling.LANCZOS)
+        fitted = ImageOps.fit(rgb, (BODY_W, BODY_H), method=Image.Resampling.LANCZOS)
         out = io.BytesIO()
-        fitted.save(out, format="JPEG", quality=80, optimize=True)
+        fitted.save(out, format="JPEG", quality=85, optimize=True)
         return out.getvalue()
 
 
@@ -425,79 +667,246 @@ async def reset_card_prefs(user_id: int) -> tuple[bool, str]:
     if db is None:
         return False, "MongoDB is not connected."
     await db[COLLECTION_NAME].delete_one({"_id": _card_doc_id(user_id)})
-    return True, "Reset your rank card back to the default **Midnight** theme."
+    return True, "Reset your rank card back to the default **Deep Purple** theme."
+
+
+# ==============================================================================
+# CARD BODY MASK (WITH CONCAVE CIRCULAR AVATAR CUTOUT & ROUNDED SHOULDERS)
+# ==============================================================================
+
+def _build_card_body_mask(w: int, h: int, s: int) -> Image.Image:
+    """Build anti-aliased alpha mask of the rounded card body with a smoothly filleted avatar cutout."""
+    mask = Image.new("L", (w, h), 0)
+    mdraw = ImageDraw.Draw(mask)
+    mdraw.rounded_rectangle(
+        (BODY_X0 * s, BODY_Y0 * s, BODY_X1 * s, BODY_Y1 * s),
+        radius=BODY_RADIUS * s,
+        fill=255,
+    )
+
+    cx = AVATAR_CX * s
+    cy = AVATAR_CY * s
+    rc = CUTOUT_R * s
+    rf = SHOULDER_R * s
+    y_top = BODY_Y0 * s
+
+    # Main circular cutout around the floating avatar
+    mdraw.ellipse((cx - rc, cy - rc, cx + rc, cy + rc), fill=0)
+
+    # Smooth tangent fillet shoulders where the circular cutout meets the flat top edge
+    dy = (y_top + rf) - cy
+    dist = rc + rf
+    if abs(dy) < dist:
+        fx = math.sqrt(dist * dist - dy * dy)
+        for sign in (-1, 1):
+            fcx = cx + sign * fx
+            fcy = y_top + rf
+            # Intersection point on the main cutout circle
+            ang = math.atan2(fcy - cy, fcx - cx)
+            tx = cx + rc * math.cos(ang)
+            ty = cy + rc * math.sin(ang)
+
+            # Punch out the small corner wedge between the top edge and the main circle
+            wedge = [
+                (cx + sign * (rc * 0.6), y_top - 2),
+                (fcx, y_top - 2),
+                (fcx, fcy),
+                (tx, ty),
+            ]
+            mdraw.polygon(wedge, fill=0)
+            # Add back the smooth rounded shoulder arc circle tangent to both top edge and cutout
+            mdraw.ellipse((fcx - rf, fcy - rf, fcx + rf, fcy + rf), fill=255)
+
+    return mask
+
+
+def _interpolate_gradient_alpha(t: float) -> float:
+    t = max(0.0, min(1.0, t))
+    for i in range(len(BG_GRADIENT_STOPS) - 1):
+        t0, a0 = BG_GRADIENT_STOPS[i]
+        t1, a1 = BG_GRADIENT_STOPS[i + 1]
+        if t0 <= t <= t1:
+            local = (t - t0) / max(1e-6, t1 - t0)
+            return a0 + (a1 - a0) * local
+    return 1.0
+
+
+def _build_vertical_gradient(
+    width: int,
+    height: int,
+    top_rgb: tuple[int, int, int],
+    bot_rgb: tuple[int, int, int],
+    has_bg_image: bool,
+) -> Image.Image:
+    """Build vertical gradient overlay matching exact spec opacity stops when a background image is used."""
+    grad_1d = Image.new("RGBA", (1, height))
+    px = grad_1d.load()
+    for y in range(height):
+        t = y / max(1, height - 1)
+        # Shift color smoothly from top primary colour to darker bottom colour
+        ct = max(0.0, min(1.0, (t - 0.35) / 0.65)) if has_bg_image else t
+        r = int(round(top_rgb[0] + (bot_rgb[0] - top_rgb[0]) * ct))
+        g = int(round(top_rgb[1] + (bot_rgb[1] - top_rgb[1]) * ct))
+        b = int(round(top_rgb[2] + (bot_rgb[2] - top_rgb[2]) * ct))
+        a = int(round(_interpolate_gradient_alpha(t) * 255)) if has_bg_image else 255
+        px[0, y] = (r, g, b, a)
+    return grad_1d.resize((width, height), Image.Resampling.NEAREST)
+
+
+def _apply_fine_grain(surface: Image.Image, opacity: float = 0.04) -> Image.Image:
+    """Apply subtle fine-grained matte noise texture to the card surface only."""
+    w, h = surface.size
+    noise = Image.effect_noise((max(1, w // 2), max(1, h // 2)), 48).convert("L")
+    noise = noise.resize((w, h), Image.Resampling.BILINEAR)
+    alpha_mask = Image.new("L", (w, h), int(round(255 * opacity)))
+    grain_rgba = Image.merge("RGBA", (noise, noise, noise, alpha_mask))
+    return Image.alpha_composite(surface, grain_rgba)
+
+
+def _draw_pill_bar(
+    canvas: Image.Image,
+    x0: int,
+    y0: int,
+    x1: int,
+    y1: int,
+    pct: float,
+    track_rgba: tuple[int, int, int, int],
+    fill_rgb: tuple[int, int, int],
+) -> None:
+    """Draw a flat, fully rounded pill-shaped progress bar with zero clutter."""
+    w = max(1, x1 - x0)
+    h = max(1, y1 - y0)
+    rad = h // 2
+
+    track = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    tdraw = ImageDraw.Draw(track)
+    tdraw.rounded_rectangle((0, 0, w, h), radius=rad, fill=track_rgba)
+
+    clamped = max(0.0, min(1.0, pct / 100.0))
+    fill_w = int(round(w * clamped))
+    if fill_w > 0:
+        fill_w = max(min(w, h), fill_w)
+        tdraw.rounded_rectangle((0, 0, fill_w, h), radius=rad, fill=(*fill_rgb, 255))
+
+    canvas.alpha_composite(track, (x0, y0))
+
+
+def _draw_stat_panel(
+    canvas: Image.Image,
+    x0: int,
+    y0: int,
+    pw: int,
+    ph: int,
+    s: int,
+    title: str,
+    level: int,
+    row2_label: str,
+    row2_value: str,
+    row3_value: str,
+    pct: float,
+    icon_type: str,
+    accent_rgb: tuple[int, int, int],
+    border_rgb: tuple[int, int, int],
+    primary_rgb: tuple[int, int, int],
+    secondary_rgb: tuple[int, int, int],
+    is_light: bool,
+) -> None:
+    rad = PANEL_RADIUS * s
+    pad_x = PANEL_PAD_X * s
+    border_w = max(2, int(round(1.75 * s)))
+    sep_w = max(1, int(round(1.25 * s)))
+
+    # Translucent panel with subtle vertical darkening gradient
+    panel = Image.new("RGBA", (pw, ph), (0, 0, 0, 0))
+    pmask = Image.new("L", (pw, ph), 0)
+    ImageDraw.Draw(pmask).rounded_rectangle((0, 0, pw - 1, ph - 1), radius=rad, fill=255)
+
+    pgrad = Image.new("RGBA", (1, ph))
+    gpx = pgrad.load()
+    for yy in range(ph):
+        t = yy / max(1, ph - 1)
+        if is_light:
+            a = int(round(170 - 30 * t))
+            gpx[0, yy] = (255, 255, 255, a)
+        else:
+            # Top: subtle lighter tint (~5% white); bottom: subtly darker (~2% black)
+            if t < 0.5:
+                a = int(round(16 * (1 - t * 2)))
+                gpx[0, yy] = (255, 255, 255, a)
+            else:
+                a = int(round(28 * ((t - 0.5) * 2)))
+                gpx[0, yy] = (0, 0, 0, a)
+    pgrad = pgrad.resize((pw, ph), Image.Resampling.NEAREST)
+    panel.paste(pgrad, (0, 0), pmask)
+
+    pdraw = ImageDraw.Draw(panel)
+    border_rgba = (*border_rgb, 90 if not is_light else 75)
+    pdraw.rounded_rectangle((0, 0, pw - 1, ph - 1), radius=rad, outline=border_rgba, width=border_w)
+
+    sep_rgba = (15, 23, 42, 42) if is_light else (255, 255, 255, 51)
+    track_rgba = (15, 23, 42, 34) if is_light else (255, 255, 255, 41)
+
+    ix0 = pad_x
+    ix1 = pw - pad_x
+
+    f_head = _load_font(30 * s, weight="bold")
+    f_lvl = _load_font(36 * s, weight="bold")
+    f_label = _load_font(26 * s, weight="semibold")
+    f_val = _load_font(26 * s, weight="semibold")
+
+    prim_rgba = (*primary_rgb, 255)
+    sec_rgba = (*secondary_rgb, 240)
+    icon_rgba = (*accent_rgb, 255)
+
+    # Vertical row layout inside 305px panel
+    r1_yc = int(round(56 * s))
+    sep1_y = int(round(92 * s))
+    r2_yc = int(round(128 * s))
+    sep2_y = int(round(162 * s))
+    r3_yc = int(round(198 * s))
+    bar_y0 = int(round(236 * s))
+    bar_y1 = bar_y0 + BAR_H * s
+
+    def _vy(yc: int, txt: str, font) -> int:
+        bb = pdraw.textbbox((0, 0), txt, font=font)
+        return int(round(yc - (bb[3] - bb[1]) / 2 - bb[1]))
+
+    # Row 1: Icon + Heading (left) | Level Number (right)
+    icon_size = 34 * s
+    if icon_type == "chat":
+        _draw_chat_icon(pdraw, ix0, r1_yc - icon_size // 2, icon_size, icon_rgba)
+    else:
+        _draw_mic_icon(pdraw, ix0, r1_yc - icon_size // 2, icon_size, icon_rgba)
+
+    pdraw.text((ix0 + icon_size + 14 * s, _vy(r1_yc, title, f_head)), title, font=f_head, fill=prim_rgba)
+    lvl_str = f"{level:,}"
+    lw = int(round(pdraw.textlength(lvl_str, font=f_lvl)))
+    pdraw.text((ix1 - lw, _vy(r1_yc, lvl_str, f_lvl)), lvl_str, font=f_lvl, fill=prim_rgba)
+
+    pdraw.line([(ix0, sep1_y), (ix1, sep1_y)], fill=sep_rgba, width=sep_w)
+
+    # Row 2: Messages Sent / Time Spent in Voice
+    pdraw.text((ix0, _vy(r2_yc, row2_label, f_label)), row2_label, font=f_label, fill=sec_rgba)
+    r2w = int(round(pdraw.textlength(row2_value, font=f_val)))
+    pdraw.text((ix1 - r2w, _vy(r2_yc, row2_value, f_val)), row2_value, font=f_val, fill=prim_rgba)
+
+    pdraw.line([(ix0, sep2_y), (ix1, sep2_y)], fill=sep_rgba, width=sep_w)
+
+    # Row 3: Experience
+    exp_lbl = "Experience"
+    pdraw.text((ix0, _vy(r3_yc, exp_lbl, f_label)), exp_lbl, font=f_label, fill=sec_rgba)
+    r3w = int(round(pdraw.textlength(row3_value, font=f_val)))
+    pdraw.text((ix1 - r3w, _vy(r3_yc, row3_value, f_val)), row3_value, font=f_val, fill=prim_rgba)
+
+    # Row 4: Flat pill progress bar (no % text)
+    _draw_pill_bar(panel, ix0, bar_y0, ix1, bar_y1, pct, track_rgba, accent_rgb)
+
+    canvas.alpha_composite(panel, (x0, y0))
 
 
 # ==============================================================================
 # PILLOW PNG RENDERER (RUNS IN THREAD)
 # ==============================================================================
-
-def _draw_progress_bar(
-    canvas: Image.Image,
-    box: tuple[int, int, int, int],
-    pct: float,
-    track_rgb: tuple[int, int, int],
-    accent_rgb: tuple[int, int, int],
-    style: str = "rounded",
-) -> None:
-    x0, y0, x1, y1 = box
-    w = max(1, x1 - x0)
-    h = max(1, y1 - y0)
-    radius = 0 if style == "square" else h // 2
-
-    draw = ImageDraw.Draw(canvas)
-    draw.rounded_rectangle(box, radius=radius, fill=(*track_rgb, 235))
-
-    fill_w = int(round(w * max(0.0, min(100.0, pct)) / 100.0))
-    if fill_w <= 0:
-        return
-    if style != "square":
-        fill_w = max(min(w, h), fill_w)
-    fill_w = min(w, fill_w)
-
-    if style == "striped":
-        bar_layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-        bdraw = ImageDraw.Draw(bar_layer)
-        bdraw.rounded_rectangle((0, 0, fill_w, h), radius=h // 2, fill=(*accent_rgb, 255))
-
-        stripe_layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-        sdraw = ImageDraw.Draw(stripe_layer)
-        for sx in range(-h, fill_w + h, 18):
-            sdraw.polygon(
-                [(sx, h), (sx + 8, h), (sx + 8 + h, 0), (sx + h, 0)],
-                fill=(255, 255, 255, 48),
-            )
-        mask = Image.new("L", (w, h), 0)
-        ImageDraw.Draw(mask).rounded_rectangle((0, 0, fill_w, h), radius=h // 2, fill=255)
-        bar_layer.paste(stripe_layer, (0, 0), mask)
-        canvas.alpha_composite(bar_layer, (x0, y0))
-    else:
-        draw.rounded_rectangle((x0, y0, x0 + fill_w, y1), radius=radius, fill=(*accent_rgb, 255))
-
-
-def _fit_left_right_text(
-    draw: ImageDraw.ImageDraw,
-    left_text: str,
-    right_text: str,
-    left_font,
-    right_font,
-    max_width: int,
-    min_gap: int = 16,
-) -> tuple[str, str]:
-    """Ensure left and right header labels never overlap or exceed max_width."""
-    rw = int(draw.textlength(right_text, font=right_font))
-    lw = int(draw.textlength(left_text, font=left_font))
-    if lw + min_gap + rw <= max_width:
-        return left_text, right_text
-    avail_left = max(80, max_width - min_gap - rw)
-    left_clean = _truncate_text(draw, left_text, left_font, avail_left)
-    lw = int(draw.textlength(left_clean, font=left_font))
-    if lw + min_gap + rw <= max_width:
-        return left_clean, right_text
-    avail_right = max(60, max_width - min_gap - lw)
-    right_clean = _truncate_text(draw, right_text, right_font, avail_right)
-    return left_clean, right_clean
-
 
 def _render_card_sync(
     display_name: str,
@@ -507,158 +916,187 @@ def _render_card_sync(
     stats: dict,
     prefs: dict,
 ) -> bytes:
-    is_dual = view in ("all", "chat_voice")
-    height = CARD_HEIGHT_ALL if is_dual else CARD_HEIGHT_SINGLE
+    s = SS
+    cw, ch = CARD_WIDTH * s, CARD_HEIGHT * s
     palette = _resolve_palette(prefs)
     has_bg = bool(prefs.get("bg_jpeg"))
+    is_light = False if has_bg else bool(palette.get("light", False))
 
-    # If custom background is set, force light text over dark scrim for readability
-    if has_bg:
-        text_rgb = (245, 247, 252)
-        muted_rgb = (202, 210, 226)
-        track_rgb = (36, 42, 60)
-        panel_rgba = (16, 19, 30, 175)
-    else:
-        text_rgb = _hex_to_rgb(palette["text"])
-        muted_rgb = _hex_to_rgb(palette["muted"])
-        track_rgb = _hex_to_rgb(palette["track"])
-        panel_rgba = (*_hex_to_rgb(palette["panel"]), 235)
+    bg_top_rgb = _hex_to_rgb(palette["bg"])
+    bg_bot_rgb = _hex_to_rgb(palette["bottom_bg"])
+    prim_rgb = (255, 255, 255) if has_bg else _hex_to_rgb(palette["primary_text"])
+    sec_rgb = _hex_to_rgb("#d5a5fa") if has_bg and prefs.get("theme") == "deep_purple" else _hex_to_rgb(palette["secondary_text"])
+    chat_rgb = _hex_to_rgb(palette["chat_accent"])
+    voice_rgb = _hex_to_rgb(palette["voice_accent"])
+    border_rgb = _hex_to_rgb(palette["panel_border"])
 
-    accent_rgb = _hex_to_rgb(palette["accent"])
-    bg_rgb = _hex_to_rgb(palette["bg"])
+    # 1. Build card surface (background image or smooth vertical gradient)
+    bx0, by0 = BODY_X0 * s, BODY_Y0 * s
+    bw, bh = BODY_W * s, BODY_H * s
 
-    canvas = Image.new("RGBA", (CARD_WIDTH, height), (*bg_rgb, 255))
-
+    card_surface = Image.new("RGBA", (bw, bh), (*bg_top_rgb, 255))
     if has_bg:
         try:
             with Image.open(io.BytesIO(prefs["bg_jpeg"])) as bg_img:
-                fitted_bg = ImageOps.fit(bg_img.convert("RGBA"), (CARD_WIDTH, height), method=Image.Resampling.LANCZOS)
-                canvas.paste(fitted_bg, (0, 0))
-            scrim = Image.new("RGBA", (CARD_WIDTH, height), (10, 12, 20, 130))
-            canvas = Image.alpha_composite(canvas, scrim)
+                fitted_bg = ImageOps.fit(bg_img.convert("RGBA"), (bw, bh), method=Image.Resampling.LANCZOS)
+                card_surface.paste(fitted_bg, (0, 0))
         except Exception:
-            pass
+            has_bg = False
 
-    # Clean inner card panel with top accent bar
-    px0, py0 = 20, 20
-    px1, py1 = CARD_WIDTH - 20, height - 20
-    panel = Image.new("RGBA", (CARD_WIDTH, height), (0, 0, 0, 0))
-    pdraw = ImageDraw.Draw(panel)
-    pdraw.rounded_rectangle((px0, py0, px1, py1), radius=20, fill=panel_rgba)
-    pdraw.rounded_rectangle((px0, py0, px1, py0 + 6), radius=4, fill=(*accent_rgb, 255))
-    canvas = Image.alpha_composite(canvas, panel)
+    grad = _build_vertical_gradient(bw, bh, bg_top_rgb, bg_bot_rgb, has_bg_image=has_bg)
+    card_surface = Image.alpha_composite(card_surface, grad)
 
-    draw = ImageDraw.Draw(canvas)
+    # Subtle localized darkening behind profile text when a custom background is present
+    if has_bg:
+        text_scrim = Image.new("RGBA", (bw, bh), (0, 0, 0, 0))
+        scdraw = ImageDraw.Draw(text_scrim)
+        scdraw.ellipse(
+            (bw // 2 - 420 * s, 210 * s, bw // 2 + 420 * s, 530 * s),
+            fill=(bg_bot_rgb[0], bg_bot_rgb[1], bg_bot_rgb[2], 105),
+        )
+        text_scrim = text_scrim.filter(ImageFilter.GaussianBlur(radius=60 * s))
+        card_surface = Image.alpha_composite(card_surface, text_scrim)
 
-    # Fonts
-    f_name = _load_font(30, bold=True)
-    f_tag = _load_font(17, bold=False)
-    f_rank = _load_font(26, bold=True)
-    f_label = _load_font(18, bold=True)
-    f_small = _load_font(16, bold=False)
-    f_pill = _load_font(15, bold=False)
+    # Fine-grained matte noise texture ONLY on the card surface (never on text, icons, or avatar)
+    card_surface = _apply_fine_grain(card_surface, opacity=0.04)
 
-    # Circular avatar on the left
-    av_size = 148 if is_dual else 140
-    av_x = px0 + 32
-    av_y = (height - av_size) // 2
+    # 2. Composite card surface through rounded body + concave transparent avatar cutout mask
+    body_mask = _build_card_body_mask(cw, ch, s)
+    canvas = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+    full_surface = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+    full_surface.paste(card_surface, (bx0, by0))
+    canvas.paste(full_surface, (0, 0), body_mask)
 
-    # Accent ring behind avatar
-    draw.ellipse((av_x - 5, av_y - 5, av_x + av_size + 5, av_y + av_size + 5), fill=(*accent_rgb, 255))
-
+    # 3. Floating circular avatar (zero border, ring, shadow, or glow; genuine alpha gap)
+    av_d = AVATAR_DIAM * s
+    av_x = (AVATAR_CX - AVATAR_R) * s
+    av_y = (AVATAR_CY - AVATAR_R) * s
+    av_mask = Image.new("L", (av_d, av_d), 0)
+    ImageDraw.Draw(av_mask).ellipse((0, 0, av_d - 1, av_d - 1), fill=255)
     if avatar_bytes:
         try:
             with Image.open(io.BytesIO(avatar_bytes)) as av_img:
-                av = ImageOps.fit(av_img.convert("RGBA"), (av_size, av_size), method=Image.Resampling.LANCZOS)
-                mask = Image.new("L", (av_size, av_size), 0)
-                ImageDraw.Draw(mask).ellipse((0, 0, av_size, av_size), fill=255)
-                canvas.paste(av, (av_x, av_y), mask)
+                av = ImageOps.fit(av_img.convert("RGBA"), (av_d, av_d), method=Image.Resampling.LANCZOS)
+                canvas.paste(av, (av_x, av_y), av_mask)
         except Exception:
-            draw.ellipse((av_x, av_y, av_x + av_size, av_y + av_size), fill=(*track_rgb, 255))
+            fallback_av = Image.new("RGBA", (av_d, av_d), (*bg_top_rgb, 255))
+            canvas.paste(fallback_av, (av_x, av_y), av_mask)
     else:
-        draw.ellipse((av_x, av_y, av_x + av_size, av_y + av_size), fill=(*track_rgb, 255))
+        fallback_av = Image.new("RGBA", (av_d, av_d), (*bg_top_rgb, 255))
+        canvas.paste(fallback_av, (av_x, av_y), av_mask)
 
-    # Content area coordinates strictly bounded inside panel
-    cx0 = av_x + av_size + 32
-    cx1 = px1 - 32
-    cw = max(160, cx1 - cx0)
-    bar_style = prefs.get("bar_style", "rounded")
+    # 4. Centered Profile Information (Nickname -> @username -> Birthday)
+    draw = ImageDraw.Draw(canvas)
+    text_max_w = (BODY_W - 120) * s
+    _draw_centered_text_auto(draw, AVATAR_CX * s, NICK_YC * s, display_name, 60 * s, 36 * s, "bold", (*prim_rgb, 255), text_max_w)
+    _draw_centered_text_auto(draw, AVATAR_CX * s, USER_YC * s, f"@{username}", 32 * s, 22 * s, "semibold", (*sec_rgb, 255), text_max_w)
 
-    if is_dual:
-        _draw_text_with_fallback(draw, (cx0, py0 + 24), display_name, f_name, 30, text_rgb, cw)
-        tag_clean = _truncate_text(draw, f"@{username}", f_tag, cw)
-        draw.text((cx0, py0 + 62), tag_clean, font=f_tag, fill=muted_rgb)
-
-        c = stats["chat"]
-        c_left = f"CHAT  Level {c['level']}  (#{c['rank']})"
-        c_right = "MAX LEVEL" if c["at_max"] else f"{c['xp_into_level']:,} / {c['xp_for_next']:,} XP  ({c['pct']:.0f}%)"
-        c_left, c_right = _fit_left_right_text(draw, c_left, c_right, f_label, f_small, cw)
-        draw.text((cx0, py0 + 102), c_left, font=f_label, fill=text_rgb)
-        draw.text((cx1 - int(draw.textlength(c_right, font=f_small)), py0 + 104), c_right, font=f_small, fill=muted_rgb)
-        _draw_progress_bar(canvas, (cx0, py0 + 129, cx1, py0 + 151), c["pct"], track_rgb, accent_rgb, bar_style)
-
-        v = stats["voice"]
-        v_left = f"VOICE  Level {v['level']}  (#{v['rank']})"
-        v_right = "MAX LEVEL" if v["at_max"] else f"{v['xp_into_level']:,} / {v['xp_for_next']:,} XP  ({v['pct']:.0f}%)"
-        v_left, v_right = _fit_left_right_text(draw, v_left, v_right, f_label, f_small, cw)
-        draw.text((cx0, py0 + 169), v_left, font=f_label, fill=text_rgb)
-        draw.text((cx1 - int(draw.textlength(v_right, font=f_small)), py0 + 171), v_right, font=f_small, fill=muted_rgb)
-        _draw_progress_bar(canvas, (cx0, py0 + 196, cx1, py0 + 218), v["pct"], track_rgb, accent_rgb, bar_style)
-
-        pills_y = py0 + 244
-    else:
-        primary_key = "total" if view in ("all", "total") else view
-        primary = stats[primary_key]
-        rank_text = f"#{primary['rank']}   Level {primary['level']}"
-        rank_w = int(draw.textlength(rank_text, font=f_rank))
-
-        avail_name_w = max(120, cw - rank_w - 20)
-        _draw_text_with_fallback(draw, (cx0, py0 + 22), display_name, f_name, 30, text_rgb, avail_name_w)
-        tag_clean = _truncate_text(draw, f"@{username}", f_tag, avail_name_w)
-        draw.text((cx0, py0 + 60), tag_clean, font=f_tag, fill=muted_rgb)
-        draw.text((cx1 - rank_w, py0 + 26), rank_text, font=f_rank, fill=accent_rgb)
-
-        label_map = {"total": "OVERALL XP", "chat": "CHAT XP", "voice": "VOICE XP"}
-        p_left = label_map.get(primary_key, "OVERALL XP")
-        p_right = (
-            f"Total: {primary['xp']:,} XP (MAX)"
-            if primary["at_max"]
-            else f"{primary['xp_into_level']:,} / {primary['xp_for_next']:,} XP  •  Total {primary['xp']:,}"
-        )
-        p_left, p_right = _fit_left_right_text(draw, p_left, p_right, f_label, f_small, cw)
-        draw.text((cx0, py0 + 104), p_left, font=f_label, fill=text_rgb)
-        draw.text((cx1 - int(draw.textlength(p_right, font=f_small)), py0 + 106), p_right, font=f_small, fill=muted_rgb)
-        _draw_progress_bar(canvas, (cx0, py0 + 132, cx1, py0 + 158), primary["pct"], track_rgb, accent_rgb, bar_style)
-
-        pills_y = py0 + 182
-
-    # Optional bottom stat pills (strictly clipped to cx1)
-    pills = []
-    if prefs.get("show_messages", True):
-        pills.append(f"Messages: {stats['messages']:,}")
-    if prefs.get("show_voice", True):
-        pills.append(f"Voice: {stats['voice_time']}")
-    if prefs.get("show_joined", True) and stats.get("joined"):
-        pills.append(f"Joined: {stats['joined']}")
     if prefs.get("show_birthday", True) and stats.get("birthday"):
-        pills.append(f"Birthday: {stats['birthday']}")
+        bday_font = _load_font(28 * s, weight="semibold")
+        bday_text = f"Birthday  •  {stats['birthday']}"
+        icon_s = 30 * s
+        gap = 12 * s
+        tw = draw.textlength(bday_text, font=bday_font)
+        total_w = icon_s + gap + tw
+        rx = int(round(AVATAR_CX * s - total_w / 2))
+        _draw_cake_icon(draw, rx, BDAY_YC * s - icon_s // 2, icon_s, (*sec_rgb, 255))
+        bb = draw.textbbox((0, 0), bday_text, font=bday_font)
+        ty = int(round(BDAY_YC * s - (bb[3] - bb[1]) / 2 - bb[1]))
+        draw.text((rx + icon_s + gap, ty), bday_text, font=bday_font, fill=(*sec_rgb, 255))
 
-    px = cx0
-    for pill_text in pills:
-        tw = int(draw.textlength(pill_text, font=f_pill))
-        pw = tw + 22
-        if px + pw > cx1:
-            break
-        draw.rounded_rectangle((px, pills_y, px + pw, pills_y + 30), radius=10, fill=(*track_rgb, 210))
-        draw.text((px + 11, pills_y + 6), pill_text, font=f_pill, fill=text_rgb)
-        px += pw + 10
+    # 5. Statistics Panels (Side-by-side Chat & Voice by default; centered single panel if filtered/overall)
+    c = stats["chat"]
+    v = stats["voice"]
+    t = stats["total"]
+    c_xp_str = "MAX LEVEL" if c["at_max"] else f"{c['xp_into_level']:,} / {c['xp_for_next']:,} XP"
+    v_xp_str = "MAX LEVEL" if v["at_max"] else f"{v['xp_into_level']:,} / {v['xp_for_next']:,} XP"
+    t_xp_str = "MAX LEVEL" if t["at_max"] else f"{t['xp_into_level']:,} / {t['xp_for_next']:,} XP"
 
-    # Clip outer rounded corners cleanly
-    outer_mask = Image.new("L", (CARD_WIDTH, height), 0)
-    ImageDraw.Draw(outer_mask).rounded_rectangle((0, 0, CARD_WIDTH, height), radius=24, fill=255)
-    final_img = Image.new("RGBA", (CARD_WIDTH, height), (0, 0, 0, 0))
-    final_img.paste(canvas, (0, 0), outer_mask)
+    if view == "total":
+        single_w = (PANEL_W * 2 + PANEL_GAP) * s
+        _draw_stat_panel(
+            canvas, DUAL_LEFT_X0 * s, PANEL_Y0 * s, single_w, PANEL_H * s, s,
+            title="Overall Level",
+            level=t["level"],
+            row2_label="Messages & Voice",
+            row2_value=f"{stats['messages']:,}  •  {stats['voice_time']}",
+            row3_value=t_xp_str,
+            pct=t["pct"],
+            icon_type="chat",
+            accent_rgb=chat_rgb,
+            border_rgb=border_rgb,
+            primary_rgb=prim_rgb,
+            secondary_rgb=sec_rgb,
+            is_light=is_light,
+        )
+    elif view == "chat":
+        single_w = (PANEL_W * 2 + PANEL_GAP) * s
+        _draw_stat_panel(
+            canvas, DUAL_LEFT_X0 * s, PANEL_Y0 * s, single_w, PANEL_H * s, s,
+            title="Chat Level",
+            level=c["level"],
+            row2_label="Messages Sent",
+            row2_value=f"{stats['messages']:,}",
+            row3_value=c_xp_str,
+            pct=c["pct"],
+            icon_type="chat",
+            accent_rgb=chat_rgb,
+            border_rgb=border_rgb,
+            primary_rgb=prim_rgb,
+            secondary_rgb=sec_rgb,
+            is_light=is_light,
+        )
+    elif view == "voice":
+        single_w = (PANEL_W * 2 + PANEL_GAP) * s
+        _draw_stat_panel(
+            canvas, DUAL_LEFT_X0 * s, PANEL_Y0 * s, single_w, PANEL_H * s, s,
+            title="Voice Level",
+            level=v["level"],
+            row2_label="Time Spent in Voice",
+            row2_value=stats["voice_time"],
+            row3_value=v_xp_str,
+            pct=v["pct"],
+            icon_type="voice",
+            accent_rgb=voice_rgb,
+            border_rgb=border_rgb,
+            primary_rgb=prim_rgb,
+            secondary_rgb=sec_rgb,
+            is_light=is_light,
+        )
+    else:
+        _draw_stat_panel(
+            canvas, DUAL_LEFT_X0 * s, PANEL_Y0 * s, PANEL_W * s, PANEL_H * s, s,
+            title="Chat Level",
+            level=c["level"],
+            row2_label="Messages Sent",
+            row2_value=f"{stats['messages']:,}",
+            row3_value=c_xp_str,
+            pct=c["pct"],
+            icon_type="chat",
+            accent_rgb=chat_rgb,
+            border_rgb=border_rgb,
+            primary_rgb=prim_rgb,
+            secondary_rgb=sec_rgb,
+            is_light=is_light,
+        )
+        _draw_stat_panel(
+            canvas, DUAL_RIGHT_X0 * s, PANEL_Y0 * s, PANEL_W * s, PANEL_H * s, s,
+            title="Voice Level",
+            level=v["level"],
+            row2_label="Time Spent in Voice",
+            row2_value=stats["voice_time"],
+            row3_value=v_xp_str,
+            pct=v["pct"],
+            icon_type="voice",
+            accent_rgb=voice_rgb,
+            border_rgb=border_rgb,
+            primary_rgb=prim_rgb,
+            secondary_rgb=sec_rgb,
+            is_light=is_light,
+        )
 
+    # 6. Downsample 2x -> 1400x1120 crisp transparent PNG
+    final_img = canvas.resize((CARD_WIDTH, CARD_HEIGHT), Image.Resampling.LANCZOS)
     out = io.BytesIO()
     final_img.save(out, format="PNG")
     return out.getvalue()
@@ -669,7 +1107,7 @@ def _render_card_sync(
 # ==============================================================================
 
 async def generate_rank_card_file(member: discord.Member, view: str = "all") -> tuple[bool, discord.File | str]:
-    """Fetch user stats + birthday + card prefs and render a PNG discord.File."""
+    """Fetch user stats + birthday + card prefs and render a 1400x1120 transparent PNG discord.File."""
     db = get_db()
     if db is None:
         return False, "MongoDB is not connected right now."
@@ -688,11 +1126,7 @@ async def generate_rank_card_file(member: discord.Member, view: str = "all") -> 
     c_prog = get_progress("chat", chat_xp)
     v_prog = get_progress("voice", voice_xp)
 
-    t_prog["rank"] = await _get_rank("total_xp", total_xp)
-    c_prog["rank"] = await _get_rank("chat_xp", chat_xp)
-    v_prog["rank"] = await _get_rank("voice_xp", voice_xp)
-
-    # Pull birthday from existing "birthday" collection if saved (month & day only)
+    # Pull birthday from existing "birthday" collection if saved & not private (day + full month)
     bday_str = None
     bday_doc = await db["birthday"].find_one({"_id": "users"})
     if bday_doc:
@@ -701,9 +1135,7 @@ async def generate_rank_card_file(member: discord.Member, view: str = "all") -> 
             mo = int(entry.get("month", 0))
             dy = int(entry.get("day", 0))
             if 1 <= mo <= 12 and 1 <= dy <= 31:
-                bday_str = f"{MONTH_SHORT[mo]} {dy}"
-
-    joined_str = member.joined_at.strftime("%b %Y") if member.joined_at else None
+                bday_str = f"{dy} {MONTH_FULL[mo]}"
 
     stats = {
         "total": t_prog,
@@ -711,7 +1143,6 @@ async def generate_rank_card_file(member: discord.Member, view: str = "all") -> 
         "voice": v_prog,
         "messages": total_msgs,
         "voice_time": _format_voice_time(voice_ms),
-        "joined": joined_str,
         "birthday": bday_str,
     }
 
@@ -719,7 +1150,7 @@ async def generate_rank_card_file(member: discord.Member, view: str = "all") -> 
 
     avatar_bytes = None
     try:
-        avatar_bytes = await member.display_avatar.replace(size=256, format="png").read()
+        avatar_bytes = await member.display_avatar.replace(size=512, format="png").read()
     except Exception:
         pass
 
@@ -733,9 +1164,11 @@ async def generate_rank_card_file(member: discord.Member, view: str = "all") -> 
     else:
         effective_view = "chat_voice"
 
+    display_name = getattr(member, "nick", None) or member.display_name or member.name
+
     png_bytes = await asyncio.to_thread(
         _render_card_sync,
-        member.display_name,
+        display_name,
         member.name,
         avatar_bytes,
         effective_view,
@@ -751,36 +1184,28 @@ async def generate_rank_card_file(member: discord.Member, view: str = "all") -> 
 # ==============================================================================
 
 _THEME_LABELS = {
+    "deep_purple": "Deep Purple (Default)",
     "midnight": "Midnight (Dark Navy)",
     "sakura": "Sakura (Anime Pink/Plum)",
     "paper": "Paper (Clean Light)",
     "custom": "Custom Colors",
 }
 
-_BAR_LABELS = {
-    "rounded": "Rounded",
-    "square": "Square",
-    "striped": "Striped",
-}
-
 _STAT_PILL_OPTIONS = [
-    ("Messages Count", "show_messages"),
-    ("Voice Time", "show_voice"),
-    ("Server Join Date", "show_joined"),
     ("Birthday", "show_birthday"),
 ]
 
 
 class RankCardColorsModal(discord.ui.Modal, title="Custom Rank Card Colors"):
-    accent_input = discord.ui.TextInput(
-        label="Accent Color (6-digit hex, optional)",
-        placeholder="#f472b6",
+    bg_input = discord.ui.TextInput(
+        label="Primary Card Color (6-digit hex)",
+        placeholder="#351747",
         required=False,
         max_length=7,
     )
-    bg_input = discord.ui.TextInput(
-        label="Background Color (6-digit hex, optional)",
-        placeholder="#141824",
+    accent_input = discord.ui.TextInput(
+        label="Chat Accent Color (6-digit hex, optional)",
+        placeholder="#bf8af5",
         required=False,
         max_length=7,
     )
@@ -788,38 +1213,38 @@ class RankCardColorsModal(discord.ui.Modal, title="Custom Rank Card Colors"):
     def __init__(self, parent_view: "RankCardSetView"):
         super().__init__()
         self.parent_view = parent_view
-        if parent_view.draft.get("accent_color"):
-            self.accent_input.default = parent_view.draft["accent_color"]
         if parent_view.draft.get("bg_color"):
             self.bg_input.default = parent_view.draft["bg_color"]
+        if parent_view.draft.get("accent_color"):
+            self.accent_input.default = parent_view.draft["accent_color"]
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
-        raw_accent = self.accent_input.value.strip()
         raw_bg = self.bg_input.value.strip()
-
-        if raw_accent:
-            norm_accent = _normalize_hex(raw_accent)
-            if not norm_accent:
-                await interaction.response.send_message(
-                    view=v2_card("❌ Invalid accent color. Use a 6-digit hex code like `#f472b6`.", accent=discord.Color.red()),
-                    ephemeral=True,
-                )
-                return
-            self.parent_view.draft["accent_color"] = norm_accent
-        else:
-            self.parent_view.draft["accent_color"] = None
+        raw_accent = self.accent_input.value.strip()
 
         if raw_bg:
             norm_bg = _normalize_hex(raw_bg)
             if not norm_bg:
                 await interaction.response.send_message(
-                    view=v2_card("❌ Invalid background color. Use a 6-digit hex code like `#141824`.", accent=discord.Color.red()),
+                    view=v2_card("❌ Invalid primary card color. Use a 6-digit hex code like `#351747`.", accent=discord.Color.red()),
                     ephemeral=True,
                 )
                 return
             self.parent_view.draft["bg_color"] = norm_bg
         else:
             self.parent_view.draft["bg_color"] = None
+
+        if raw_accent:
+            norm_accent = _normalize_hex(raw_accent)
+            if not norm_accent:
+                await interaction.response.send_message(
+                    view=v2_card("❌ Invalid accent color. Use a 6-digit hex code like `#bf8af5`.", accent=discord.Color.red()),
+                    ephemeral=True,
+                )
+                return
+            self.parent_view.draft["accent_color"] = norm_accent
+        else:
+            self.parent_view.draft["accent_color"] = None
 
         self.parent_view.draft["theme"] = "custom"
         self.parent_view._render()
@@ -836,23 +1261,17 @@ class RankCardSetView(OwnedLayoutView):
 
     def _render(self) -> None:
         self.clear_items()
-        theme = self.draft.get("theme", "midnight")
-        bar_style = self.draft.get("bar_style", "rounded")
+        theme = self.draft.get("theme", "deep_purple")
         accent = self.draft.get("accent_color") or "Theme Default"
         bg = self.draft.get("bg_color") or "Theme Default"
-
-        enabled_pills = [
-            label for label, key in _STAT_PILL_OPTIONS if self.draft.get(key, True)
-        ]
-        pills_summary = ", ".join(enabled_pills) if enabled_pills else "None"
+        show_bday = bool(self.draft.get("show_birthday", True))
 
         summary_lines = [
             f"**Theme:** **{_THEME_LABELS.get(theme, theme)}**",
-            f"**Bar Style:** **{_BAR_LABELS.get(bar_style, bar_style)}**",
-            f"**Visible Stats:** {pills_summary}",
+            f"**Birthday Row:** **{'Visible' if show_bday else 'Hidden'}**",
         ]
         if theme == "custom":
-            summary_lines.append(f"**Custom Colors:** Accent `{accent}` • Background `{bg}`")
+            summary_lines.append(f"**Custom Colors:** Primary `{bg}` • Accent `{accent}`")
         summary_lines.append("-# Use `/rankcard bg` to upload or remove a custom background image.")
 
         container = discord.ui.Container(accent_color=ACCENT_PRIMARY)
@@ -888,55 +1307,26 @@ class RankCardSetView(OwnedLayoutView):
         theme_select.callback = on_theme
         container.add_item(discord.ui.ActionRow(theme_select))
 
-        # 2. Bar style dropdown
-        bar_select = discord.ui.Select(
-            placeholder="Select a progress bar style...",
+        # 2. Birthday visibility dropdown
+        bday_select = discord.ui.Select(
+            placeholder="Birthday visibility...",
             min_values=1,
             max_values=1,
             options=[
-                discord.SelectOption(
-                    label=label,
-                    value=val,
-                    default=(bar_style == val),
-                )
-                for val, label in _BAR_LABELS.items()
+                discord.SelectOption(label="Show Birthday", value="show", default=show_bday),
+                discord.SelectOption(label="Hide Birthday", value="hide", default=(not show_bday)),
             ],
         )
 
-        async def on_bar(interaction: discord.Interaction) -> None:
-            self.draft["bar_style"] = bar_select.values[0]
+        async def on_bday(interaction: discord.Interaction) -> None:
+            self.draft["show_birthday"] = (bday_select.values[0] == "show")
             self._render()
             await interaction.response.edit_message(view=self)
 
-        bar_select.callback = on_bar
-        container.add_item(discord.ui.ActionRow(bar_select))
+        bday_select.callback = on_bday
+        container.add_item(discord.ui.ActionRow(bday_select))
 
-        # 3. Visible stat pills multi-select dropdown
-        stats_select = discord.ui.Select(
-            placeholder="Choose which stat pills to show...",
-            min_values=0,
-            max_values=len(_STAT_PILL_OPTIONS),
-            options=[
-                discord.SelectOption(
-                    label=label,
-                    value=key,
-                    default=bool(self.draft.get(key, True)),
-                )
-                for label, key in _STAT_PILL_OPTIONS
-            ],
-        )
-
-        async def on_stats(interaction: discord.Interaction) -> None:
-            selected = set(stats_select.values)
-            for _, key in _STAT_PILL_OPTIONS:
-                self.draft[key] = key in selected
-            self._render()
-            await interaction.response.edit_message(view=self)
-
-        stats_select.callback = on_stats
-        container.add_item(discord.ui.ActionRow(stats_select))
-
-        # 4. Optional custom hex colors modal button when Custom theme is active
+        # 3. Custom hex colors button (only shown when Custom Colors theme is selected)
         if theme == "custom":
             color_btn = discord.ui.Button(
                 label="🎨 Edit Custom Colors",
@@ -949,7 +1339,7 @@ class RankCardSetView(OwnedLayoutView):
             color_btn.callback = on_colors
             container.add_item(discord.ui.ActionRow(color_btn))
 
-        # 5. Footer actions: Exit (Red left) & Confirm & Save (Green right)
+        # 4. Footer actions: Exit (Red left) & Confirm & Save (Green right)
         exit_btn = discord.ui.Button(label="Exit", style=discord.ButtonStyle.danger)
         save_btn = discord.ui.Button(label="Confirm & Save", style=discord.ButtonStyle.success)
 
@@ -970,21 +1360,14 @@ class RankCardSetView(OwnedLayoutView):
                     theme=self.draft.get("theme"),
                     accent_color=self.draft.get("accent_color"),
                     bg_color=self.draft.get("bg_color"),
-                    bar_style=self.draft.get("bar_style"),
-                    show_messages=self.draft.get("show_messages"),
-                    show_voice=self.draft.get("show_voice"),
-                    show_joined=self.draft.get("show_joined"),
                     show_birthday=self.draft.get("show_birthday"),
                 )
                 self.stop()
                 if ok:
-                    saved_theme = _THEME_LABELS.get(self.draft.get("theme", "midnight"), "Midnight")
-                    saved_bar = _BAR_LABELS.get(self.draft.get("bar_style", "rounded"), "Rounded")
-                    enabled = [lbl for lbl, k in _STAT_PILL_OPTIONS if self.draft.get(k, True)]
+                    saved_theme = _THEME_LABELS.get(self.draft.get("theme", "deep_purple"), "Deep Purple (Default)")
                     summary = (
                         f"✅ **Saved your rank card settings!**\n"
-                        f"Theme: **{saved_theme}** • Bar Style: **{saved_bar}**\n"
-                        f"Visible Stats: **{', '.join(enabled) if enabled else 'None'}**\n"
+                        f"Theme: **{saved_theme}** • Birthday: **{'Visible' if self.draft.get('show_birthday', True) else 'Hidden'}**\n"
                         f"-# Run `/rank` to preview your updated card."
                     )
                     await interaction.response.edit_message(
