@@ -3,6 +3,7 @@ import copy
 import io
 import os
 import re
+import unicodedata
 from pathlib import Path
 
 import discord
@@ -165,6 +166,141 @@ def _truncate_text(draw: ImageDraw.ImageDraw, text: str, font, max_width: int) -
     while trimmed and draw.textlength(trimmed + ellipsis, font=font) > max_width:
         trimmed = trimmed[:-1]
     return (trimmed + ellipsis) if trimmed else ellipsis
+
+
+# Script-aware Unicode fallback fonts (zero extra Python dependencies)
+_FALLBACK_FONT_CANDIDATES: dict[str, list[str]] = {
+    "bengali": [
+        "/usr/share/fonts/truetype/noto/NotoSansBengali-Bold.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansBengali-Regular.ttf",
+        "/usr/share/fonts/truetype/lohit-bengali/Lohit-Bengali.ttf",
+        r"C:\Windows\Fonts\NirmalaB.ttf",
+        r"C:\Windows\Fonts\Nirmala.ttf",
+    ],
+    "devanagari": [
+        "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Bold.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansDevanagari-Regular.ttf",
+        "/usr/share/fonts/truetype/lohit-devanagari/Lohit-Devanagari.ttf",
+        r"C:\Windows\Fonts\NirmalaB.ttf",
+        r"C:\Windows\Fonts\Nirmala.ttf",
+    ],
+    "cjk": [
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Bold.ttc",
+        "/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Bold.ttc",
+        "/usr/share/fonts/truetype/noto/NotoSansCJK-Regular.ttc",
+        "/usr/share/fonts/truetype/wqy/wqy-zenhei.ttc",
+        r"C:\Windows\Fonts\YuGothB.ttc",
+        r"C:\Windows\Fonts\YuGothM.ttc",
+        r"C:\Windows\Fonts\meiryob.ttc",
+        r"C:\Windows\Fonts\msyhbd.ttc",
+        r"C:\Windows\Fonts\malgunbd.ttf",
+    ],
+    "arabic": [
+        "/usr/share/fonts/truetype/noto/NotoSansArabic-Bold.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansArabic-Regular.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        r"C:\Windows\Fonts\arialbd.ttf",
+    ],
+    "symbols": [
+        "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansSymbols-Bold.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf",
+        r"C:\Windows\Fonts\seguisym.ttf",
+    ],
+}
+
+_fallback_cache: dict[tuple[str, int], ImageFont.FreeTypeFont | None] = {}
+
+
+def _get_fallback_font(script: str, size: int) -> ImageFont.FreeTypeFont | None:
+    key = (script, size)
+    if key in _fallback_cache:
+        return _fallback_cache[key]
+    for path in _FALLBACK_FONT_CANDIDATES.get(script, []):
+        if os.path.exists(path):
+            try:
+                loaded = ImageFont.truetype(path, size=size)
+                _fallback_cache[key] = loaded
+                return loaded
+            except Exception:
+                continue
+    _fallback_cache[key] = None
+    return None
+
+
+def _script_for_char(ch: str) -> str | None:
+    cp = ord(ch)
+    if 0x0980 <= cp <= 0x09FF:
+        return "bengali"
+    if 0x0900 <= cp <= 0x097F:
+        return "devanagari"
+    if (
+        0x3000 <= cp <= 0x30FF  # CJK punctuation, Hiragana, Katakana
+        or 0x3400 <= cp <= 0x4DBF  # CJK Ext A
+        or 0x4E00 <= cp <= 0x9FFF  # CJK Unified Ideographs
+        or 0xAC00 <= cp <= 0xD7AF  # Hangul Syllables
+        or 0xFF00 <= cp <= 0xFFEF  # Fullwidth forms
+    ):
+        return "cjk"
+    if 0x0600 <= cp <= 0x06FF or 0x0750 <= cp <= 0x077F or 0xFB50 <= cp <= 0xFEFC:
+        return "arabic"
+    if cp >= 0x2000 and not ch.isspace():
+        return "symbols"
+    return None
+
+
+def _normalize_display_text(text: str) -> str:
+    """Convert fancy math/styled Unicode letters (e.g. 𝓐𝓵𝓲𝓬𝓮) to readable letters while keeping real scripts."""
+    normalized = unicodedata.normalize("NFKC", text)
+    return normalized if normalized.strip() else text
+
+
+def _draw_text_with_fallback(
+    draw: ImageDraw.ImageDraw,
+    pos: tuple[int, int],
+    text: str,
+    primary_font,
+    size: int,
+    fill: tuple[int, int, int],
+    max_width: int,
+) -> None:
+    """Draw text using script-appropriate fallback fonts, truncating cleanly to max_width."""
+    text = _normalize_display_text(text)
+    char_fonts = []
+    for ch in text:
+        script = _script_for_char(ch)
+        fb = _get_fallback_font(script, size) if script else None
+        char_fonts.append((ch, fb or primary_font))
+
+    def _measure(items) -> float:
+        return sum(draw.textlength(c, font=f) for c, f in items)
+
+    if _measure(char_fonts) > max_width:
+        ellipsis = "..."
+        ell_w = draw.textlength(ellipsis, font=primary_font)
+        trimmed = char_fonts
+        while trimmed and _measure(trimmed) + ell_w > max_width:
+            trimmed = trimmed[:-1]
+        char_fonts = trimmed + [(c, primary_font) for c in ellipsis]
+
+    # Group contiguous characters sharing the same font for crisp kerning
+    x, y = pos
+    run_text = []
+    run_font = None
+    for ch, f in char_fonts:
+        if f is run_font:
+            run_text.append(ch)
+        else:
+            if run_text and run_font is not None:
+                s = "".join(run_text)
+                draw.text((x, y), s, font=run_font, fill=fill)
+                x += int(draw.textlength(s, font=run_font))
+            run_text = [ch]
+            run_font = f
+    if run_text and run_font is not None:
+        draw.text((x, y), "".join(run_text), font=run_font, fill=fill)
+
 
 
 # ==============================================================================
@@ -534,8 +670,7 @@ def _render_card_sync(
 
     if is_dual:
         # Dual-track (Chat & Voice) layout safely spaced within 348px height (panel: 22..326)
-        name_clean = _truncate_text(draw, display_name, f_name, cw)
-        draw.text((cx0, py0 + 24), name_clean, font=f_name, fill=text_rgb)
+        _draw_text_with_fallback(draw, (cx0, py0 + 24), display_name, f_name, 30, text_rgb, cw)
         tag_clean = _truncate_text(draw, f"@{username}", f_tag, cw)
         draw.text((cx0, py0 + 62), tag_clean, font=f_tag, fill=muted_rgb)
 
@@ -583,8 +718,7 @@ def _render_card_sync(
         draw.text((bx0 + 14, by0 + 7), badge_text, font=f_badge, fill=text_rgb if not is_light else accent_rgb)
 
         avail_name_w = max(110, cw - bw - 18)
-        name_clean = _truncate_text(draw, display_name, f_name, avail_name_w)
-        draw.text((cx0, py0 + 22), name_clean, font=f_name, fill=text_rgb)
+        _draw_text_with_fallback(draw, (cx0, py0 + 22), display_name, f_name, 30, text_rgb, avail_name_w)
         tag_clean = _truncate_text(draw, f"@{username}", f_tag, avail_name_w)
         draw.text((cx0, py0 + 60), tag_clean, font=f_tag, fill=muted_rgb)
 
