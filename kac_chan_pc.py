@@ -55,6 +55,7 @@ from functions.leveling import (
 )
 from functions.persona import ensure_persona_sections, start_persona_loop
 from functions.rank_card import (
+    build_rankcard_set_panel,
     generate_rank_card_file,
     reset_card_prefs,
     save_card_background,
@@ -570,53 +571,15 @@ rankcard_group = app_commands.Group(
 )
 
 
-@rankcard_group.command(name="set", description="Customize your PNG rank card theme, colors, bar style, and stats")
-@app_commands.describe(
-    theme="Preset theme (or Custom to use your own hex colors)",
-    bar_style="Progress bar appearance",
-    accent_color="Custom hex accent color (e.g. #f472b6)",
-    bg_color="Custom hex background color (e.g. #141824)",
-    show_messages="Show message count pill",
-    show_voice="Show voice time pill",
-    show_joined="Show server join date pill",
-    show_birthday="Show saved birthday pill",
-)
-@app_commands.choices(
-    theme=[
-        app_commands.Choice(name="Midnight (Dark Navy)", value="midnight"),
-        app_commands.Choice(name="Sakura (Anime Pink/Plum)", value="sakura"),
-        app_commands.Choice(name="Paper (Clean Light)", value="paper"),
-        app_commands.Choice(name="Custom Colors", value="custom"),
-    ],
-    bar_style=[
-        app_commands.Choice(name="Rounded", value="rounded"),
-        app_commands.Choice(name="Square", value="square"),
-        app_commands.Choice(name="Striped", value="striped"),
-    ],
-)
-async def rankcard_set(
-    interaction: discord.Interaction,
-    theme: str | None = None,
-    bar_style: str | None = None,
-    accent_color: str | None = None,
-    bg_color: str | None = None,
-    show_messages: bool | None = None,
-    show_voice: bool | None = None,
-    show_joined: bool | None = None,
-    show_birthday: bool | None = None,
-):
-    _, reply = await save_card_prefs(
-        interaction.user.id,
-        theme=theme,
-        accent_color=accent_color,
-        bg_color=bg_color,
-        bar_style=bar_style,
-        show_messages=show_messages,
-        show_voice=show_voice,
-        show_joined=show_joined,
-        show_birthday=show_birthday,
-    )
-    await interaction.response.send_message(reply, ephemeral=True)
+@rankcard_group.command(name="set", description="Customize your PNG rank card interactively")
+async def rankcard_set(interaction: discord.Interaction):
+    ok, result = await build_rankcard_set_panel(interaction.user.id)
+    if ok:
+        await interaction.response.send_message(view=result, ephemeral=True)
+        if isinstance(result, OwnedLayoutView):
+            result.message = await interaction.original_response()
+    else:
+        await interaction.response.send_message(view=v2_error(result), ephemeral=True)
 
 
 @rankcard_group.command(name="bg", description="Upload a custom background image for your rank card (or leave empty to remove)")

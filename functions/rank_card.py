@@ -20,6 +20,7 @@ from functions.leveling import (
     get_display_mode,
     get_progress,
 )
+from functions.ui import ACCENT_PRIMARY, OwnedLayoutView, v2_card
 
 CARD_WIDTH = 920
 CARD_HEIGHT_ALL = 348
@@ -743,3 +744,270 @@ async def generate_rank_card_file(member: discord.Member, view: str = "all") -> 
     )
 
     return True, discord.File(io.BytesIO(png_bytes), filename=f"rank_{member.id}.png")
+
+
+# ==============================================================================
+# INTERACTIVE /rankcard set PANEL (COMPONENTS V2)
+# ==============================================================================
+
+_THEME_LABELS = {
+    "midnight": "Midnight (Dark Navy)",
+    "sakura": "Sakura (Anime Pink/Plum)",
+    "paper": "Paper (Clean Light)",
+    "custom": "Custom Colors",
+}
+
+_BAR_LABELS = {
+    "rounded": "Rounded",
+    "square": "Square",
+    "striped": "Striped",
+}
+
+_STAT_PILL_OPTIONS = [
+    ("Messages Count", "show_messages"),
+    ("Voice Time", "show_voice"),
+    ("Server Join Date", "show_joined"),
+    ("Birthday", "show_birthday"),
+]
+
+
+class RankCardColorsModal(discord.ui.Modal, title="Custom Rank Card Colors"):
+    accent_input = discord.ui.TextInput(
+        label="Accent Color (6-digit hex, optional)",
+        placeholder="#f472b6",
+        required=False,
+        max_length=7,
+    )
+    bg_input = discord.ui.TextInput(
+        label="Background Color (6-digit hex, optional)",
+        placeholder="#141824",
+        required=False,
+        max_length=7,
+    )
+
+    def __init__(self, parent_view: "RankCardSetView"):
+        super().__init__()
+        self.parent_view = parent_view
+        if parent_view.draft.get("accent_color"):
+            self.accent_input.default = parent_view.draft["accent_color"]
+        if parent_view.draft.get("bg_color"):
+            self.bg_input.default = parent_view.draft["bg_color"]
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        raw_accent = self.accent_input.value.strip()
+        raw_bg = self.bg_input.value.strip()
+
+        if raw_accent:
+            norm_accent = _normalize_hex(raw_accent)
+            if not norm_accent:
+                await interaction.response.send_message(
+                    view=v2_card("❌ Invalid accent color. Use a 6-digit hex code like `#f472b6`.", accent=discord.Color.red()),
+                    ephemeral=True,
+                )
+                return
+            self.parent_view.draft["accent_color"] = norm_accent
+        else:
+            self.parent_view.draft["accent_color"] = None
+
+        if raw_bg:
+            norm_bg = _normalize_hex(raw_bg)
+            if not norm_bg:
+                await interaction.response.send_message(
+                    view=v2_card("❌ Invalid background color. Use a 6-digit hex code like `#141824`.", accent=discord.Color.red()),
+                    ephemeral=True,
+                )
+                return
+            self.parent_view.draft["bg_color"] = norm_bg
+        else:
+            self.parent_view.draft["bg_color"] = None
+
+        self.parent_view.draft["theme"] = "custom"
+        self.parent_view._render()
+        await interaction.response.edit_message(view=self.parent_view)
+
+
+class RankCardSetView(OwnedLayoutView):
+    """Interactive Components V2 customization panel for /rankcard set."""
+
+    def __init__(self, owner_id: int, initial_prefs: dict):
+        super().__init__(owner_id=owner_id, timeout=300)
+        self.draft = copy.deepcopy(initial_prefs)
+        self._render()
+
+    def _render(self) -> None:
+        self.clear_items()
+        theme = self.draft.get("theme", "midnight")
+        bar_style = self.draft.get("bar_style", "rounded")
+        accent = self.draft.get("accent_color") or "Theme Default"
+        bg = self.draft.get("bg_color") or "Theme Default"
+
+        enabled_pills = [
+            label for label, key in _STAT_PILL_OPTIONS if self.draft.get(key, True)
+        ]
+        pills_summary = ", ".join(enabled_pills) if enabled_pills else "None"
+
+        summary_lines = [
+            f"**Theme:** **{_THEME_LABELS.get(theme, theme)}**",
+            f"**Bar Style:** **{_BAR_LABELS.get(bar_style, bar_style)}**",
+            f"**Visible Stats:** {pills_summary}",
+        ]
+        if theme == "custom":
+            summary_lines.append(f"**Custom Colors:** Accent `{accent}` • Background `{bg}`")
+        summary_lines.append("-# Use `/rankcard bg` to upload or remove a custom background image.")
+
+        container = discord.ui.Container(accent_color=ACCENT_PRIMARY)
+        container.add_item(discord.ui.TextDisplay("### 🖼️ Rank Card Customization"))
+        container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
+        container.add_item(discord.ui.TextDisplay("\n".join(summary_lines)))
+        container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
+
+        # 1. Theme dropdown
+        theme_select = discord.ui.Select(
+            placeholder="Select a card theme...",
+            min_values=1,
+            max_values=1,
+            options=[
+                discord.SelectOption(
+                    label=label,
+                    value=val,
+                    default=(theme == val),
+                )
+                for val, label in _THEME_LABELS.items()
+            ],
+        )
+
+        async def on_theme(interaction: discord.Interaction) -> None:
+            chosen = theme_select.values[0]
+            self.draft["theme"] = chosen
+            if chosen != "custom":
+                self.draft["accent_color"] = None
+                self.draft["bg_color"] = None
+            self._render()
+            await interaction.response.edit_message(view=self)
+
+        theme_select.callback = on_theme
+        container.add_item(discord.ui.ActionRow(theme_select))
+
+        # 2. Bar style dropdown
+        bar_select = discord.ui.Select(
+            placeholder="Select a progress bar style...",
+            min_values=1,
+            max_values=1,
+            options=[
+                discord.SelectOption(
+                    label=label,
+                    value=val,
+                    default=(bar_style == val),
+                )
+                for val, label in _BAR_LABELS.items()
+            ],
+        )
+
+        async def on_bar(interaction: discord.Interaction) -> None:
+            self.draft["bar_style"] = bar_select.values[0]
+            self._render()
+            await interaction.response.edit_message(view=self)
+
+        bar_select.callback = on_bar
+        container.add_item(discord.ui.ActionRow(bar_select))
+
+        # 3. Visible stat pills multi-select dropdown
+        stats_select = discord.ui.Select(
+            placeholder="Choose which stat pills to show...",
+            min_values=0,
+            max_values=len(_STAT_PILL_OPTIONS),
+            options=[
+                discord.SelectOption(
+                    label=label,
+                    value=key,
+                    default=bool(self.draft.get(key, True)),
+                )
+                for label, key in _STAT_PILL_OPTIONS
+            ],
+        )
+
+        async def on_stats(interaction: discord.Interaction) -> None:
+            selected = set(stats_select.values)
+            for _, key in _STAT_PILL_OPTIONS:
+                self.draft[key] = key in selected
+            self._render()
+            await interaction.response.edit_message(view=self)
+
+        stats_select.callback = on_stats
+        container.add_item(discord.ui.ActionRow(stats_select))
+
+        # 4. Optional custom hex colors modal button when Custom theme is active
+        if theme == "custom":
+            color_btn = discord.ui.Button(
+                label="🎨 Edit Custom Colors",
+                style=discord.ButtonStyle.secondary,
+            )
+
+            async def on_colors(interaction: discord.Interaction) -> None:
+                await interaction.response.send_modal(RankCardColorsModal(self))
+
+            color_btn.callback = on_colors
+            container.add_item(discord.ui.ActionRow(color_btn))
+
+        # 5. Footer actions: Exit (Red left) & Confirm & Save (Green right)
+        exit_btn = discord.ui.Button(label="Exit", style=discord.ButtonStyle.danger)
+        save_btn = discord.ui.Button(label="Confirm & Save", style=discord.ButtonStyle.success)
+
+        async def on_exit(interaction: discord.Interaction) -> None:
+            self.stop()
+            await interaction.response.edit_message(
+                view=v2_card("✖️ Closed rank card customization without saving.", accent=discord.Color.light_grey())
+            )
+
+        async def on_save(interaction: discord.Interaction) -> None:
+            if self._locked:
+                await interaction.response.defer()
+                return
+            self._locked = True
+            try:
+                ok, msg = await save_card_prefs(
+                    self.owner_id,
+                    theme=self.draft.get("theme"),
+                    accent_color=self.draft.get("accent_color"),
+                    bg_color=self.draft.get("bg_color"),
+                    bar_style=self.draft.get("bar_style"),
+                    show_messages=self.draft.get("show_messages"),
+                    show_voice=self.draft.get("show_voice"),
+                    show_joined=self.draft.get("show_joined"),
+                    show_birthday=self.draft.get("show_birthday"),
+                )
+                self.stop()
+                if ok:
+                    saved_theme = _THEME_LABELS.get(self.draft.get("theme", "midnight"), "Midnight")
+                    saved_bar = _BAR_LABELS.get(self.draft.get("bar_style", "rounded"), "Rounded")
+                    enabled = [lbl for lbl, k in _STAT_PILL_OPTIONS if self.draft.get(k, True)]
+                    summary = (
+                        f"✅ **Saved your rank card settings!**\n"
+                        f"Theme: **{saved_theme}** • Bar Style: **{saved_bar}**\n"
+                        f"Visible Stats: **{', '.join(enabled) if enabled else 'None'}**\n"
+                        f"-# Run `/rank` to preview your updated card."
+                    )
+                    await interaction.response.edit_message(
+                        view=v2_card(summary, title="### 🖼️ Rank Card Saved", accent=discord.Color.green())
+                    )
+                else:
+                    await interaction.response.edit_message(
+                        view=v2_card(f"❌ {msg}", accent=discord.Color.red())
+                    )
+            finally:
+                self._locked = False
+
+        exit_btn.callback = on_exit
+        save_btn.callback = on_save
+        container.add_item(discord.ui.ActionRow(exit_btn, save_btn))
+
+        self.add_item(container)
+
+
+async def build_rankcard_set_panel(owner_id: int) -> tuple[bool, discord.ui.LayoutView | str]:
+    """Build interactive Components V2 customization panel for /rankcard set."""
+    db = get_db()
+    if db is None:
+        return False, "MongoDB is not connected right now."
+    prefs = await get_card_prefs(owner_id)
+    return True, RankCardSetView(owner_id=owner_id, initial_prefs=prefs)
