@@ -46,9 +46,11 @@ from functions.leveling import (
     build_xp_modify_panel,
     ensure_leveling_sections,
     flush_all_voice_sessions,
+    get_display_mode,
     get_voice_runtime_stats,
     handle_chat_xp,
     handle_voice_state_update,
+    set_display_mode_callback,
     start_voice_xp_loop,
 )
 from functions.persona import ensure_persona_sections, start_persona_loop
@@ -137,6 +139,8 @@ async def on_ready():
         await register_role_views(client)
         start_persona_loop(client)
         start_voice_xp_loop(client)
+        set_display_mode_callback(_sync_display_mode_commands)
+        register_display_mode_commands()
         if GUILD_ID.isdigit():
             guild = discord.Object(id=int(GUILD_ID))
             client.tree.copy_global_to(guild=guild)
@@ -385,44 +389,122 @@ client.tree.add_command(bday_admin_group)
 
 
 # 6. Leveling (Chat & Voice XP, Curves & Multipliers)
-@client.tree.command(name="level", description="View your (or a member's) Chat, Voice, and Total level")
-@app_commands.guild_only()
-@app_commands.describe(user="Member to check (defaults to yourself)", view="Show all together or filter to one category")
-@app_commands.choices(
-    view=[
-        app_commands.Choice(name="All (Total + Chat + Voice)", value="all"),
-        app_commands.Choice(name="Total (Overall)", value="total"),
-        app_commands.Choice(name="Chat Only", value="chat"),
-        app_commands.Choice(name="Voice Only", value="voice"),
-    ]
-)
-async def level_cmd(interaction: discord.Interaction, user: discord.Member | None = None, view: str = "all"):
-    target = user or interaction.user
-    ok, result = await build_level_view(target, view)
-    if ok:
-        await interaction.response.send_message(view=result)
+def register_display_mode_commands(guild: discord.abc.Snowflake | None = None) -> None:
+    """Register /level, /leaderboard, and /rank with parameters matching server display_mode."""
+    for name in ("level", "leaderboard", "rank"):
+        client.tree.remove_command(name)
+        if guild is not None:
+            client.tree.remove_command(name, guild=guild)
+
+    mode = get_display_mode()
+
+    if mode == "overall":
+        @client.tree.command(name="level", description="View your (or a member's) level")
+        @app_commands.guild_only()
+        @app_commands.describe(user="Member to check (defaults to yourself)")
+        async def level_cmd(interaction: discord.Interaction, user: discord.Member | None = None):
+            target = user or interaction.user
+            ok, result = await build_level_view(target, "overall")
+            if ok:
+                await interaction.response.send_message(view=result)
+            else:
+                await interaction.response.send_message(view=v2_error(result), ephemeral=True)
+
+        @client.tree.command(name="leaderboard", description="View the server XP leaderboard")
+        @app_commands.guild_only()
+        @app_commands.describe(page="Optional page number (15 members/page; > max goes to last page)")
+        async def leaderboard_cmd(interaction: discord.Interaction, page: int | None = None):
+            ok, result = await build_leaderboard_view(
+                interaction.guild,
+                "total",
+                page=1 if page is None else page,
+                per_page=15,
+                owner_id=interaction.user.id,
+            )
+            if ok:
+                await interaction.response.send_message(view=result)
+                if isinstance(result, OwnedLayoutView):
+                    result.message = await interaction.original_response()
+            else:
+                await interaction.response.send_message(view=v2_error(result), ephemeral=True)
+
+        @client.tree.command(name="rank", description="View your (or a member's) custom PNG rank card")
+        @app_commands.guild_only()
+        @app_commands.describe(user="Member to check (defaults to yourself)")
+        async def rank_cmd(interaction: discord.Interaction, user: discord.Member | None = None):
+            await interaction.response.defer()
+            target = user or interaction.user
+            ok, result = await generate_rank_card_file(target, "total")
+            if ok:
+                await interaction.followup.send(file=result)
+            else:
+                await interaction.followup.send(result, ephemeral=True)
     else:
-        await interaction.response.send_message(view=v2_error(result), ephemeral=True)
+        _cv_choices = [
+            app_commands.Choice(name="Both", value="auto"),
+            app_commands.Choice(name="Chat XP", value="chat"),
+            app_commands.Choice(name="Voice XP", value="voice"),
+        ]
+
+        @client.tree.command(name="level", description="View your (or a member's) level")
+        @app_commands.guild_only()
+        @app_commands.describe(user="Member to check (defaults to yourself)", view="Choose Both, Chat XP, or Voice XP")
+        @app_commands.choices(view=_cv_choices)
+        async def level_cmd(interaction: discord.Interaction, user: discord.Member | None = None, view: str = "auto"):
+            target = user or interaction.user
+            ok, result = await build_level_view(target, view)
+            if ok:
+                await interaction.response.send_message(view=result)
+            else:
+                await interaction.response.send_message(view=v2_error(result), ephemeral=True)
+
+        @client.tree.command(name="leaderboard", description="View the server XP leaderboard")
+        @app_commands.guild_only()
+        @app_commands.describe(
+            category="Choose Both, Chat XP, or Voice XP",
+            page="Optional page number (15 members/page; > max goes to last page)",
+        )
+        @app_commands.choices(category=_cv_choices)
+        async def leaderboard_cmd(interaction: discord.Interaction, category: str = "auto", page: int | None = None):
+            ok, result = await build_leaderboard_view(
+                interaction.guild,
+                category,
+                page=1 if page is None else page,
+                per_page=15,
+                owner_id=interaction.user.id,
+            )
+            if ok:
+                await interaction.response.send_message(view=result)
+                if isinstance(result, OwnedLayoutView):
+                    result.message = await interaction.original_response()
+            else:
+                await interaction.response.send_message(view=v2_error(result), ephemeral=True)
+
+        @client.tree.command(name="rank", description="View your (or a member's) custom PNG rank card")
+        @app_commands.guild_only()
+        @app_commands.describe(user="Member to check (defaults to yourself)", view="Choose Both, Chat XP, or Voice XP")
+        @app_commands.choices(view=_cv_choices)
+        async def rank_cmd(interaction: discord.Interaction, user: discord.Member | None = None, view: str = "auto"):
+            await interaction.response.defer()
+            target = user or interaction.user
+            ok, result = await generate_rank_card_file(target, view)
+            if ok:
+                await interaction.followup.send(file=result)
+            else:
+                await interaction.followup.send(result, ephemeral=True)
 
 
-@client.tree.command(name="leaderboard", description="View the server XP leaderboard")
-@app_commands.guild_only()
-@app_commands.describe(category="Rank by Total, Chat, or Voice XP", page="Page number (10 members per page)")
-@app_commands.choices(
-    category=[
-        app_commands.Choice(name="Total (Chat + Voice)", value="total"),
-        app_commands.Choice(name="Chat XP", value="chat"),
-        app_commands.Choice(name="Voice XP", value="voice"),
-    ]
-)
-async def leaderboard_cmd(interaction: discord.Interaction, category: str = "total", page: int = 1):
-    ok, result = await build_leaderboard_view(interaction.guild, category, page, owner_id=interaction.user.id)
-    if ok:
-        await interaction.response.send_message(view=result)
-        if isinstance(result, OwnedLayoutView):
-            result.message = await interaction.original_response()
+async def _sync_display_mode_commands(guild: discord.Guild | None = None) -> None:
+    """Re-register and sync /level, /leaderboard, and /rank after display_mode changes."""
+    target = discord.Object(id=int(GUILD_ID)) if GUILD_ID.isdigit() else guild
+    register_display_mode_commands(guild=target)
+    if target is not None:
+        client.tree.copy_global_to(guild=target)
+        await client.tree.sync(guild=target)
     else:
-        await interaction.response.send_message(view=v2_error(result), ephemeral=True)
+        await client.tree.sync()
+
+
 
 
 xp_group = app_commands.Group(
@@ -479,27 +561,6 @@ client.tree.add_command(xp_group)
 
 
 # --- Rank Cards (Pillow PNG) ---
-@client.tree.command(name="rank", description="View your (or a member's) custom PNG rank card")
-@app_commands.guild_only()
-@app_commands.describe(user="Member to check (defaults to yourself)", view="Show all tracks or focus on one")
-@app_commands.choices(
-    view=[
-        app_commands.Choice(name="All (Total + Chat + Voice)", value="all"),
-        app_commands.Choice(name="Total (Overall)", value="total"),
-        app_commands.Choice(name="Chat Only", value="chat"),
-        app_commands.Choice(name="Voice Only", value="voice"),
-    ]
-)
-async def rank_cmd(interaction: discord.Interaction, user: discord.Member | None = None, view: str = "all"):
-    await interaction.response.defer()
-    target = user or interaction.user
-    ok, result = await generate_rank_card_file(target, view)
-    if ok:
-        await interaction.followup.send(file=result)
-    else:
-        await interaction.followup.send(result, ephemeral=True)
-
-
 rankcard_group = app_commands.Group(
     name="rankcard",
     description="Customize your PNG rank card",

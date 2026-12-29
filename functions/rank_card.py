@@ -553,12 +553,14 @@ async def generate_rank_card_file(member: discord.Member, view: str = "all") -> 
         pass
 
     display_mode = get_display_mode()
-    if view in ("auto", "all"):
-        effective_view = "total" if display_mode == "overall" else "chat_voice"
-    elif view == "total" and display_mode != "overall":
+    if display_mode == "overall":
+        effective_view = "total"
+    elif view in ("auto", "all", "total"):
         effective_view = "chat_voice"
-    else:
+    elif view in ("chat", "voice"):
         effective_view = view
+    else:
+        effective_view = "chat_voice"
 
     png_bytes = await asyncio.to_thread(
         _render_card_sync,

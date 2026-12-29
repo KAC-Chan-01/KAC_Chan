@@ -161,6 +161,15 @@ def _user_doc_id(user_id: int) -> str:
     return f"user:{user_id}"
 
 
+_on_display_mode_changed = None
+
+
+def set_display_mode_callback(callback) -> None:
+    """Register an async callback(guild) invoked when display_mode changes in /xp config."""
+    global _on_display_mode_changed
+    _on_display_mode_changed = callback
+
+
 def get_display_mode() -> str:
     """Return active XP display mode: 'chat_voice' (default) or 'overall'."""
     mode = str(_config_cache.get("display_mode", "chat_voice")).strip().lower()
@@ -1022,12 +1031,6 @@ class LeaderboardView(OwnedLayoutView):
 
         container = discord.ui.Container(accent_color=ACCENT_GOLD)
         container.add_item(discord.ui.TextDisplay(f"### {data['title']}"))
-        container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
-        container.add_item(discord.ui.TextDisplay(data["body"]))
-        container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
-        container.add_item(
-            discord.ui.TextDisplay(f"-# Page {page}/{max_page} • {total_users} ranked member(s)")
-        )
 
         if get_display_mode() == "chat_voice":
             chat_tab = discord.ui.Button(
@@ -1068,6 +1071,13 @@ class LeaderboardView(OwnedLayoutView):
             chat_tab.callback = on_chat_tab
             voice_tab.callback = on_voice_tab
             container.add_item(discord.ui.ActionRow(chat_tab, voice_tab))
+
+        container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
+        container.add_item(discord.ui.TextDisplay(data["body"]))
+        container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
+        container.add_item(
+            discord.ui.TextDisplay(f"-# Page {page}/{max_page} • {total_users} ranked member(s)")
+        )
 
         if max_page > 1:
             prev_btn = discord.ui.Button(
@@ -1124,8 +1134,8 @@ class LeaderboardView(OwnedLayoutView):
 async def build_leaderboard_view(
     guild: discord.Guild,
     category: str = "auto",
-    page: int = 1,
-    per_page: int = 10,
+    page: int | None = 1,
+    per_page: int = 15,
     owner_id: int | None = None,
 ) -> tuple[bool, discord.ui.LayoutView | str]:
     """Build paged Components V2 /leaderboard view respecting display_mode."""
@@ -1135,10 +1145,11 @@ async def build_leaderboard_view(
     else:
         effective_category = category
 
-    ok, result = await _fetch_leaderboard_page(guild, effective_category, page, per_page)
+    target_page = 1 if page is None else page
+    ok, result = await _fetch_leaderboard_page(guild, effective_category, target_page, per_page)
     if not ok:
         return False, result
-    if result["total_users"] == 0:
+    if result["total_users"] == 0 and display_mode != "chat_voice":
         return True, v2_card(result["body"], title=f"### {result['title']}", accent=ACCENT_GOLD)
     return True, LeaderboardView(guild, effective_category, per_page, result, owner_id=owner_id)
 
@@ -1829,19 +1840,29 @@ class XpConfigView(OwnedLayoutView):
                         ephemeral=True,
                     )
                     return
+                old_mode = get_display_mode()
                 self.draft["_id"] = "config"
                 await col.replace_one({"_id": "config"}, self.draft, upsert=True)
                 await reload_leveling_cache()
+                new_mode = get_display_mode()
+                synced_note = ""
+                if new_mode != old_mode and _on_display_mode_changed is not None:
+                    try:
+                        await _on_display_mode_changed(interaction.guild)
+                        synced_note = "\n🔄 Synced `/level`, `/leaderboard`, and `/rank` options for this server."
+                    except Exception as e:
+                        print(f"[LEVELING] Failed to re-sync commands after display_mode change: {e}")
                 self.stop()
                 chat = self.draft["chat"]
                 voice = self.draft["voice"]
-                mode_lbl = _display_mode_label(self.draft.get("display_mode", "chat_voice"))
+                mode_lbl = _display_mode_label(new_mode)
                 summary = (
                     f"✅ **Saved leveling configuration!**\n"
                     f"Display Mode: **{mode_lbl}**\n"
                     f"Chat XP: **{chat['min_xp']} XP/msg** • Cooldown: **{chat['cooldown_sec']}s** • "
                     f"Min Len: **{chat['min_length']}** • Dup Guard: **{'ON' if chat.get('duplicate_guard', True) else 'OFF'}**\n"
                     f"Voice XP: **{voice['xp_per_interval']} XP** per **{_voice_interval_label(int(voice.get('interval_sec', 60)))}**"
+                    f"{synced_note}"
                 )
                 await interaction.response.edit_message(
                     view=v2_card(summary, title=f"### {EMOJI_CONFIG} Leveling Configuration Saved", accent=discord.Color.green())
@@ -2134,6 +2155,9 @@ class XpConfigView(OwnedLayoutView):
             container.add_item(discord.ui.ActionRow(vexcl_rl_select))
 
         container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
+        container.add_item(
+            discord.ui.TextDisplay("-# To configure XP curves, multipliers, and level role rewards, use the web client.")
+        )
         self._add_footer_actions(container)
         self.add_item(container)
 
