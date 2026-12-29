@@ -1,5 +1,6 @@
 import asyncio
 import calendar
+import io
 import random
 import time
 import urllib.request
@@ -11,6 +12,7 @@ import discord
 import ntplib
 from discord.ext import tasks
 
+from functions.birthday_card import format_ordinal_birthday, generate_birthday_card_bytes
 from functions.database import get_db
 from functions.state import ClockState, transition
 from functions.ui import (
@@ -108,6 +110,8 @@ NTP_RESYNC_SECONDS = 3600
 
 COLLECTION_NAME = "birthday"
 DEFAULT_MESSAGE = "Happy Birthday {user}! 🎉"
+DEFAULT_CARD_WISH = "Wishing you a year full of laughter, good company and new adventures."
+MAX_WISH_LENGTH = 220
 
 DEFAULT_SECTIONS = {
     "messages": {"_id": "messages", "list": []},
@@ -275,14 +279,61 @@ def is_birthday_today(day: int, month: int, today_local: datetime) -> bool:
     return today_local.month == month and today_local.day == day
 
 
-def _pick_birthday_template(messages: list[str], has_year: bool) -> str:
-    """Avoid picking {age}/{birthyear} templates for members who didn't save a birth year."""
+def _normalize_wish_input(raw: str) -> str:
+    """Normalize user-submitted wish text, supporting literal \n for intentional line breaks."""
+    text = raw.replace("\r\n", "\n").replace("\r", "\n").replace("\\n", "\n")
+    lines = [" ".join(line.split()) for line in text.split("\n")]
+    return "\n".join(lines).strip()
+
+
+def _truncate_wish(text: str, max_len: int = MAX_WISH_LENGTH) -> str:
+    """Trim rendered wish cleanly on a word boundary if placeholder expansion exceeds max_len."""
+    if len(text) <= max_len:
+        return text
+    cut = text[: max_len - 3].rstrip()
+    if " " in cut:
+        cut = cut.rsplit(" ", 1)[0].rstrip(" ,;:")
+    return f"{cut}..."
+
+
+def _pick_birthday_template(messages: list[str], has_year: bool, default: str = DEFAULT_CARD_WISH) -> str:
+    """Pick an eligible birthday wish with equal probability, skipping {age}/{birthyear} when year is unset."""
     if not messages:
-        return DEFAULT_MESSAGE
+        return default
     if not has_year:
         safe = [m for m in messages if "{age}" not in m and "{birthyear}" not in m]
-        return random.choice(safe) if safe else DEFAULT_MESSAGE
+        return random.choice(safe) if safe else default
     return random.choice(messages)
+
+
+def render_birthday_wish(
+    template: str,
+    nickname: str,
+    username: str,
+    server_name: str = "",
+    birth_year: int | None = None,
+    current_year: int | None = None,
+    day: int | None = None,
+    month: int | None = None,
+) -> str:
+    """Render a personalised birthday wish for the Birthday Wish Card (no raw Discord mentions)."""
+    age_str = str(current_year - birth_year) if (birth_year is not None and current_year is not None) else ""
+    birthyear_str = str(birth_year) if birth_year is not None else ""
+    date_str = format_ordinal_birthday(day, month) if (day and month and 1 <= month <= 12) else ""
+    nick = nickname or username or "friend"
+    uname = username or nick
+    srv = server_name or "the server"
+    normalized = _normalize_wish_input(template)
+    rendered = (
+        normalized.replace("{nickname}", nick)
+        .replace("{username}", uname)
+        .replace("{server}", srv)
+        .replace("{user}", nick)
+        .replace("{date}", date_str)
+        .replace("{age}", age_str)
+        .replace("{birthyear}", birthyear_str)
+    )
+    return _truncate_wish(rendered, MAX_WISH_LENGTH)
 
 
 def format_birthday_message(
@@ -294,12 +345,16 @@ def format_birthday_message(
     server_name: str = "",
     day: int | None = None,
     month: int | None = None,
+    nickname: str = "",
 ) -> str:
     age_str = str(current_year - birth_year) if birth_year is not None else ""
     birthyear_str = str(birth_year) if birth_year is not None else ""
-    date_str = f"{MONTH_NAMES[month]} {day}" if (day and month and 1 <= month <= 12) else ""
+    date_str = format_ordinal_birthday(day, month) if (day and month and 1 <= month <= 12) else ""
+    nick = nickname or username or user_mention
+    normalized = _normalize_wish_input(template)
     text = (
-        template.replace("{user}", user_mention)
+        normalized.replace("{user}", user_mention)
+        .replace("{nickname}", nick)
         .replace("{username}", username or user_mention)
         .replace("{server}", server_name or "the server")
         .replace("{date}", date_str)
@@ -1085,47 +1140,130 @@ async def build_birthday_remove_panel(
     return True, view
 
 
-async def add_birthday_message(message: str) -> tuple[bool, str]:
+def _messages_doc_id(guild_id: int | None) -> str:
+    return f"messages:{guild_id}" if guild_id is not None else "messages"
+
+
+async def _get_guild_messages(col, guild_id: int | None) -> list[str]:
+    """Load a server's independent birthday wish list, falling back to legacy global messages if unmigrated."""
+    if guild_id is not None:
+        guild_doc = await col.find_one({"_id": _messages_doc_id(guild_id)})
+        if guild_doc is not None:
+            return list(guild_doc.get("list", []))
+    legacy_doc = await col.find_one({"_id": "messages"})
+    return list(legacy_doc.get("list", [])) if legacy_doc else []
+
+
+async def _save_guild_messages(col, guild_id: int | None, messages: list[str]) -> None:
+    doc_id = _messages_doc_id(guild_id)
+    payload = {"list": messages}
+    if guild_id is not None:
+        payload["guild_id"] = guild_id
+    await col.update_one({"_id": doc_id}, {"$set": payload}, upsert=True)
+
+
+async def add_birthday_message(message: str, guild_id: int | None = None) -> tuple[bool, str]:
+    col = _get_collection()
+    if col is None:
+        return False, "Database is not connected."
+
+    cleaned = _normalize_wish_input(message)
+    if not cleaned:
+        return False, "Birthday wish cannot be empty."
+    if len(cleaned) > MAX_WISH_LENGTH:
+        return False, f"Birthday wish is too long (`{len(cleaned)}` chars). Maximum allowed is **{MAX_WISH_LENGTH}** characters."
+
+    await ensure_birthday_sections()
+    messages = await _get_guild_messages(col, guild_id)
+    messages.append(cleaned)
+    await _save_guild_messages(col, guild_id, messages)
+    return True, f"Added birthday wish `#{len(messages)}` (`{len(cleaned)}/{MAX_WISH_LENGTH}` chars):\n> {cleaned}"
+
+
+async def edit_birthday_message(index: int, message: str, guild_id: int | None = None) -> tuple[bool, str]:
+    col = _get_collection()
+    if col is None:
+        return False, "Database is not connected."
+
+    cleaned = _normalize_wish_input(message)
+    if not cleaned:
+        return False, "Birthday wish cannot be empty."
+    if len(cleaned) > MAX_WISH_LENGTH:
+        return False, f"Birthday wish is too long (`{len(cleaned)}` chars). Maximum allowed is **{MAX_WISH_LENGTH}** characters."
+
+    await ensure_birthday_sections()
+    messages = await _get_guild_messages(col, guild_id)
+    if not messages:
+        return False, "No custom birthday wishes are saved for this server yet."
+    if index < 1 or index > len(messages):
+        return False, f"Invalid wish number. Choose between `1` and `{len(messages)}`."
+
+    old = messages[index - 1]
+    messages[index - 1] = cleaned
+    await _save_guild_messages(col, guild_id, messages)
+    return True, f"Updated birthday wish `#{index}`:\n- **Before:** {old}\n- **After:** {cleaned}"
+
+
+async def list_birthday_messages(guild_id: int | None = None) -> tuple[bool, str]:
     col = _get_collection()
     if col is None:
         return False, "Database is not connected."
 
     await ensure_birthday_sections()
-    await col.update_one({"_id": "messages"}, {"$push": {"list": message}})
-    return True, f"Added birthday message:\n> {message}"
-
-
-async def list_birthday_messages() -> tuple[bool, str]:
-    col = _get_collection()
-    if col is None:
-        return False, "Database is not connected."
-
-    await ensure_birthday_sections()
-    doc = await col.find_one({"_id": "messages"})
-    messages = doc.get("list", []) if doc else []
+    messages = await _get_guild_messages(col, guild_id)
+    placeholders = "Placeholders: `{nickname}`, `{username}`, `{server}` • Use `\\n` for line breaks • Max " + f"`{MAX_WISH_LENGTH}` chars."
 
     if not messages:
-        return True, f"No custom messages saved yet. Default fallback:\n> {DEFAULT_MESSAGE}"
+        return True, (
+            f"No custom birthday wishes saved for this server yet.\n"
+            f"Default fallback:\n> {DEFAULT_CARD_WISH}\n\n-# {placeholders}"
+        )
 
     lines = [f"`{idx}.` {msg}" for idx, msg in enumerate(messages, start=1)]
+    lines.append(f"\n-# {placeholders}")
     return True, "\n".join(lines)
 
 
-async def remove_birthday_message(index: int) -> tuple[bool, str]:
+async def remove_birthday_message(index: int, guild_id: int | None = None) -> tuple[bool, str]:
     col = _get_collection()
     if col is None:
         return False, "Database is not connected."
 
     await ensure_birthday_sections()
-    doc = await col.find_one({"_id": "messages"})
-    messages = doc.get("list", []) if doc else []
-
+    messages = await _get_guild_messages(col, guild_id)
+    if not messages:
+        return False, "No custom birthday wishes are saved for this server yet."
     if index < 1 or index > len(messages):
-        return False, f"Invalid message number. Choose between `1` and `{len(messages)}`."
+        return False, f"Invalid wish number. Choose between `1` and `{len(messages)}`."
 
     removed = messages.pop(index - 1)
-    await col.update_one({"_id": "messages"}, {"$set": {"list": messages}})
-    return True, f"Removed message `{index}`:\n> {removed}"
+    await _save_guild_messages(col, guild_id, messages)
+    return True, f"Removed birthday wish `{index}`:\n> {removed}"
+
+
+async def _select_or_reuse_wish(
+    col,
+    uid_str: str,
+    user_entry: dict,
+    year: int,
+    messages: list[str],
+    has_year: bool,
+) -> str:
+    """Select a random wish with equal probability and persist it so retries reuse the same wish."""
+    if user_entry.get("last_wish_year") == year and user_entry.get("last_wish"):
+        return str(user_entry["last_wish"])
+
+    template = _pick_birthday_template(messages, has_year=has_year, default=DEFAULT_CARD_WISH)
+    await col.update_one(
+        {"_id": "users"},
+        {
+            "$set": {
+                f"entries.{uid_str}.last_wish": template,
+                f"entries.{uid_str}.last_wish_year": year,
+            }
+        },
+    )
+    return template
 
 
 async def build_test_birthday_message(user: discord.User | discord.Member) -> tuple[bool, str]:
@@ -1134,27 +1272,91 @@ async def build_test_birthday_message(user: discord.User | discord.Member) -> tu
         return False, "Database is not connected."
 
     await ensure_birthday_sections()
-    msg_doc = await col.find_one({"_id": "messages"})
+    guild_id = user.guild.id if isinstance(user, discord.Member) and user.guild else None
+    messages = await _get_guild_messages(col, guild_id)
     users_doc = await col.find_one({"_id": "users"})
 
-    messages = msg_doc.get("list", []) if msg_doc else []
     user_entry = (users_doc.get("entries", {}) if users_doc else {}).get(str(user.id), {})
     birth_year = user_entry.get("year")
-    template = _pick_birthday_template(messages, has_year=birth_year is not None)
+    template = _pick_birthday_template(messages, has_year=birth_year is not None, default=DEFAULT_CARD_WISH)
     now_ist = await get_ist_now()
 
     server_name = user.guild.name if isinstance(user, discord.Member) and user.guild else "the server"
+    nickname = getattr(user, "nick", None) or user.display_name or user.name
     preview = format_birthday_message(
         template,
         user.mention,
         birth_year,
         now_ist.year,
-        username=user.display_name,
+        username=user.name,
         server_name=server_name,
         day=user_entry.get("day", now_ist.day),
         month=user_entry.get("month", now_ist.month),
+        nickname=nickname,
     )
     return True, preview
+
+
+async def build_test_birthday_card(
+    user: discord.Member | discord.User,
+    bot: discord.Client | None = None,
+) -> tuple[bool, discord.File | None, str]:
+    """Render a Birthday Wish Card PNG preview for /bday test, plus matching fallback text."""
+    col = _get_collection()
+    if col is None:
+        return False, None, "Database is not connected."
+
+    await ensure_birthday_sections()
+    guild_id = user.guild.id if isinstance(user, discord.Member) and user.guild else None
+    messages = await _get_guild_messages(col, guild_id)
+    users_doc = await col.find_one({"_id": "users"})
+
+    user_entry = (users_doc.get("entries", {}) if users_doc else {}).get(str(user.id), {})
+    birth_year = user_entry.get("year")
+    template = _pick_birthday_template(messages, has_year=birth_year is not None, default=DEFAULT_CARD_WISH)
+    now_ist = await get_ist_now()
+
+    day = int(user_entry.get("day", now_ist.day))
+    month = int(user_entry.get("month", now_ist.month))
+    server_name = user.guild.name if isinstance(user, discord.Member) and user.guild else "the server"
+    nickname = getattr(user, "nick", None) or user.display_name or user.name
+
+    wish_text = render_birthday_wish(
+        template,
+        nickname=nickname,
+        username=user.name,
+        server_name=server_name,
+        birth_year=birth_year,
+        current_year=now_ist.year,
+        day=day,
+        month=month,
+    )
+    fallback_text = format_birthday_message(
+        template,
+        user.mention,
+        birth_year,
+        now_ist.year,
+        username=user.name,
+        server_name=server_name,
+        day=day,
+        month=month,
+        nickname=nickname,
+    )
+
+    try:
+        png_bytes = await generate_birthday_card_bytes(
+            user,
+            day=day,
+            month=month,
+            wish_text=wish_text,
+            guild_id=guild_id,
+            bot=bot,
+        )
+        card_file = discord.File(io.BytesIO(png_bytes), filename=f"birthday_{user.id}.png")
+        return True, card_file, fallback_text
+    except Exception as e:
+        print(f"[BDAY] Birthday Wish Card test render failed for {user.id}: {e}")
+        return True, None, fallback_text
 
 
 # ==============================================================================
@@ -1172,7 +1374,6 @@ async def birthday_check_loop(client: discord.Client):
     timer_doc = await col.find_one({"_id": "timer"}) or {}
     channel_doc = await col.find_one({"_id": "channel"}) or {}
     role_doc = await col.find_one({"_id": "role"}) or {}
-    messages_doc = await col.find_one({"_id": "messages"}) or {}
     users_doc = await col.find_one({"_id": "users"}) or {}
 
     target_hour = timer_doc.get("hour", 0)
@@ -1181,7 +1382,6 @@ async def birthday_check_loop(client: discord.Client):
     if not channel_ids and channel_doc.get("channel_id"):
         channel_ids = [channel_doc["channel_id"]]
     role_id = role_doc.get("role_id")
-    messages = messages_doc.get("list", [])
     entries = users_doc.get("entries", {})
 
     if not entries:
@@ -1202,6 +1402,8 @@ async def birthday_check_loop(client: discord.Client):
     if guild is None and client.guilds:
         guild = client.guilds[0]
 
+    guild_id = guild.id if guild else None
+    messages = await _get_guild_messages(col, guild_id)
     bday_role = guild.get_role(role_id) if (guild and role_id) else None
 
     # 1. Remove birthday role from anyone whose birthday is no longer today (in their timezone)
@@ -1235,7 +1437,14 @@ async def birthday_check_loop(client: discord.Client):
             continue
 
         birth_year = data.get("year")
-        template = _pick_birthday_template(messages, has_year=birth_year is not None)
+        template = await _select_or_reuse_wish(
+            col,
+            uid_str,
+            data,
+            user_now.year,
+            messages,
+            has_year=birth_year is not None,
+        )
         mention = f"<@{uid_str}>"
         member = None
         if guild:
@@ -1244,29 +1453,70 @@ async def birthday_check_loop(client: discord.Client):
             except Exception:
                 member = None
 
-        text = format_birthday_message(
+        nickname = (getattr(member, "nick", None) or member.display_name or member.name) if member else mention
+        username = member.name if member else mention
+        server_name = guild.name if guild else "the server"
+
+        fallback_text = format_birthday_message(
             template,
             mention,
             birth_year,
             user_now.year,
-            username=member.display_name if member else mention,
-            server_name=guild.name if guild else "the server",
+            username=username,
+            server_name=server_name,
             day=data["day"],
             month=data["month"],
+            nickname=nickname,
         )
 
-        avatar_url = member.display_avatar.url if member and member.display_avatar else None
-        announce_view = v2_card(
-            text,
-            title=f"## {EMOJI_BIRTHDAY} Happy Birthday!",
-            accent=ACCENT_BIRTHDAY,
-            thumbnail_url=avatar_url,
-        )
-        for ch in channels:
+        # Attempt to render the Birthday Wish Card PNG; fall back cleanly to text if rendering fails
+        png_bytes: bytes | None = None
+        if member is not None:
             try:
-                await ch.send(view=announce_view)
+                card_wish = render_birthday_wish(
+                    template,
+                    nickname=nickname,
+                    username=username,
+                    server_name=server_name,
+                    birth_year=birth_year,
+                    current_year=user_now.year,
+                    day=int(data["day"]),
+                    month=int(data["month"]),
+                )
+                png_bytes = await generate_birthday_card_bytes(
+                    member,
+                    day=int(data["day"]),
+                    month=int(data["month"]),
+                    wish_text=card_wish,
+                    guild_id=guild_id,
+                    bot=client,
+                )
             except Exception as e:
-                print(f"[BDAY] Failed to send birthday message for {uid_str} in {ch.id}: {e}")
+                print(f"[BDAY] Birthday Wish Card render failed for {uid_str}, falling back to text: {e}")
+                png_bytes = None
+
+        if png_bytes:
+            for ch in channels:
+                try:
+                    await ch.send(
+                        content=f"{EMOJI_BIRTHDAY} Happy Birthday {mention}!",
+                        file=discord.File(io.BytesIO(png_bytes), filename=f"birthday_{uid_str}.png"),
+                    )
+                except Exception as e:
+                    print(f"[BDAY] Failed to send birthday card for {uid_str} in {ch.id}: {e}")
+        else:
+            avatar_url = member.display_avatar.url if member and member.display_avatar else None
+            announce_view = v2_card(
+                fallback_text,
+                title=f"## {EMOJI_BIRTHDAY} Happy Birthday!",
+                accent=ACCENT_BIRTHDAY,
+                thumbnail_url=avatar_url,
+            )
+            for ch in channels:
+                try:
+                    await ch.send(view=announce_view)
+                except Exception as e:
+                    print(f"[BDAY] Failed to send birthday message for {uid_str} in {ch.id}: {e}")
 
         has_role = False
         if member and bday_role:

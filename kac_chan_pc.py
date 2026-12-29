@@ -14,13 +14,15 @@ from functions.auto_roles import (
     register_role_views,
     send_role_post_preview,
 )
+from functions.birthday_card import save_birthday_template
 from functions.birthdays import (
     add_birthday_message,
     build_birthday_calendar,
     build_birthday_config_panel,
     build_birthday_modify_panel,
     build_birthday_remove_panel,
-    build_test_birthday_message,
+    build_test_birthday_card,
+    edit_birthday_message,
     ensure_birthday_sections,
     get_ist_now,
     get_user_birthday_view,
@@ -360,41 +362,73 @@ async def birthday_set(interaction: discord.Interaction):
         await interaction.response.send_message(view=v2_error(result), ephemeral=True)
 
 
-@bday_admin_message_group.command(name="add", description="Add a birthday message to the random pool")
-@app_commands.describe(message="Message text (supports {user} and optional {age} placeholders)")
+@bday_admin_group.command(name="img", description="Upload or remove the server's Birthday Wish Card background image template")
+@app_commands.describe(image="PNG, JPG, or WebP background template (leave empty to remove and use member's Rank Card background)")
+async def birthday_img(interaction: discord.Interaction, image: discord.Attachment | None = None):
+    if not interaction.user.guild_permissions.administrator:
+        return await _deny_admin(interaction)
+    await interaction.response.defer(ephemeral=True)
+    ok, reply = await save_birthday_template(interaction.guild_id, image)
+    await interaction.followup.send(view=v2_result(ok, reply), ephemeral=True)
+
+
+@bday_admin_message_group.command(name="add", description="Add a personalised birthday wish to this server's pool")
+@app_commands.describe(message="Wish text (supports {nickname}, {username}, {server}, and \\n line breaks; max 220 chars)")
 async def birthday_add_message(interaction: discord.Interaction, message: str):
     if not interaction.user.guild_permissions.administrator:
         return await _deny_admin(interaction)
-    ok, reply = await add_birthday_message(message)
+    ok, reply = await add_birthday_message(message, guild_id=interaction.guild_id)
     await interaction.response.send_message(view=v2_result(ok, reply), ephemeral=True)
 
 
-@bday_admin_message_group.command(name="list", description="View all saved birthday messages")
+@bday_admin_message_group.command(name="edit", description="Edit an existing birthday wish by its number")
+@app_commands.describe(
+    number="Wish number from /bday message list",
+    message="Updated wish text (supports {nickname}, {username}, {server}, and \\n line breaks; max 220 chars)",
+)
+async def birthday_edit_message(interaction: discord.Interaction, number: int, message: str):
+    if not interaction.user.guild_permissions.administrator:
+        return await _deny_admin(interaction)
+    ok, reply = await edit_birthday_message(number, message, guild_id=interaction.guild_id)
+    await interaction.response.send_message(view=v2_result(ok, reply), ephemeral=True)
+
+
+@bday_admin_message_group.command(name="list", description="View all saved birthday wishes for this server")
 async def birthday_messages(interaction: discord.Interaction):
     if not interaction.user.guild_permissions.administrator:
         return await _deny_admin(interaction)
-    ok, reply = await list_birthday_messages()
-    view = v2_card(reply, title=f"### {EMOJI_BIRTHDAY} Saved Birthday Messages", accent=ACCENT_BIRTHDAY) if ok else v2_error(reply)
+    ok, reply = await list_birthday_messages(guild_id=interaction.guild_id)
+    view = v2_card(reply, title=f"### {EMOJI_BIRTHDAY} Saved Birthday Wishes", accent=ACCENT_BIRTHDAY) if ok else v2_error(reply)
     await interaction.response.send_message(view=view, ephemeral=True)
 
 
-@bday_admin_message_group.command(name="remove", description="Remove a saved birthday message by its number")
-@app_commands.describe(number="Message number from /bday message list")
+@bday_admin_message_group.command(name="remove", description="Remove a saved birthday wish by its number")
+@app_commands.describe(number="Wish number from /bday message list")
 async def birthday_remove_message(interaction: discord.Interaction, number: int):
     if not interaction.user.guild_permissions.administrator:
         return await _deny_admin(interaction)
-    ok, reply = await remove_birthday_message(number)
+    ok, reply = await remove_birthday_message(number, guild_id=interaction.guild_id)
     await interaction.response.send_message(view=v2_result(ok, reply), ephemeral=True)
 
 
-@bday_admin_group.command(name="test", description="Preview a random birthday message for a user")
-@app_commands.describe(user="Member to preview the birthday message for")
+@bday_admin_group.command(name="test", description="Preview a generated Birthday Wish Card for a member")
+@app_commands.describe(user="Member to preview the Birthday Wish Card for")
 async def birthday_test(interaction: discord.Interaction, user: discord.Member):
     if not interaction.user.guild_permissions.administrator:
         return await _deny_admin(interaction)
-    ok, reply = await build_test_birthday_message(user)
-    view = v2_card(reply, title=f"### {EMOJI_BIRTHDAY} Birthday Message Preview", accent=ACCENT_BIRTHDAY) if ok else v2_error(reply)
-    await interaction.response.send_message(view=view, ephemeral=True)
+    await interaction.response.defer(ephemeral=True)
+    ok, card_file, fallback_text = await build_test_birthday_card(user, bot=client)
+    if not ok:
+        return await interaction.followup.send(view=v2_error(fallback_text), ephemeral=True)
+    if card_file is not None:
+        await interaction.followup.send(
+            content=f"{EMOJI_BIRTHDAY} Birthday Wish Card preview for {user.mention}:",
+            file=card_file,
+            ephemeral=True,
+        )
+    else:
+        view = v2_card(fallback_text, title=f"### {EMOJI_BIRTHDAY} Birthday Message Preview", accent=ACCENT_BIRTHDAY)
+        await interaction.followup.send(view=view, ephemeral=True)
 
 
 bday_admin_group.add_command(bday_admin_message_group)
@@ -776,9 +810,9 @@ async def help_cmd(interaction: discord.Interaction):
                 f"{_row('/birthday view', '/calendar')}\n"
                 f"{_row('/birthday modify', '/birthday remove')}\n"
                 "Admin:\n"
-                f"{_row('/bday set', '/bday test')}\n"
-                f"{_row('/bday message add', '/bday message list')}\n"
-                f"{_row('/bday message remove')}"
+                f"{_row('/bday set', '/bday img', '/bday test')}\n"
+                f"{_row('/bday message add', '/bday message edit')}\n"
+                f"{_row('/bday message list', '/bday message remove')}"
             ),
             (
                 "**📈 Leveling, XP & Role Rewards**\n"
@@ -803,7 +837,7 @@ async def help_cmd(interaction: discord.Interaction):
                 f"{_row('/honeypot create', '/honeypot list', '/honeypot log')}"
             ),
         ]
-        footer = "36 total commands • 13 User | 23 Admin"
+        footer = "38 total commands • 13 User | 25 Admin"
     else:
         sections = [
             "**🎭 Auto Roles**\n*Use the posted role dropdown/buttons & remove button*",
