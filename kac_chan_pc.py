@@ -33,12 +33,14 @@ from functions.birthdays import (
 from functions.database import check_db_on_startup, close_db, get_db
 from functions.honeypot import (
     build_honeypot_create_view,
+    build_honeypot_logs_view,
     ensure_honeypot_sections,
     get_honeypot_count,
     handle_honeypot_channel_delete,
     handle_honeypot_message,
     list_honeypot_channels,
     set_honeypot_log_channel,
+    start_honeypot_loop,
 )
 from functions.leveling import (
     build_config_view,
@@ -140,6 +142,7 @@ async def on_ready():
             await ensure_honeypot_sections(client)
         await sync_ntp_time()
         start_birthday_loop(client)
+        start_honeypot_loop(client)
         await register_role_views(client)
         start_persona_loop(client)
         start_voice_xp_loop(client)
@@ -721,9 +724,9 @@ async def honeypot_create(interaction: discord.Interaction):
             view=v2_error("I need the **Manage Channels** permission to create a honeypot channel."),
             ephemeral=True,
         )
-    if not bot_member.guild_permissions.kick_members:
+    if not bot_member.guild_permissions.ban_members:
         return await interaction.response.send_message(
-            view=v2_error("I need the **Kick Members** permission before creating a honeypot channel."),
+            view=v2_error("I need the **Ban Members** permission before creating a honeypot channel."),
             ephemeral=True,
         )
     if not interaction.guild.categories:
@@ -738,7 +741,7 @@ async def honeypot_create(interaction: discord.Interaction):
         view.message = await interaction.original_response()
 
 
-@honeypot_group.command(name="list", description="List all active registered honeypot channels")
+@honeypot_group.command(name="list", description="List assigned honeypot categories and their honeypot channels")
 async def honeypot_list(interaction: discord.Interaction):
     if not isinstance(interaction.user, discord.Member) or not interaction.user.guild_permissions.administrator:
         return await _deny_admin(interaction)
@@ -746,13 +749,37 @@ async def honeypot_list(interaction: discord.Interaction):
     await interaction.response.send_message(view=view, ephemeral=True)
 
 
-@honeypot_group.command(name="log", description="Set or clear the private admin log channel for honeypot kicks")
-@app_commands.describe(channel="Admin-only channel for honeypot kick logs (leave empty to clear)")
+@honeypot_group.command(name="log", description="Set or clear the private admin log channel for honeypot events")
+@app_commands.describe(channel="Admin-only channel for honeypot moderation logs (leave empty to clear)")
 async def honeypot_log(interaction: discord.Interaction, channel: discord.TextChannel | None = None):
     if not isinstance(interaction.user, discord.Member) or not interaction.user.guild_permissions.administrator:
         return await _deny_admin(interaction)
     ok, reply = await set_honeypot_log_channel(channel)
     await interaction.response.send_message(view=v2_result(ok, reply), ephemeral=True)
+
+
+@honeypot_group.command(name="logs", description="View paginated text logs of all honeypot events")
+@app_commands.describe(page="Page number to start on (default: 1)")
+async def honeypot_logs(
+    interaction: discord.Interaction,
+    page: app_commands.Range[int, 1, 999] | None = 1,
+):
+    if not isinstance(interaction.user, discord.Member) or not interaction.user.guild_permissions.administrator:
+        return await _deny_admin(interaction)
+    ok, result = await build_honeypot_logs_view(
+        interaction.guild,
+        page=page,
+        owner_id=interaction.user.id,
+    )
+    if not ok:
+        return await interaction.response.send_message(view=v2_error(str(result)), ephemeral=True)
+    await interaction.response.send_message(
+        view=result,
+        ephemeral=True,
+        allowed_mentions=discord.AllowedMentions.none(),
+    )
+    if isinstance(result, OwnedLayoutView):
+        result.message = await interaction.original_response()
 
 
 client.tree.add_command(honeypot_group)
@@ -824,10 +851,10 @@ async def help_cmd(interaction: discord.Interaction):
             (
                 "**🛡️ Honeypot**\n"
                 "Admin:\n"
-                f"{_row('/honeypot create', '/honeypot list', '/honeypot log')}"
+                f"{_row('/honeypot create', '/honeypot list', '/honeypot logs', '/honeypot log')}"
             ),
         ]
-        footer = "37 total commands • 13 User | 24 Admin"
+        footer = "38 total commands • 13 User | 25 Admin"
     else:
         sections = [
             "**🎭 Auto Roles**\n*Use the posted role dropdown/buttons & remove button*",

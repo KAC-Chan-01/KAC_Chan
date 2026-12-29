@@ -1,8 +1,12 @@
+import math
 import os
 import random
 import re
+import time
+from datetime import datetime, timedelta, timezone
 
 import discord
+from discord.ext import tasks
 
 from functions.birthdays import get_ist_now
 from functions.database import get_db
@@ -20,20 +24,29 @@ from functions.ui import (
 )
 
 COLLECTION = "honeypot"
-KICK_REASON = "Honeypot channel interaction"
+LOGS_COLLECTION = "honeypot_logs"
+LOGS_PER_PAGE = 8
+SOFTBAN_REASON = "Honeypot channel interaction"
+DELETE_MESSAGE_SECONDS = 604800  # 7 days (Discord API maximum for message purge on ban)
 CATEGORY_CHANNEL_LIMIT = 50
 
+# 15 ambiguous, everyday Discord channel names for creation & daily rotation
 DEFAULT_NAME_POOL = [
-    "general-archive",
-    "community-resources",
-    "server-updates-2",
-    "member-discussion",
-    "resources-archive",
-    "community-notes",
-    "server-archive",
-    "member-notes",
-    "club-resources",
-    "general-notes",
+    "general-lounge",
+    "chill-chat",
+    "off-topic-chat",
+    "random-thoughts",
+    "media-share",
+    "daily-chat",
+    "community-hub",
+    "hangout-spot",
+    "casual-talk",
+    "server-lounge",
+    "late-night-chat",
+    "open-chat",
+    "free-talk",
+    "quick-chat",
+    "lobby-chat",
 ]
 
 FORBIDDEN_NAME_TERMS = (
@@ -55,8 +68,8 @@ USER_MESSAGE_TYPES = {
 
 # In-memory cache of registered honeypot channel IDs (loaded on startup)
 _honeypot_ids: set[int] = set()
-# In-memory guard preventing duplicate concurrent kicks for the same (guild_id, user_id)
-_kicking_users: set[tuple[int, int]] = set()
+# In-memory guard preventing duplicate concurrent bans for the same (guild_id, user_id)
+_banning_users: set[tuple[int, int]] = set()
 # Cached optional admin-only log channel ID
 _log_channel_id: int | None = None
 
@@ -86,7 +99,11 @@ def _get_env_name_pool() -> list[str]:
     return [part.strip() for part in raw.split(",") if part.strip()]
 
 
-def pick_inconspicuous_name(guild: discord.Guild, configured_pool: list[str] | None = None) -> str:
+def pick_inconspicuous_name(
+    guild: discord.Guild,
+    configured_pool: list[str] | None = None,
+    exclude_name: str | None = None,
+) -> str:
     """Pick a random, inconspicuous, non-duplicate text channel name for the guild."""
     source_pool = configured_pool or _get_env_name_pool() or DEFAULT_NAME_POOL
 
@@ -100,6 +117,9 @@ def pick_inconspicuous_name(guild: discord.Guild, configured_pool: list[str] | N
         valid_names = list(DEFAULT_NAME_POOL)
 
     existing_names = {ch.name.lower() for ch in guild.channels}
+    if exclude_name:
+        existing_names.add(exclude_name.lower())
+
     available = [name for name in valid_names if name not in existing_names]
     if available:
         return random.choice(available)
@@ -112,7 +132,6 @@ def pick_inconspicuous_name(guild: discord.Guild, configured_pool: list[str] | N
         if candidate not in existing_names:
             return candidate
 
-    # Final deterministic fallback
     fallback_suffix = f"{random.randint(1000, 9999)}"
     return f"{base[: 100 - len(fallback_suffix) - 1]}-{fallback_suffix}"
 
@@ -134,14 +153,24 @@ async def ensure_honeypot_sections(client: discord.Client | None = None) -> int:
             "log_channel_id": None,
         }
         await col.insert_one(cfg)
+    else:
+        # Refresh default pool if DB still has legacy empty pool
+        if not cfg.get("name_pool"):
+            await col.update_one({"_id": "config"}, {"$set": {"name_pool": list(DEFAULT_NAME_POOL)}})
 
     _log_channel_id = cfg.get("log_channel_id")
 
-    channels_doc = await col.find_one({"_id": "channels"})
-    if not channels_doc:
-        channels_doc = {"_id": "channels", "entries": {}}
-        await col.insert_one(channels_doc)
+    for doc_id in ("channels", "offences", "pending_unbans"):
+        existing = await col.find_one({"_id": doc_id})
+        if not existing:
+            await col.insert_one({"_id": doc_id, "entries": {}})
 
+    try:
+        await db[LOGS_COLLECTION].create_index([("guild_id", 1), ("timestamp", -1)])
+    except Exception:
+        pass
+
+    channels_doc = await col.find_one({"_id": "channels"}) or {}
     entries = dict(channels_doc.get("entries", {}))
     loaded_ids: set[int] = set()
     stale_keys: list[str] = []
@@ -205,6 +234,7 @@ async def register_honeypot_channel(
         "category_name": channel.category.name if channel.category else "None",
         "created_at": now_ist.strftime("%Y-%m-%d %H:%M:%S IST"),
         "created_by": created_by,
+        "last_rotated_date": now_ist.strftime("%Y-%m-%d"),
     }
     await db[COLLECTION].update_one(
         {"_id": "channels"},
@@ -236,6 +266,13 @@ async def handle_honeypot_channel_delete(channel: discord.abc.GuildChannel) -> N
         return
     try:
         await unregister_honeypot_channel(channel.id)
+        await _record_honeypot_log(
+            guild_id=channel.guild.id,
+            action_label="Channel Deleted",
+            channel_label=f"`#{channel.name}` (`{channel.id}`)",
+            detail="Honeypot channel was deleted and unregistered from monitoring.",
+            succeeded=True,
+        )
         print(
             f"[HONEYPOT] Channel #{channel.name} ({channel.id}) was deleted; "
             "unregistered cleanly from active monitoring."
@@ -245,7 +282,7 @@ async def handle_honeypot_channel_delete(channel: discord.abc.GuildChannel) -> N
 
 
 async def set_honeypot_log_channel(channel: discord.TextChannel | None) -> tuple[bool, str]:
-    """Set or clear the optional admin-only log channel for honeypot kick events."""
+    """Set or clear the optional admin-only log channel for honeypot moderation events."""
     global _log_channel_id
     db = get_db()
     if db is None:
@@ -259,62 +296,325 @@ async def set_honeypot_log_channel(channel: discord.TextChannel | None) -> tuple
     )
     _log_channel_id = cid
     if channel is None:
-        return True, "Honeypot log channel cleared. Kick events will still be logged to console."
-    return True, f"Honeypot kick logs will be sent to {channel.mention} (make sure it is admin-only)."
+        return True, "Honeypot log channel cleared. Events will still be logged to console."
+    return True, f"Honeypot logs will be sent to {channel.mention} (make sure it is admin-only)."
 
 
 async def list_honeypot_channels(guild: discord.Guild) -> discord.ui.LayoutView:
-    """Build an admin-only Components V2 panel listing all registered honeypot channels in this guild."""
+    """Build an admin-only Components V2 panel grouped by assigned category and its honeypot channels."""
     db = get_db()
     entries = {}
     if db is not None:
         doc = await db[COLLECTION].find_one({"_id": "channels"}) or {}
         entries = doc.get("entries", {})
 
-    lines: list[str] = []
+    # Group honeypot channels by their assigned category
+    # Key: (sort_tier, position, lower_name, category_id) -> {"name": str, "channels": list[str]}
+    grouped: dict[tuple[int, int, str, int], dict] = {}
+    total_channels = 0
+
     for key, meta in entries.items():
         if not str(key).isdigit():
             continue
         cid = int(key)
-        if isinstance(meta, dict) and meta.get("guild_id") and int(meta["guild_id"]) != guild.id:
+        meta_dict = meta if isinstance(meta, dict) else {}
+        if meta_dict.get("guild_id") and int(meta_dict["guild_id"]) != guild.id:
             continue
-        ch = guild.get_channel(cid)
-        if ch is not None:
-            cat_name = ch.category.name if ch.category else "No Category"
-            lines.append(f"- {ch.mention} (`#{ch.name}`, ID: `{cid}`) • Category: **{cat_name}**")
-        else:
-            stored_name = meta.get("name", "unknown") if isinstance(meta, dict) else "unknown"
-            lines.append(f"- `#{stored_name}` (ID: `{cid}`) • *Channel missing / deleted*")
 
-    body = "\n".join(lines) if lines else "No honeypot channels are currently registered."
+        total_channels += 1
+        ch = guild.get_channel(cid)
+        cat: discord.CategoryChannel | None = None
+        if ch is not None and isinstance(ch.category, discord.CategoryChannel):
+            cat = ch.category
+        elif meta_dict.get("category_id"):
+            maybe_cat = guild.get_channel(int(meta_dict["category_id"]))
+            if isinstance(maybe_cat, discord.CategoryChannel):
+                cat = maybe_cat
+
+        if cat is not None:
+            group_key = (0, cat.position, cat.name.lower(), cat.id)
+            cat_label = cat.name
+        else:
+            stored_cat = str(meta_dict.get("category_name") or "").strip()
+            if stored_cat and stored_cat.lower() != "none":
+                group_key = (1, 0, stored_cat.lower(), int(meta_dict.get("category_id") or 0))
+                cat_label = f"{stored_cat} (category deleted)"
+            else:
+                group_key = (2, 0, "no category", 0)
+                cat_label = "No Category"
+
+        bucket = grouped.setdefault(group_key, {"name": cat_label, "channels": []})
+        if ch is not None:
+            bucket["channels"].append(f"- {ch.mention} (`#{ch.name}`)")
+        else:
+            stored_name = str(meta_dict.get("name") or "unknown")
+            bucket["channels"].append(f"- `#{stored_name}` *(channel missing / deleted)*")
+
+    sections: list[str] = []
+    for group_key in sorted(grouped.keys()):
+        bucket = grouped[group_key]
+        ch_lines = "\n".join(bucket["channels"])
+        sections.append(f"**📁 {bucket['name']}**\n{ch_lines}")
+
+    body = "\n\n".join(sections) if sections else "No honeypot categories or channels are currently assigned."
     if _log_channel_id:
         log_ch = guild.get_channel(_log_channel_id)
         log_label = log_ch.mention if log_ch else f"ID `{_log_channel_id}` (missing)"
         body += f"\n\n**Admin Log Channel:** {log_label}"
 
+    cat_count = len(grouped)
+    cat_word = "category" if cat_count == 1 else "categories"
+    ch_word = "channel" if total_channels == 1 else "channels"
+
     return v2_card(
         body,
-        title=f"## {EMOJI_HONEYPOT} Active Honeypot Channels",
-        footer=f"{len(lines)} registered channel(s)",
+        title=f"## {EMOJI_HONEYPOT} Honeypot Categories & Channels",
+        footer=f"{cat_count} assigned {cat_word} • {total_channels} honeypot {ch_word} • Names rotate daily",
         accent=ACCENT_WARNING,
     )
 
 
-async def _log_kick_event(
+async def _record_honeypot_log(
+    guild_id: int,
+    action_label: str,
+    channel_label: str,
+    detail: str,
+    succeeded: bool = True,
+    user_label: str | None = None,
+    user_id: int | None = None,
+    offence_num: int | None = None,
+    timestamp_ist: str | None = None,
+) -> None:
+    """Persist a honeypot event record in MongoDB for paginated /honeypot logs."""
+    db = get_db()
+    if db is None:
+        return
+    if not timestamp_ist:
+        now_ist = await get_ist_now()
+        timestamp_ist = now_ist.strftime("%Y-%m-%d %H:%M:%S IST")
+    doc = {
+        "guild_id": int(guild_id),
+        "timestamp": time.time(),
+        "timestamp_ist": timestamp_ist,
+        "action": str(action_label),
+        "succeeded": bool(succeeded),
+        "user_label": str(user_label) if user_label else None,
+        "user_id": int(user_id) if user_id is not None else None,
+        "channel": str(channel_label),
+        "offence_num": int(offence_num) if offence_num is not None else None,
+        "detail": str(detail),
+    }
+    try:
+        await db[LOGS_COLLECTION].insert_one(doc)
+    except Exception as e:
+        print(f"[HONEYPOT] Failed to persist event log: {e}")
+
+
+async def _fetch_honeypot_logs_page(
     guild: discord.Guild,
-    member: discord.abc.User,
-    channel: discord.abc.GuildChannel,
+    page: int,
+    per_page: int = LOGS_PER_PAGE,
+) -> tuple[bool, dict | str]:
+    """Fetch one page of honeypot event logs for the guild (newest first)."""
+    db = get_db()
+    if db is None:
+        return False, "MongoDB is not connected."
+
+    col = db[LOGS_COLLECTION]
+    query = {"guild_id": guild.id}
+    total_events = await col.count_documents(query)
+    if total_events == 0:
+        return True, {
+            "page": 1,
+            "max_page": 1,
+            "total_events": 0,
+            "body": "No honeypot events have been logged yet.",
+        }
+
+    max_page = max(1, math.ceil(total_events / per_page))
+    page = max(1, min(page, max_page))
+    skip = (page - 1) * per_page
+
+    docs = await (
+        col.find(query)
+        .sort("timestamp", -1)
+        .skip(skip)
+        .limit(per_page)
+        .to_list(length=per_page)
+    )
+
+    blocks: list[str] = []
+    for item in docs:
+        icon = "✅" if item.get("succeeded", True) else "❌"
+        action = str(item.get("action") or "Event")
+        offence = item.get("offence_num")
+        offence_part = f" • Offence #{offence}" if offence is not None else ""
+
+        ts = item.get("timestamp")
+        if isinstance(ts, (int, float)) and ts > 0:
+            time_part = f"<t:{int(ts)}:f> (<t:{int(ts)}:R>)"
+        else:
+            time_part = str(item.get("timestamp_ist") or "Unknown time")
+
+        header = f"{icon} **{action}**{offence_part} — {time_part}"
+
+        meta_parts: list[str] = []
+        user_label = item.get("user_label")
+        user_id = item.get("user_id")
+        if user_label and user_id is not None:
+            meta_parts.append(f"User: `{user_label}` (`{user_id}`)")
+        elif user_label:
+            meta_parts.append(f"User: `{user_label}`")
+        elif user_id is not None:
+            meta_parts.append(f"User: <@{user_id}> (`{user_id}`)")
+
+        channel_str = str(item.get("channel") or "").strip()
+        if channel_str:
+            meta_parts.append(f"Channel: {channel_str}")
+
+        detail = str(item.get("detail") or "").strip()
+        if len(detail) > 220:
+            detail = detail[:217] + "..."
+
+        entry_lines = [header]
+        if meta_parts:
+            entry_lines.append(" • ".join(meta_parts))
+        if detail:
+            entry_lines.append(f"-# {detail}")
+        blocks.append("\n".join(entry_lines))
+
+    return True, {
+        "page": page,
+        "max_page": max_page,
+        "total_events": total_events,
+        "body": "\n\n".join(blocks),
+    }
+
+
+class HoneypotLogsView(OwnedLayoutView):
+    """Interactive text-only Components V2 paginated viewer for honeypot event logs."""
+
+    def __init__(
+        self,
+        guild: discord.Guild,
+        per_page: int,
+        page_data: dict,
+        owner_id: int | None = None,
+    ):
+        super().__init__(owner_id=owner_id, timeout=180)
+        self.guild = guild
+        self.per_page = per_page
+        self.page_data = page_data
+        self._render_seq = 0
+        self._render()
+
+    def _render(self) -> None:
+        self.clear_items()
+        data = self.page_data
+        page = data["page"]
+        max_page = data["max_page"]
+        total_events = data["total_events"]
+        event_word = "event" if total_events == 1 else "events"
+
+        container = discord.ui.Container(accent_color=ACCENT_WARNING)
+        container.add_item(discord.ui.TextDisplay(f"### {EMOJI_HONEYPOT} Honeypot Event Logs"))
+        container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
+        container.add_item(discord.ui.TextDisplay(data["body"]))
+        container.add_item(
+            discord.ui.TextDisplay(f"-# Page {page} of {max_page} • {total_events} total {event_word}")
+        )
+
+        if max_page > 1:
+            prev_btn = discord.ui.Button(
+                label="◀ Previous",
+                style=discord.ButtonStyle.secondary,
+                disabled=(page <= 1),
+            )
+            next_btn = discord.ui.Button(
+                label="Next ▶",
+                style=discord.ButtonStyle.secondary,
+                disabled=(page >= max_page),
+            )
+
+            async def on_prev(interaction: discord.Interaction) -> None:
+                await interaction.response.defer()
+                await self._update_view(interaction, self.page_data["page"] - 1)
+
+            async def on_next(interaction: discord.Interaction) -> None:
+                await interaction.response.defer()
+                await self._update_view(interaction, self.page_data["page"] + 1)
+
+            prev_btn.callback = on_prev
+            next_btn.callback = on_next
+            container.add_item(discord.ui.ActionRow(prev_btn, next_btn))
+
+        self.add_item(container)
+
+    async def _update_view(self, interaction: discord.Interaction, target_page: int) -> None:
+        self._render_seq += 1
+        my_seq = self._render_seq
+
+        ok, result = await _fetch_honeypot_logs_page(self.guild, target_page, self.per_page)
+        if my_seq != self._render_seq:
+            return
+        if not ok:
+            await interaction.followup.send(view=v2_error(str(result)), ephemeral=True)
+            return
+
+        self.page_data = result
+        self._render()
+        await interaction.edit_original_response(
+            view=self,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+
+async def build_honeypot_logs_view(
+    guild: discord.Guild,
+    page: int | None = 1,
+    per_page: int = LOGS_PER_PAGE,
+    owner_id: int | None = None,
+) -> tuple[bool, discord.ui.LayoutView | str]:
+    """Build the paginated text-only Components V2 /honeypot logs view."""
+    target_page = 1 if page is None else page
+    ok, result = await _fetch_honeypot_logs_page(guild, target_page, per_page)
+    if not ok:
+        return False, str(result)
+    return True, HoneypotLogsView(guild=guild, per_page=per_page, page_data=result, owner_id=owner_id)
+
+
+async def _log_honeypot_event(
+    guild: discord.Guild,
+    user_label: str,
+    user_id: int,
+    channel_label: str,
+    action_label: str,
     succeeded: bool,
     detail: str,
+    avatar_url: str | None = None,
+    offence_num: int | None = None,
 ) -> None:
-    """Log kick attempts to console and optional admin-only log channel using Components V2."""
+    """Log honeypot actions to MongoDB, console, and optional admin-only log channel using Components V2."""
     now_ist = await get_ist_now()
     timestamp = now_ist.strftime("%Y-%m-%d %H:%M:%S IST")
-    status = "SUCCESS" if succeeded else f"FAILED ({detail})"
+    status = f"SUCCESS ({detail})" if succeeded else f"FAILED ({detail})"
 
+    await _record_honeypot_log(
+        guild_id=guild.id,
+        action_label=action_label,
+        channel_label=channel_label,
+        detail=detail,
+        succeeded=succeeded,
+        user_label=user_label,
+        user_id=user_id,
+        offence_num=offence_num,
+        timestamp_ist=timestamp,
+    )
+
+    offence_str = f" | Offence: #{offence_num}" if offence_num is not None else ""
     print(
-        f"[HONEYPOT] [{timestamp}] Action: KICK | Status: {status} | "
-        f"User: {member} ({member.id}) | Channel: #{channel.name} ({channel.id})"
+        f"[HONEYPOT] [{timestamp}] Action: {action_label}{offence_str} | Status: {status} | "
+        f"User: {user_label} ({user_id}) | Channel: {channel_label}"
     )
 
     if not _log_channel_id:
@@ -323,16 +623,22 @@ async def _log_kick_event(
     if not isinstance(log_channel, discord.TextChannel):
         return
 
-    title = f"## {EMOJI_HONEYPOT} Honeypot Triggered — Kick Succeeded" if succeeded else f"## {EMOJI_HONEYPOT} Honeypot Triggered — Kick Failed"
-    body = (
-        f"**User:** {member} (`{member.id}`)\n"
-        f"**Channel:** `#{channel.name}` (`{channel.id}`)\n"
-        f"**Action:** Kick\n"
-        f"**Result:** {status}"
+    title = (
+        f"## {EMOJI_HONEYPOT} Honeypot — {action_label}"
+        if succeeded
+        else f"## {EMOJI_HONEYPOT} Honeypot — {action_label} Failed"
     )
-    avatar_url = member.display_avatar.url if hasattr(member, "display_avatar") and member.display_avatar else None
+    body_lines = [
+        f"**User:** {user_label} (`{user_id}`)",
+        f"**Channel:** {channel_label}",
+        f"**Action:** {action_label}",
+    ]
+    if offence_num is not None:
+        body_lines.append(f"**Offence:** #{offence_num}")
+    body_lines.append(f"**Result:** {status}")
+
     view = v2_card(
-        body,
+        "\n".join(body_lines),
         title=title,
         footer=timestamp,
         accent=ACCENT_DANGER if succeeded else ACCENT_WARNING,
@@ -358,8 +664,66 @@ def is_exempt_from_honeypot(guild: discord.Guild, member: discord.Member) -> boo
     return False
 
 
+async def _record_offence(guild_id: int, member: discord.Member) -> int:
+    """Atomically increment and return the user's honeypot offence count for this guild."""
+    db = get_db()
+    if db is None:
+        return 1
+
+    key = f"{guild_id}:{member.id}"
+    now_ist = await get_ist_now()
+    col = db[COLLECTION]
+    await col.update_one(
+        {"_id": "offences"},
+        {
+            "$inc": {f"entries.{key}.count": 1},
+            "$set": {
+                f"entries.{key}.guild_id": guild_id,
+                f"entries.{key}.user_id": member.id,
+                f"entries.{key}.username": str(member),
+                f"entries.{key}.last_offence_at": now_ist.strftime("%Y-%m-%d %H:%M:%S IST"),
+            },
+        },
+        upsert=True,
+    )
+    doc = await col.find_one({"_id": "offences"}, projection={f"entries.{key}.count": 1}) or {}
+    return int(doc.get("entries", {}).get(key, {}).get("count", 1))
+
+
+async def _schedule_unban(guild_id: int, member: discord.Member, offence_count: int, ban_days: int) -> None:
+    """Persist a scheduled timed unban in MongoDB so it survives bot restarts."""
+    db = get_db()
+    if db is None:
+        return
+
+    unban_at = time.time() + (ban_days * 86400)
+    unban_dt_utc = datetime.fromtimestamp(unban_at, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+    key = f"{guild_id}:{member.id}"
+    await db[COLLECTION].update_one(
+        {"_id": "pending_unbans"},
+        {
+            "$set": {
+                f"entries.{key}": {
+                    "guild_id": guild_id,
+                    "user_id": member.id,
+                    "username": str(member),
+                    "offence_count": offence_count,
+                    "ban_days": ban_days,
+                    "unban_at": unban_at,
+                    "unban_at_utc": unban_dt_utc,
+                }
+            }
+        },
+        upsert=True,
+    )
+
+
 async def handle_honeypot_message(message: discord.Message) -> bool:
-    """Monitor registered honeypot channels and kick non-admin members who send a message.
+    """Monitor registered honeypot channels and softban / timed-ban non-admin offenders.
+
+    Escalation formula:
+    - 1st offence: Softban (ban + purge all messages up to 7d + instant unban).
+    - Nth offence (N >= 2): Ban + purge all messages up to 7d for (N - 1) days, then auto-unban.
 
     Returns True if the message was in a registered honeypot channel (so callers can skip XP).
     """
@@ -383,77 +747,156 @@ async def handle_honeypot_message(message: discord.Message) -> bool:
         return True
 
     lock_key = (guild.id, member.id)
-    if lock_key in _kicking_users:
+    if lock_key in _banning_users:
         return True
 
-    _kicking_users.add(lock_key)
+    _banning_users.add(lock_key)
+    avatar_url = member.display_avatar.url if member.display_avatar else None
+    ch_label = f"`#{message.channel.name}` (`{message.channel.id}`)"
     try:
         bot_member = guild.me
-        if bot_member is None or not bot_member.guild_permissions.kick_members:
-            await _log_kick_event(
+        if bot_member is None or not bot_member.guild_permissions.ban_members:
+            await _log_honeypot_event(
                 guild,
-                member,
-                message.channel,
+                str(member),
+                member.id,
+                ch_label,
+                "Softban",
                 succeeded=False,
-                detail="Bot lacks Kick Members permission",
+                detail="Bot lacks Ban Members permission",
+                avatar_url=avatar_url,
             )
             return True
 
         if member.top_role >= bot_member.top_role:
-            await _log_kick_event(
+            await _log_honeypot_event(
                 guild,
-                member,
-                message.channel,
+                str(member),
+                member.id,
+                ch_label,
+                "Softban",
                 succeeded=False,
                 detail="Member has an equal or higher role than the bot",
+                avatar_url=avatar_url,
             )
             return True
 
-        await member.kick(reason=KICK_REASON)
-        await _log_kick_event(
-            guild,
-            member,
-            message.channel,
-            succeeded=True,
-            detail=KICK_REASON,
-        )
+        offence_count = await _record_offence(guild.id, member)
+        ban_days = max(0, offence_count - 1)
+
+        if ban_days == 0:
+            # 1st offence: ban with full message purge (7 days max) then unban immediately
+            await guild.ban(
+                member,
+                reason=f"{SOFTBAN_REASON} (Offence #1 — softban)",
+                delete_message_seconds=DELETE_MESSAGE_SECONDS,
+            )
+            try:
+                await guild.unban(
+                    member,
+                    reason=f"{SOFTBAN_REASON} (Offence #1 — instant unban)",
+                )
+                detail = "Banned, purged server messages, and unbanned instantly"
+            except Exception as unban_err:
+                detail = f"Banned and purged messages, but instant unban failed: {unban_err}"
+
+            await _log_honeypot_event(
+                guild,
+                str(member),
+                member.id,
+                ch_label,
+                "Softban (Instant Unban)",
+                succeeded=True,
+                detail=detail,
+                avatar_url=avatar_url,
+                offence_num=offence_count,
+            )
+        else:
+            # 2nd+ offence: ban with full message purge for (offence_count - 1) days
+            day_label = "1 day" if ban_days == 1 else f"{ban_days} days"
+            await guild.ban(
+                member,
+                reason=f"{SOFTBAN_REASON} (Offence #{offence_count} — {day_label} ban)",
+                delete_message_seconds=DELETE_MESSAGE_SECONDS,
+            )
+            await _schedule_unban(guild.id, member, offence_count, ban_days)
+            await _log_honeypot_event(
+                guild,
+                str(member),
+                member.id,
+                ch_label,
+                f"Timed Ban ({day_label})",
+                succeeded=True,
+                detail=f"Banned for {day_label} with server message purge; auto-unban scheduled",
+                avatar_url=avatar_url,
+                offence_num=offence_count,
+            )
     except discord.NotFound:
-        await _log_kick_event(
+        await _log_honeypot_event(
             guild,
-            member,
-            message.channel,
+            str(member),
+            member.id,
+            ch_label,
+            "Softban",
             succeeded=False,
-            detail="Member left the server before kick completed",
+            detail="Member left the server before ban completed",
+            avatar_url=avatar_url,
         )
     except discord.Forbidden:
-        await _log_kick_event(
+        await _log_honeypot_event(
             guild,
-            member,
-            message.channel,
+            str(member),
+            member.id,
+            ch_label,
+            "Softban",
             succeeded=False,
-            detail="Discord denied kick (missing permission or role hierarchy)",
+            detail="Discord denied ban (missing permission or role hierarchy)",
+            avatar_url=avatar_url,
         )
     except discord.HTTPException as e:
-        detail = f"Discord API error (HTTP {e.status}): {e.text}"
-        await _log_kick_event(
+        await _log_honeypot_event(
             guild,
-            member,
-            message.channel,
+            str(member),
+            member.id,
+            ch_label,
+            "Softban",
             succeeded=False,
-            detail=detail,
+            detail=f"Discord API error (HTTP {e.status}): {e.text}",
+            avatar_url=avatar_url,
         )
     except Exception as e:
-        await _log_kick_event(
+        await _log_honeypot_event(
             guild,
-            member,
-            message.channel,
+            str(member),
+            member.id,
+            ch_label,
+            "Softban",
             succeeded=False,
             detail=f"Unexpected error: {e}",
+            avatar_url=avatar_url,
         )
     finally:
-        _kicking_users.discard(lock_key)
+        _banning_users.discard(lock_key)
 
     return True
+
+
+async def _post_honeypot_warning(channel: discord.TextChannel) -> tuple[bool, str]:
+    """Post the Honeypot Warning Card PNG inside the channel, falling back to text on error."""
+    from functions.honeypot_card import FALLBACK_WARNING_TEXT, get_honeypot_warning_card_file
+
+    try:
+        card_file = await get_honeypot_warning_card_file()
+        await channel.send(file=card_file)
+        return True, "image"
+    except Exception as e:
+        print(f"[HONEYPOT] Failed to render/send warning card in #{channel.name} ({channel.id}): {e}")
+        try:
+            await channel.send(FALLBACK_WARNING_TEXT)
+            return True, "text_fallback"
+        except Exception as text_err:
+            print(f"[HONEYPOT] Failed to send fallback warning text in #{channel.name} ({channel.id}): {text_err}")
+            return False, str(text_err)
 
 
 async def create_honeypot_channel(
@@ -461,20 +904,18 @@ async def create_honeypot_channel(
     category: discord.CategoryChannel,
     admin_user_id: int,
 ) -> tuple[bool, str]:
-    """Validate permissions/limits, create an inconspicuous channel under category, and register it."""
+    """Validate permissions/limits, create an inconspicuous channel under category, post warning card, and register it."""
     bot_member = guild.me
     if bot_member is None:
         return False, "Could not resolve bot member in this server."
 
-    # Verify Manage Channels & Kick Members permissions
     cat_perms = category.permissions_for(bot_member)
     if not bot_member.guild_permissions.manage_channels and not cat_perms.manage_channels:
         return False, "I need the **Manage Channels** permission to create a honeypot channel."
 
-    if not bot_member.guild_permissions.kick_members:
-        return False, "I need the **Kick Members** permission before creating a honeypot channel."
+    if not bot_member.guild_permissions.ban_members:
+        return False, "I need the **Ban Members** permission before creating a honeypot channel."
 
-    # Verify category still exists and is not full
     live_category = guild.get_channel(category.id)
     if not isinstance(live_category, discord.CategoryChannel):
         return False, "The selected category no longer exists."
@@ -486,7 +927,6 @@ async def create_honeypot_channel(
     channel_name = pick_inconspicuous_name(guild, name_pool)
 
     try:
-        # Inherit category permissions directly (no custom overwrites that expose it to regular members)
         channel = await guild.create_text_channel(
             name=channel_name,
             category=live_category,
@@ -501,28 +941,47 @@ async def create_honeypot_channel(
 
     ok, msg = await register_honeypot_channel(channel, created_by=admin_user_id)
     if not ok:
-        # Clean up the created channel if persistence failed so we don't leave an untracked channel
         try:
             await channel.delete(reason="Rollback: failed to register honeypot channel in database")
         except Exception:
             pass
         return False, f"Channel creation rolled back: {msg}"
 
-    # Verify bot can actually see messages in the inherited category permissions
+    # Post the Honeypot Warning Card inside the newly created channel
+    warn_ok, warn_mode = await _post_honeypot_warning(channel)
+
+    admin_member = guild.get_member(admin_user_id)
+    admin_label = str(admin_member) if admin_member else f"Admin {admin_user_id}"
+    await _record_honeypot_log(
+        guild_id=guild.id,
+        action_label="Channel Created",
+        channel_label=f"`#{channel.name}` (`{channel.id}`)",
+        detail=f"Created in category '{live_category.name}' (warning: {warn_mode if warn_ok else 'failed'}).",
+        succeeded=True,
+        user_label=admin_label,
+        user_id=admin_user_id,
+    )
+
     ch_perms = channel.permissions_for(bot_member)
-    warning = ""
+    notes: list[str] = []
     if not ch_perms.view_channel:
-        warning = (
-            "\n\n⚠️ **Heads-up:** The bot currently lacks **View Channel** in this category, "
+        notes.append(
+            "⚠️ **Heads-up:** The bot lacks **View Channel** in this category, "
             "so it won't receive messages there until it can view the category."
         )
+    if not warn_ok:
+        notes.append(f"⚠️ Could not post the warning message in {channel.mention}: `{warn_mode}`")
+    elif warn_mode == "text_fallback":
+        notes.append("ℹ️ Warning card image failed to send; posted the fallback text warning instead.")
 
+    extra = ("\n\n" + "\n".join(notes)) if notes else ""
     return True, (
         f"Honeypot channel created and **monitoring is active**.\n"
         f"- **Channel:** {channel.mention} (`#{channel.name}`)\n"
         f"- **Category:** {live_category.name}\n"
-        f"- **Action:** Non-administrators who send a message here will be automatically kicked."
-        f"{warning}"
+        f"- **Moderation:** 1st offence = instant softban (message purge); 2nd+ offence = `(offence - 1)` day ban.\n"
+        f"- **Rotation:** Channel name refreshes automatically every day."
+        f"{extra}"
     )
 
 
@@ -533,8 +992,8 @@ def build_honeypot_create_view(admin_user_id: int) -> discord.ui.LayoutView:
     container.add_item(
         discord.ui.TextDisplay(
             f"## {EMOJI_HONEYPOT} Create Honeypot Channel\n"
-            "Select a category below to create an inconspicuous honeypot channel. "
-            "It will inherit that category's permissions."
+            "Select a category below to create an inconspicuous honeypot text channel. "
+            "It will inherit that category's permissions and post the Honeypot Warning Card automatically."
         )
     )
     container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
@@ -589,3 +1048,123 @@ def build_honeypot_create_view(admin_user_id: int) -> discord.ui.LayoutView:
     container.add_item(discord.ui.ActionRow(exit_btn))
     view.add_item(container)
     return view
+
+
+# ==============================================================================
+# BACKGROUND LOOP: TIMED AUTO-UNBANS & DAILY CHANNEL NAME ROTATION
+# ==============================================================================
+
+async def _process_pending_unbans(client: discord.Client, col) -> None:
+    doc = await col.find_one({"_id": "pending_unbans"}) or {}
+    entries = dict(doc.get("entries", {}))
+    if not entries:
+        return
+
+    now_ts = time.time()
+    for key, item in entries.items():
+        if not isinstance(item, dict):
+            continue
+        unban_at = float(item.get("unban_at", 0))
+        if unban_at > now_ts:
+            continue
+
+        guild_id = int(item.get("guild_id", 0))
+        user_id = int(item.get("user_id", 0))
+        username = str(item.get("username") or f"User {user_id}")
+        ban_days = int(item.get("ban_days", 1))
+        offence_count = item.get("offence_count")
+
+        guild = client.get_guild(guild_id)
+        if guild is None:
+            continue
+
+        day_label = "1 day" if ban_days == 1 else f"{ban_days} days"
+        try:
+            await guild.unban(
+                discord.Object(id=user_id),
+                reason=f"Honeypot {day_label} ban expired",
+            )
+            await col.update_one({"_id": "pending_unbans"}, {"$unset": {f"entries.{key}": ""}})
+            await _log_honeypot_event(
+                guild,
+                username,
+                user_id,
+                "Honeypot System",
+                "Auto-Unban",
+                succeeded=True,
+                detail=f"{day_label} ban expired; user unbanned",
+                offence_num=offence_count,
+            )
+        except discord.NotFound:
+            # Already unbanned manually by an admin — clear pending entry cleanly
+            await col.update_one({"_id": "pending_unbans"}, {"$unset": {f"entries.{key}": ""}})
+        except Exception as e:
+            print(f"[HONEYPOT] Failed to auto-unban {user_id} in guild {guild_id}: {e}")
+
+
+async def _rotate_honeypot_channel_names(client: discord.Client, col) -> None:
+    doc = await col.find_one({"_id": "channels"}) or {}
+    entries = dict(doc.get("entries", {}))
+    if not entries:
+        return
+
+    now_ist = await get_ist_now()
+    today_str = now_ist.strftime("%Y-%m-%d")
+    name_pool = await _get_name_pool()
+
+    for key, meta in entries.items():
+        if not str(key).isdigit() or not isinstance(meta, dict):
+            continue
+        if meta.get("last_rotated_date") == today_str:
+            continue
+
+        cid = int(key)
+        guild_id = int(meta.get("guild_id", 0))
+        guild = client.get_guild(guild_id)
+        if guild is None:
+            continue
+
+        channel = guild.get_channel(cid)
+        if not isinstance(channel, discord.TextChannel):
+            continue
+
+        new_name = pick_inconspicuous_name(guild, name_pool, exclude_name=channel.name)
+        old_name = channel.name
+        try:
+            await channel.edit(name=new_name, reason="Daily honeypot channel name rotation")
+            await col.update_one(
+                {"_id": "channels"},
+                {
+                    "$set": {
+                        f"entries.{key}.name": new_name,
+                        f"entries.{key}.last_rotated_date": today_str,
+                    }
+                },
+            )
+            await _record_honeypot_log(
+                guild_id=guild_id,
+                action_label="Channel Rotated",
+                channel_label=f"`#{new_name}` (`{cid}`)",
+                detail=f"Daily name rotation: #{old_name} → #{new_name}",
+                succeeded=True,
+            )
+            print(f"[HONEYPOT] Rotated channel #{old_name} -> #{new_name} ({cid})")
+        except discord.HTTPException as e:
+            print(f"[HONEYPOT] Could not rotate channel {cid} (#{old_name}): {e}")
+        except Exception as e:
+            print(f"[HONEYPOT] Unexpected error rotating channel {cid}: {e}")
+
+
+@tasks.loop(minutes=5)
+async def honeypot_maintenance_loop(client: discord.Client):
+    db = get_db()
+    if db is None:
+        return
+    col = db[COLLECTION]
+    await _process_pending_unbans(client, col)
+    await _rotate_honeypot_channel_names(client, col)
+
+
+def start_honeypot_loop(client: discord.Client) -> None:
+    if not honeypot_maintenance_loop.is_running():
+        honeypot_maintenance_loop.start(client)
