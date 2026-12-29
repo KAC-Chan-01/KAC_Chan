@@ -6,7 +6,7 @@ import re
 from pathlib import Path
 
 import discord
-from PIL import Image, ImageDraw, ImageFont, ImageOps
+from PIL import Image, ImageDraw, ImageFilter, ImageFont, ImageOps
 
 from functions.database import get_db
 from functions.leveling import (
@@ -20,9 +20,9 @@ from functions.leveling import (
     get_progress,
 )
 
-CARD_WIDTH = 900
-CARD_HEIGHT_ALL = 340
-CARD_HEIGHT_SINGLE = 270
+CARD_WIDTH = 920
+CARD_HEIGHT_ALL = 348
+CARD_HEIGHT_SINGLE = 276
 MAX_BG_UPLOAD_BYTES = 5 * 1024 * 1024  # 5 MB upload cap before compression
 
 MONTH_SHORT = ["", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
@@ -295,47 +295,99 @@ async def reset_card_prefs(user_id: int) -> tuple[bool, str]:
 # PILLOW PNG RENDERER (RUNS IN THREAD)
 # ==============================================================================
 
+def _shift_hue_rgb(rgb: tuple[int, int, int], delta_r: int = 38, delta_g: int = -24, delta_b: int = 56) -> tuple[int, int, int]:
+    """Produce a soft companion glow color from the primary accent color."""
+    return (
+        max(0, min(255, rgb[0] + delta_r)),
+        max(0, min(255, rgb[1] + delta_g)),
+        max(0, min(255, rgb[2] + delta_b)),
+    )
+
+
 def _draw_progress_bar(
     canvas: Image.Image,
     box: tuple[int, int, int, int],
     pct: float,
-    track_rgb: tuple[int, int, int],
+    track_rgba: tuple[int, int, int, int],
     accent_rgb: tuple[int, int, int],
     style: str = "rounded",
+    is_light: bool = False,
 ) -> None:
     x0, y0, x1, y1 = box
     w = max(1, x1 - x0)
     h = max(1, y1 - y0)
     radius = 0 if style == "square" else h // 2
 
-    draw = ImageDraw.Draw(canvas)
-    draw.rounded_rectangle(box, radius=radius, fill=(*track_rgb, 235))
+    track_layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    tdraw = ImageDraw.Draw(track_layer)
+    border_rgba = (255, 255, 255, 110 if is_light else 36)
+    tdraw.rounded_rectangle((0, 0, w - 1, h - 1), radius=radius, fill=track_rgba, outline=border_rgba, width=1)
+    canvas.alpha_composite(track_layer, (x0, y0))
 
     fill_w = int(round(w * max(0.0, min(100.0, pct)) / 100.0))
     if fill_w <= 0:
         return
     if style != "square":
         fill_w = max(min(w, h), fill_w)
+    fill_w = min(w, fill_w)
+
+    bar_layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    bdraw = ImageDraw.Draw(bar_layer)
+    # Soft accent gradient feel along fill width
+    fill_end_rgb = _shift_hue_rgb(accent_rgb, 26, 22, 34)
+    if fill_w > 4:
+        for bx in range(fill_w):
+            t = bx / max(1, fill_w - 1)
+            r = int(accent_rgb[0] + (fill_end_rgb[0] - accent_rgb[0]) * t)
+            g = int(accent_rgb[1] + (fill_end_rgb[1] - accent_rgb[1]) * t)
+            b = int(accent_rgb[2] + (fill_end_rgb[2] - accent_rgb[2]) * t)
+            bdraw.line([(bx, 0), (bx, h)], fill=(r, g, b, 255))
+    else:
+        bdraw.rectangle((0, 0, fill_w, h), fill=(*accent_rgb, 255))
 
     if style == "striped":
-        bar_layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-        bdraw = ImageDraw.Draw(bar_layer)
-        bdraw.rounded_rectangle((0, 0, fill_w, h), radius=h // 2, fill=(*accent_rgb, 255))
-
         stripe_layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
         sdraw = ImageDraw.Draw(stripe_layer)
         for sx in range(-h, fill_w + h, 18):
             sdraw.polygon(
-                [(sx, h), (sx + 8, h), (sx + 8 + h, 0), (sx + h, 0)],
-                fill=(255, 255, 255, 48),
+                [(sx, h), (sx + 7, h), (sx + 7 + h, 0), (sx + h, 0)],
+                fill=(255, 255, 255, 52),
             )
-        mask = Image.new("L", (w, h), 0)
-        mdraw = ImageDraw.Draw(mask)
-        mdraw.rounded_rectangle((0, 0, fill_w, h), radius=h // 2, fill=255)
-        bar_layer.paste(stripe_layer, (0, 0), mask)
-        canvas.alpha_composite(bar_layer, (x0, y0))
-    else:
-        draw.rounded_rectangle((x0, y0, x0 + fill_w, y1), radius=radius, fill=(*accent_rgb, 255))
+        bar_layer = Image.alpha_composite(bar_layer, stripe_layer)
+
+    # Subtle glossy top highlight inside the filled bar
+    gloss_h = max(3, h // 2 - 2)
+    bdraw.rectangle((0, 0, fill_w, gloss_h), fill=(255, 255, 255, 48))
+
+    mask = Image.new("L", (w, h), 0)
+    ImageDraw.Draw(mask).rounded_rectangle((0, 0, fill_w, h), radius=radius, fill=255)
+    clipped = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    clipped.paste(bar_layer, (0, 0), mask)
+    canvas.alpha_composite(clipped, (x0, y0))
+
+
+def _fit_left_right_text(
+    draw: ImageDraw.ImageDraw,
+    left_text: str,
+    right_text: str,
+    left_font,
+    right_font,
+    max_width: int,
+    min_gap: int = 16,
+) -> tuple[str, str]:
+    """Ensure left and right header labels never overlap or exceed max_width."""
+    rw = int(draw.textlength(right_text, font=right_font))
+    lw = int(draw.textlength(left_text, font=left_font))
+    if lw + min_gap + rw <= max_width:
+        return left_text, right_text
+    avail_left = max(80, max_width - min_gap - rw)
+    left_clean = _truncate_text(draw, left_text, left_font, avail_left)
+    lw = int(draw.textlength(left_clean, font=left_font))
+    if lw + min_gap + rw <= max_width:
+        return left_clean, right_text
+    avail_right = max(60, max_width - min_gap - lw)
+    right_clean = _truncate_text(draw, right_text, right_font, avail_right)
+    return left_clean, right_clean
 
 
 def _render_card_sync(
@@ -346,25 +398,42 @@ def _render_card_sync(
     stats: dict,
     prefs: dict,
 ) -> bytes:
-    height = CARD_HEIGHT_ALL if view == "all" else CARD_HEIGHT_SINGLE
+    is_dual = view in ("all", "chat_voice")
+    height = CARD_HEIGHT_ALL if is_dual else CARD_HEIGHT_SINGLE
     palette = _resolve_palette(prefs)
     has_bg = bool(prefs.get("bg_jpeg"))
+    is_light = False if has_bg else bool(palette.get("light", False))
 
-    # If custom background is set, force light text over dark scrim for readability
+    accent_rgb = _hex_to_rgb(palette["accent"])
+    accent_alt_rgb = _shift_hue_rgb(accent_rgb, 42, -32, 68)
+    bg_rgb = _hex_to_rgb(palette["bg"])
+
     if has_bg:
-        text_rgb = (245, 247, 252)
-        muted_rgb = (202, 210, 226)
-        track_rgb = (36, 42, 60)
-        panel_rgba = (16, 19, 30, 175)
+        text_rgb = (246, 248, 255)
+        muted_rgb = (205, 214, 232)
+        track_rgba = (255, 255, 255, 36)
+        panel_fill = (16, 20, 34, 152)
+        panel_border = (255, 255, 255, 76)
+        pill_fill = (255, 255, 255, 28)
+        pill_border = (255, 255, 255, 58)
+    elif is_light:
+        text_rgb = _hex_to_rgb(palette["text"])
+        muted_rgb = _hex_to_rgb(palette["muted"])
+        track_rgba = (15, 23, 42, 26)
+        panel_fill = (255, 255, 255, 168)
+        panel_border = (255, 255, 255, 225)
+        pill_fill = (255, 255, 255, 138)
+        pill_border = (15, 23, 42, 26)
     else:
         text_rgb = _hex_to_rgb(palette["text"])
         muted_rgb = _hex_to_rgb(palette["muted"])
-        track_rgb = _hex_to_rgb(palette["track"])
-        panel_rgba = (*_hex_to_rgb(palette["panel"]), 235)
+        track_rgba = (255, 255, 255, 28)
+        panel_fill = (255, 255, 255, 18)
+        panel_border = (255, 255, 255, 54)
+        pill_fill = (255, 255, 255, 22)
+        pill_border = (255, 255, 255, 42)
 
-    accent_rgb = _hex_to_rgb(palette["accent"])
-    bg_rgb = _hex_to_rgb(palette["bg"])
-
+    # Base backdrop with soft ambient glassmorphism orbs
     canvas = Image.new("RGBA", (CARD_WIDTH, height), (*bg_rgb, 255))
 
     if has_bg:
@@ -372,36 +441,78 @@ def _render_card_sync(
             with Image.open(io.BytesIO(prefs["bg_jpeg"])) as bg_img:
                 fitted_bg = ImageOps.fit(bg_img.convert("RGBA"), (CARD_WIDTH, height), method=Image.Resampling.LANCZOS)
                 canvas.paste(fitted_bg, (0, 0))
-            scrim = Image.new("RGBA", (CARD_WIDTH, height), (10, 12, 20, 130))
+            scrim = Image.new("RGBA", (CARD_WIDTH, height), (8, 12, 24, 96))
             canvas = Image.alpha_composite(canvas, scrim)
         except Exception:
             pass
+    else:
+        glow = Image.new("RGBA", (CARD_WIDTH, height), (0, 0, 0, 0))
+        gdraw = ImageDraw.Draw(glow)
+        orb_alpha = 72 if is_light else 96
+        gdraw.ellipse((-110, -120, 360, height + 40), fill=(*accent_rgb, orb_alpha))
+        gdraw.ellipse((CARD_WIDTH - 420, -90, CARD_WIDTH + 130, height + 80), fill=(*accent_alt_rgb, orb_alpha - 10))
+        gdraw.ellipse((CARD_WIDTH // 2 - 200, height - 120, CARD_WIDTH // 2 + 260, height + 180), fill=(*accent_rgb, 48))
+        glow = glow.filter(ImageFilter.GaussianBlur(radius=68))
+        canvas = Image.alpha_composite(canvas, glow)
 
-    # Inner frosted card panel
-    panel = Image.new("RGBA", (CARD_WIDTH, height), (0, 0, 0, 0))
-    pdraw = ImageDraw.Draw(panel)
-    pdraw.rounded_rectangle((18, 18, CARD_WIDTH - 18, height - 18), radius=20, fill=panel_rgba)
-    # Subtle top accent bar
-    pdraw.rounded_rectangle((18, 18, CARD_WIDTH - 18, 24), radius=4, fill=(*accent_rgb, 255))
-    canvas = Image.alpha_composite(canvas, panel)
+    # Glass panel geometry (generous outer margin so nothing clips)
+    px0, py0 = 22, 22
+    px1, py1 = CARD_WIDTH - 22, height - 22
+    panel_radius = 24
+
+    panel_mask = Image.new("L", (CARD_WIDTH, height), 0)
+    ImageDraw.Draw(panel_mask).rounded_rectangle((px0, py0, px1, py1), radius=panel_radius, fill=255)
+
+    # Frosted backdrop blur directly behind the glass panel
+    frosted = canvas.filter(ImageFilter.GaussianBlur(radius=22 if has_bg else 14))
+    canvas.paste(frosted, (0, 0), panel_mask)
+
+    # Translucent glass surface + subtle diagonal sheen + crisp edge border
+    glass_layer = Image.new("RGBA", (CARD_WIDTH, height), (0, 0, 0, 0))
+    gpdraw = ImageDraw.Draw(glass_layer)
+    gpdraw.rounded_rectangle((px0, py0, px1, py1), radius=panel_radius, fill=panel_fill)
+
+    sheen = Image.new("RGBA", (CARD_WIDTH, height), (0, 0, 0, 0))
+    sdraw = ImageDraw.Draw(sheen)
+    sdraw.polygon([(px0, py0), (px0 + 420, py0), (px0 + 180, py1), (px0, py1)], fill=(255, 255, 255, 20 if is_light else 14))
+    glass_layer.paste(sheen, (0, 0), panel_mask)
+
+    # Subtle top specular highlight & crisp 1px glass border
+    gpdraw.rounded_rectangle((px0, py0, px1, py1), radius=panel_radius, outline=panel_border, width=1)
+    canvas = Image.alpha_composite(canvas, glass_layer)
 
     draw = ImageDraw.Draw(canvas)
 
     # Fonts
     f_name = _load_font(30, bold=True)
-    f_tag = _load_font(17, bold=False)
-    f_rank = _load_font(26, bold=True)
-    f_label = _load_font(18, bold=True)
-    f_small = _load_font(16, bold=False)
-    f_pill = _load_font(15, bold=False)
+    f_tag = _load_font(16, bold=False)
+    f_badge = _load_font(18, bold=True)
+    f_label = _load_font(17, bold=True)
+    f_small = _load_font(15, bold=False)
+    f_pill = _load_font(14, bold=True)
 
-    # Circular avatar on the left
-    av_size = 148
-    av_x = 46
+    # Circular avatar with soft glow halo + frosted double ring
+    av_size = 152 if is_dual else 140
+    av_x = px0 + 34
     av_y = (height - av_size) // 2
 
-    # Accent ring behind avatar
-    draw.ellipse((av_x - 5, av_y - 5, av_x + av_size + 5, av_y + av_size + 5), fill=(*accent_rgb, 255))
+    av_halo = Image.new("RGBA", (CARD_WIDTH, height), (0, 0, 0, 0))
+    ImageDraw.Draw(av_halo).ellipse(
+        (av_x - 10, av_y - 10, av_x + av_size + 10, av_y + av_size + 10),
+        fill=(*accent_rgb, 110),
+    )
+    av_halo = av_halo.filter(ImageFilter.GaussianBlur(radius=14))
+    canvas = Image.alpha_composite(canvas, av_halo)
+    draw = ImageDraw.Draw(canvas)
+
+    draw.ellipse(
+        (av_x - 6, av_y - 6, av_x + av_size + 6, av_y + av_size + 6),
+        fill=(255, 255, 255, 85 if is_light else 48),
+    )
+    draw.ellipse(
+        (av_x - 3, av_y - 3, av_x + av_size + 3, av_y + av_size + 3),
+        fill=(*accent_rgb, 255),
+    )
 
     if avatar_bytes:
         try:
@@ -411,80 +522,125 @@ def _render_card_sync(
                 ImageDraw.Draw(mask).ellipse((0, 0, av_size, av_size), fill=255)
                 canvas.paste(av, (av_x, av_y), mask)
         except Exception:
-            draw.ellipse((av_x, av_y, av_x + av_size, av_y + av_size), fill=(*track_rgb, 255))
+            draw.ellipse((av_x, av_y, av_x + av_size, av_y + av_size), fill=(48, 56, 80, 255))
     else:
-        draw.ellipse((av_x, av_y, av_x + av_size, av_y + av_size), fill=(*track_rgb, 255))
+        draw.ellipse((av_x, av_y, av_x + av_size, av_y + av_size), fill=(48, 56, 80, 255))
 
-    # Content area coordinates
-    cx0 = av_x + av_size + 32
-    cx1 = CARD_WIDTH - 46
-    cw = cx1 - cx0
-
+    # Content area strictly bounded inside the glass panel
+    cx0 = av_x + av_size + 34
+    cx1 = px1 - 36
+    cw = max(160, cx1 - cx0)
     bar_style = prefs.get("bar_style", "rounded")
 
-    # Header: Display Name + @username + Primary Rank/Level
-    if view == "chat_voice":
-        name_clean = _truncate_text(draw, display_name, f_name, cw - 10)
-        draw.text((cx0, 38), name_clean, font=f_name, fill=text_rgb)
-        draw.text((cx0, 74), f"@{username}", font=f_tag, fill=muted_rgb)
+    if is_dual:
+        # Dual-track (Chat & Voice) layout safely spaced within 348px height (panel: 22..326)
+        name_clean = _truncate_text(draw, display_name, f_name, cw)
+        draw.text((cx0, py0 + 24), name_clean, font=f_name, fill=text_rgb)
+        tag_clean = _truncate_text(draw, f"@{username}", f_tag, cw)
+        draw.text((cx0, py0 + 62), tag_clean, font=f_tag, fill=muted_rgb)
 
+        # Chat track
         c = stats["chat"]
-        c_str = "MAX LEVEL" if c["at_max"] else f"{c['xp_into_level']:,} / {c['xp_for_next']:,} XP  ({c['pct']:.0f}%)"
-        draw.text((cx0, 112), f"CHAT  Lv.{c['level']}  (#{c['rank']})", font=f_label, fill=text_rgb)
-        draw.text((cx1 - int(draw.textlength(c_str, font=f_small)), 114), c_str, font=f_small, fill=muted_rgb)
-        _draw_progress_bar(canvas, (cx0, 140, cx1, 162), c["pct"], track_rgb, accent_rgb, bar_style)
+        c_left = f"CHAT  •  Lv.{c['level']}  (#{c['rank']})"
+        c_right = "MAX LEVEL" if c["at_max"] else f"{c['xp_into_level']:,} / {c['xp_for_next']:,} XP ({c['pct']:.0f}%)"
+        c_left, c_right = _fit_left_right_text(draw, c_left, c_right, f_label, f_small, cw)
+        draw.text((cx0, py0 + 102), c_left, font=f_label, fill=text_rgb)
+        draw.text((cx1 - int(draw.textlength(c_right, font=f_small)), py0 + 104), c_right, font=f_small, fill=muted_rgb)
+        _draw_progress_bar(canvas, (cx0, py0 + 129, cx1, py0 + 151), c["pct"], track_rgba, accent_rgb, bar_style, is_light=is_light)
 
+        # Voice track
         v = stats["voice"]
-        v_str = "MAX LEVEL" if v["at_max"] else f"{v['xp_into_level']:,} / {v['xp_for_next']:,} XP  ({v['pct']:.0f}%)"
-        draw.text((cx0, 182), f"VOICE  Lv.{v['level']}  (#{v['rank']})", font=f_label, fill=text_rgb)
-        draw.text((cx1 - int(draw.textlength(v_str, font=f_small)), 184), v_str, font=f_small, fill=muted_rgb)
-        _draw_progress_bar(canvas, (cx0, 210, cx1, 232), v["pct"], track_rgb, accent_rgb, bar_style)
+        v_left = f"VOICE  •  Lv.{v['level']}  (#{v['rank']})"
+        v_right = "MAX LEVEL" if v["at_max"] else f"{v['xp_into_level']:,} / {v['xp_for_next']:,} XP ({v['pct']:.0f}%)"
+        v_left, v_right = _fit_left_right_text(draw, v_left, v_right, f_label, f_small, cw)
+        draw.text((cx0, py0 + 169), v_left, font=f_label, fill=text_rgb)
+        draw.text((cx1 - int(draw.textlength(v_right, font=f_small)), py0 + 171), v_right, font=f_small, fill=muted_rgb)
+        _draw_progress_bar(canvas, (cx0, py0 + 196, cx1, py0 + 218), v["pct"], track_rgba, accent_alt_rgb, bar_style, is_light=is_light)
 
-        pills_y = 262
+        pills_y = py0 + 242
     else:
+        # Single-track layout safely spaced within 276px height (panel: 22..254)
         primary_key = "total" if view in ("all", "total") else view
         primary = stats[primary_key]
-        rank_text = f"#{primary['rank']}   LV.{primary['level']}"
-        rank_w = int(draw.textlength(rank_text, font=f_rank))
+        badge_text = f"#{primary['rank']}  •  LV.{primary['level']}"
+        bw = int(draw.textlength(badge_text, font=f_badge)) + 28
+        bh = 36
+        bx0 = cx1 - bw
+        by0 = py0 + 24
 
-        name_clean = _truncate_text(draw, display_name, f_name, max(120, cw - rank_w - 20))
-        draw.text((cx0, 38), name_clean, font=f_name, fill=text_rgb)
-        draw.text((cx0, 74), f"@{username}", font=f_tag, fill=muted_rgb)
-        draw.text((cx1 - rank_w, 42), rank_text, font=f_rank, fill=accent_rgb)
+        # Frosted badge pill for Rank & Level
+        badge_layer = Image.new("RGBA", (CARD_WIDTH, height), (0, 0, 0, 0))
+        bdraw = ImageDraw.Draw(badge_layer)
+        bdraw.rounded_rectangle(
+            (bx0, by0, cx1, by0 + bh),
+            radius=12,
+            fill=(*accent_rgb, 48 if not is_light else 36),
+            outline=(*accent_rgb, 175),
+            width=1,
+        )
+        canvas = Image.alpha_composite(canvas, badge_layer)
+        draw = ImageDraw.Draw(canvas)
+        draw.text((bx0 + 14, by0 + 7), badge_text, font=f_badge, fill=text_rgb if not is_light else accent_rgb)
 
-        # Single-track compact view
+        avail_name_w = max(110, cw - bw - 18)
+        name_clean = _truncate_text(draw, display_name, f_name, avail_name_w)
+        draw.text((cx0, py0 + 22), name_clean, font=f_name, fill=text_rgb)
+        tag_clean = _truncate_text(draw, f"@{username}", f_tag, avail_name_w)
+        draw.text((cx0, py0 + 60), tag_clean, font=f_tag, fill=muted_rgb)
+
         label_map = {"total": "OVERALL XP", "chat": "CHAT XP", "voice": "VOICE XP"}
-        p = stats[primary_key]
-        xp_str = f"Total: {p['xp']:,} XP (MAX)" if p["at_max"] else f"{p['xp_into_level']:,} / {p['xp_for_next']:,} XP  •  Total {p['xp']:,}"
-        draw.text((cx0, 118), label_map[primary_key], font=f_label, fill=text_rgb)
-        draw.text((cx1 - int(draw.textlength(xp_str, font=f_small)), 120), xp_str, font=f_small, fill=muted_rgb)
-        _draw_progress_bar(canvas, (cx0, 148, cx1, 174), p["pct"], track_rgb, accent_rgb, bar_style)
-        pills_y = 200
+        p_left = label_map.get(primary_key, "OVERALL XP")
+        p_right = (
+            f"Total: {primary['xp']:,} XP (MAX)"
+            if primary["at_max"]
+            else f"{primary['xp_into_level']:,} / {primary['xp_for_next']:,} XP  •  Total {primary['xp']:,}"
+        )
+        p_left, p_right = _fit_left_right_text(draw, p_left, p_right, f_label, f_small, cw)
+        draw.text((cx0, py0 + 104), p_left, font=f_label, fill=text_rgb)
+        draw.text((cx1 - int(draw.textlength(p_right, font=f_small)), py0 + 106), p_right, font=f_small, fill=muted_rgb)
+        _draw_progress_bar(canvas, (cx0, py0 + 132, cx1, py0 + 158), primary["pct"], track_rgba, accent_rgb, bar_style, is_light=is_light)
 
-    # Optional bottom stat pills
+        pills_y = py0 + 180
+
+    # Bottom frosted stat pills (strictly clipped to cx1 and inside panel bottom)
     pills = []
     if prefs.get("show_messages", True):
-        pills.append(f"Msgs: {stats['messages']:,}")
+        pills.append(f"Msgs  {stats['messages']:,}")
     if prefs.get("show_voice", True):
-        pills.append(f"VC: {stats['voice_time']}")
+        pills.append(f"VC  {stats['voice_time']}")
     if prefs.get("show_joined", True) and stats.get("joined"):
-        pills.append(f"Joined: {stats['joined']}")
+        pills.append(f"Joined  {stats['joined']}")
     if prefs.get("show_birthday", True) and stats.get("birthday"):
-        pills.append(f"Bday: {stats['birthday']}")
+        pills.append(f"Bday  {stats['birthday']}")
 
+    pill_h = 30
+    pill_layer = Image.new("RGBA", (CARD_WIDTH, height), (0, 0, 0, 0))
+    pldraw = ImageDraw.Draw(pill_layer)
     px = cx0
+    placed = []
     for pill_text in pills:
         tw = int(draw.textlength(pill_text, font=f_pill))
-        pw = tw + 22
+        pw = tw + 24
         if px + pw > cx1:
             break
-        draw.rounded_rectangle((px, pills_y, px + pw, pills_y + 30), radius=10, fill=(*track_rgb, 210))
-        draw.text((px + 11, pills_y + 6), pill_text, font=f_pill, fill=text_rgb)
+        pldraw.rounded_rectangle(
+            (px, pills_y, px + pw, pills_y + pill_h),
+            radius=10,
+            fill=pill_fill,
+            outline=pill_border,
+            width=1,
+        )
+        placed.append((px + 12, pills_y + 6, pill_text))
         px += pw + 10
+
+    canvas = Image.alpha_composite(canvas, pill_layer)
+    draw = ImageDraw.Draw(canvas)
+    for tx, ty, txt in placed:
+        draw.text((tx, ty), txt, font=f_pill, fill=text_rgb)
 
     # Clip outer rounded corners cleanly
     outer_mask = Image.new("L", (CARD_WIDTH, height), 0)
-    ImageDraw.Draw(outer_mask).rounded_rectangle((0, 0, CARD_WIDTH, height), radius=24, fill=255)
+    ImageDraw.Draw(outer_mask).rounded_rectangle((0, 0, CARD_WIDTH, height), radius=28, fill=255)
     final_img = Image.new("RGBA", (CARD_WIDTH, height), (0, 0, 0, 0))
     final_img.paste(canvas, (0, 0), outer_mask)
 
