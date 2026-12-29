@@ -1553,14 +1553,15 @@ async def update_event_multiplier(
 
 def _describe_curve(c: dict) -> str:
     t = c.get("type", "polynomial")
-    ml = c.get("max_level", 100)
+    ml = c.get("max_level")
+    cap_str = f", max {ml}" if ml else ", no cap"
     if t == "linear":
-        return f"Linear (`{c.get('base', 100):g} + {c.get('step', 50):g}·L`, max {ml})"
+        return f"Linear (`{c.get('base', 100):g} + {c.get('step', 50):g}·L`{cap_str})"
     if t == "exponential":
-        return f"Exponential (`{c.get('base', 100):g} × {c.get('rate', 1.25):g}^L`, max {ml})"
+        return f"Exponential (`{c.get('base', 100):g} × {c.get('rate', 1.25):g}^L`{cap_str})"
     if t == "custom":
-        return f"Custom (`{c.get('formula', '')}`, max {ml})"
-    return f"Polynomial (`{c.get('a', 5):g}L² + {c.get('b', 50):g}L + {c.get('c', 100):g}`, max {ml})"
+        return f"Custom (`{c.get('formula', '')}`{cap_str})"
+    return f"Polynomial (`{c.get('a', 5):g}L² + {c.get('b', 50):g}L + {c.get('c', 100):g}`{cap_str})"
 
 
 # ==============================================================================
