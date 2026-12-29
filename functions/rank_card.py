@@ -160,7 +160,7 @@ DEFAULT_CARD_PREFS = {
     "bg_dominant_color": None,
 }
 
-HEX_RE = re.compile(r"^#?([0-9a-fA-F]{6})$")
+HEX_RE = re.compile(r"^#?([0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
 
 
 # ==============================================================================
@@ -171,12 +171,24 @@ def _normalize_hex(val: str | None) -> str | None:
     if not val:
         return None
     m = HEX_RE.match(val.strip())
-    return f"#{m.group(1).lower()}" if m else None
+    if not m:
+        return None
+    digits = m.group(1).lower()
+    if len(digits) == 6:
+        digits += "ff"
+    return f"#{digits}"
 
 
 def _hex_to_rgb(hex_color: str) -> tuple[int, int, int]:
     h = hex_color.lstrip("#")
     return int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+
+
+def _hex_to_rgba(hex_color: str, default_alpha: int = 255) -> tuple[int, int, int, int]:
+    h = hex_color.lstrip("#")
+    r, g, b = int(h[0:2], 16), int(h[2:4], 16), int(h[4:6], 16)
+    a = int(h[6:8], 16) if len(h) >= 8 else default_alpha
+    return r, g, b, a
 
 
 def _is_light_color(hex_color: str) -> bool:
@@ -943,7 +955,7 @@ async def save_card_prefs(
         if val is not None:
             norm = _normalize_hex(val)
             if not norm:
-                return False, f"Invalid `{key}`. Use a 6-digit hex code like `{label}`."
+                return False, f"Invalid `{key}`. Use a 6- or 8-digit hex code like `{label}` or `{label}80`."
             prefs[key] = norm
 
     if theme is not None:
@@ -1164,8 +1176,12 @@ def _composite_vertical_gradient_inplace(
     top_rgb: tuple[int, int, int],
     bot_rgb: tuple[int, int, int],
     has_bg_image: bool,
+    alpha_scale: float = 1.0,
 ) -> None:
     """Composite vertical gradient in small horizontal strips to avoid a full-canvas allocation."""
+    scale = max(0.0, min(1.0, alpha_scale))
+    if scale <= 0.0:
+        return
     width, height = surface.size
     strip_h = 128
     for y0 in range(0, height, strip_h):
@@ -1181,7 +1197,8 @@ def _composite_vertical_gradient_inplace(
                 r = int(round(top_rgb[0] + (bot_rgb[0] - top_rgb[0]) * ct))
                 g = int(round(top_rgb[1] + (bot_rgb[1] - top_rgb[1]) * ct))
                 b = int(round(top_rgb[2] + (bot_rgb[2] - top_rgb[2]) * ct))
-                a = int(round(_interpolate_gradient_alpha(t) * 255)) if has_bg_image else 255
+                base_a = _interpolate_gradient_alpha(t) * 255 if has_bg_image else 255.0
+                a = int(round(base_a * scale))
                 px[0, dy] = (r, g, b, a)
             strip = grad_1d.resize((width, bh), Image.Resampling.NEAREST)
             surface.alpha_composite(strip, (0, y0))
@@ -1213,6 +1230,10 @@ def _apply_fine_grain_inplace(surface: Image.Image, opacity: float = 0.04) -> No
                 img.close()
 
 
+def _to_rgba(color: tuple[int, int, int] | tuple[int, int, int, int], default_alpha: int = 255) -> tuple[int, int, int, int]:
+    return color if len(color) == 4 else (color[0], color[1], color[2], default_alpha)
+
+
 def _draw_pill_bar(
     canvas: Image.Image,
     x0: int,
@@ -1221,12 +1242,13 @@ def _draw_pill_bar(
     y1: int,
     pct: float,
     track_rgba: tuple[int, int, int, int],
-    fill_rgb: tuple[int, int, int],
+    fill_rgb: tuple[int, int, int] | tuple[int, int, int, int],
 ) -> None:
     """Draw a flat, fully rounded pill-shaped progress bar with zero clutter."""
     w = max(1, x1 - x0)
     h = max(1, y1 - y0)
     rad = h // 2
+    fill_rgba = _to_rgba(fill_rgb, 255)
 
     track = Image.new("RGBA", (w, h), (0, 0, 0, 0))
     try:
@@ -1235,9 +1257,17 @@ def _draw_pill_bar(
 
         clamped = max(0.0, min(1.0, pct / 100.0))
         fill_w = int(round(w * clamped))
-        if fill_w > 0:
+        if fill_w > 0 and fill_rgba[3] > 0:
             fill_w = max(min(w, h), fill_w)
-            tdraw.rounded_rectangle((0, 0, fill_w, h), radius=rad, fill=(*fill_rgb, 255))
+            if fill_rgba[3] >= 255:
+                tdraw.rounded_rectangle((0, 0, fill_w, h), radius=rad, fill=fill_rgba)
+            else:
+                fill_layer = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+                try:
+                    ImageDraw.Draw(fill_layer).rounded_rectangle((0, 0, fill_w, h), radius=rad, fill=fill_rgba)
+                    track.alpha_composite(fill_layer)
+                finally:
+                    fill_layer.close()
 
         canvas.alpha_composite(track, (x0, y0))
     finally:
@@ -1258,12 +1288,12 @@ def _draw_stat_panel(
     row3_value: str,
     pct: float,
     icon_type: str,
-    accent_rgb: tuple[int, int, int],
+    accent_rgb: tuple[int, int, int] | tuple[int, int, int, int],
     border_rgb: tuple[int, int, int],
-    primary_rgb: tuple[int, int, int],
-    secondary_rgb: tuple[int, int, int],
+    primary_rgb: tuple[int, int, int] | tuple[int, int, int, int],
+    secondary_rgb: tuple[int, int, int] | tuple[int, int, int, int],
     is_light: bool,
-    bar_rgb: tuple[int, int, int] | None = None,
+    bar_rgb: tuple[int, int, int] | tuple[int, int, int, int] | None = None,
     numbers_rgb: tuple[int, int, int] | None = None,
 ) -> None:
     rad = PANEL_RADIUS * s
@@ -1276,6 +1306,7 @@ def _draw_stat_panel(
     pmask = Image.new("L", (pw, ph), 0)
     pgrad_1d = None
     pgrad = None
+    fg = None
     try:
         ImageDraw.Draw(pmask).rounded_rectangle((0, 0, pw - 1, ph - 1), radius=rad, fill=255)
 
@@ -1312,11 +1343,11 @@ def _draw_stat_panel(
         f_label = _load_font(26 * s, weight="semibold")
         f_val = _load_font(26 * s, weight="semibold")
 
-        numbers_rgba = (*(numbers_rgb if numbers_rgb is not None else primary_rgb), 255)
-        head_rgba = (*primary_rgb, 255)
-        label_rgba = (*secondary_rgb, 240)
-        icon_rgba = (*accent_rgb, 255)
-        fill_bar_rgb = bar_rgb if bar_rgb is not None else accent_rgb
+        numbers_rgba = _to_rgba(numbers_rgb if numbers_rgb is not None else primary_rgb, 255)
+        head_rgba = _to_rgba(primary_rgb, 255)
+        label_rgba = _to_rgba(secondary_rgb, 240)
+        icon_rgba = _to_rgba(accent_rgb, 255)
+        fill_bar_rgba = _to_rgba(bar_rgb if bar_rgb is not None else accent_rgb, 255)
 
         # Vertical row layout inside 305px panel
         r1_yc = int(round(56 * s))
@@ -1327,43 +1358,54 @@ def _draw_stat_panel(
         bar_y0 = int(round(236 * s))
         bar_y1 = bar_y0 + BAR_H * s
 
+        # Draw foreground icons, text, and separators on a separate RGBA layer so
+        # translucent custom colors alpha-composite cleanly over the panel background.
+        fg = Image.new("RGBA", (pw, ph), (0, 0, 0, 0))
+        fdraw = ImageDraw.Draw(fg)
+
         def _vy(yc: int, txt: str, font) -> int:
-            bb = pdraw.textbbox((0, 0), txt, font=font)
+            bb = fdraw.textbbox((0, 0), txt, font=font)
             return int(round(yc - (bb[3] - bb[1]) / 2 - bb[1]))
 
         # Row 1: Icon + Heading (left) | Level Number (right, always white)
         icon_size = 34 * s
-        if icon_type == "chat":
-            _draw_chat_icon(pdraw, ix0, r1_yc - icon_size // 2, icon_size, icon_rgba)
-        else:
-            _draw_mic_icon(pdraw, ix0, r1_yc - icon_size // 2, icon_size, icon_rgba)
+        if icon_rgba[3] > 0:
+            if icon_type == "chat":
+                _draw_chat_icon(fdraw, ix0, r1_yc - icon_size // 2, icon_size, icon_rgba)
+            else:
+                _draw_mic_icon(fdraw, ix0, r1_yc - icon_size // 2, icon_size, icon_rgba)
 
-        pdraw.text((ix0 + icon_size + 14 * s, _vy(r1_yc, title, f_head)), title, font=f_head, fill=head_rgba)
+        if head_rgba[3] > 0:
+            fdraw.text((ix0 + icon_size + 14 * s, _vy(r1_yc, title, f_head)), title, font=f_head, fill=head_rgba)
         lvl_str = f"{level:,}"
-        lw = int(round(pdraw.textlength(lvl_str, font=f_lvl)))
-        pdraw.text((ix1 - lw, _vy(r1_yc, lvl_str, f_lvl)), lvl_str, font=f_lvl, fill=numbers_rgba)
+        lw = int(round(fdraw.textlength(lvl_str, font=f_lvl)))
+        fdraw.text((ix1 - lw, _vy(r1_yc, lvl_str, f_lvl)), lvl_str, font=f_lvl, fill=numbers_rgba)
 
-        pdraw.line([(ix0, sep1_y), (ix1, sep1_y)], fill=sep_rgba, width=sep_w)
+        fdraw.line([(ix0, sep1_y), (ix1, sep1_y)], fill=sep_rgba, width=sep_w)
 
         # Row 2: Messages Sent / Time Spent in Voice (value always white)
-        pdraw.text((ix0, _vy(r2_yc, row2_label, f_label)), row2_label, font=f_label, fill=label_rgba)
-        r2w = int(round(pdraw.textlength(row2_value, font=f_val)))
-        pdraw.text((ix1 - r2w, _vy(r2_yc, row2_value, f_val)), row2_value, font=f_val, fill=numbers_rgba)
+        if label_rgba[3] > 0:
+            fdraw.text((ix0, _vy(r2_yc, row2_label, f_label)), row2_label, font=f_label, fill=label_rgba)
+        r2w = int(round(fdraw.textlength(row2_value, font=f_val)))
+        fdraw.text((ix1 - r2w, _vy(r2_yc, row2_value, f_val)), row2_value, font=f_val, fill=numbers_rgba)
 
-        pdraw.line([(ix0, sep2_y), (ix1, sep2_y)], fill=sep_rgba, width=sep_w)
+        fdraw.line([(ix0, sep2_y), (ix1, sep2_y)], fill=sep_rgba, width=sep_w)
 
         # Row 3: Experience (value always white)
         exp_lbl = "Experience"
-        pdraw.text((ix0, _vy(r3_yc, exp_lbl, f_label)), exp_lbl, font=f_label, fill=label_rgba)
-        r3w = int(round(pdraw.textlength(row3_value, font=f_val)))
-        pdraw.text((ix1 - r3w, _vy(r3_yc, row3_value, f_val)), row3_value, font=f_val, fill=numbers_rgba)
+        if label_rgba[3] > 0:
+            fdraw.text((ix0, _vy(r3_yc, exp_lbl, f_label)), exp_lbl, font=f_label, fill=label_rgba)
+        r3w = int(round(fdraw.textlength(row3_value, font=f_val)))
+        fdraw.text((ix1 - r3w, _vy(r3_yc, row3_value, f_val)), row3_value, font=f_val, fill=numbers_rgba)
+
+        panel.alpha_composite(fg)
 
         # Row 4: Flat pill progress bar (no % text)
-        _draw_pill_bar(panel, ix0, bar_y0, ix1, bar_y1, pct, track_rgba, fill_bar_rgb)
+        _draw_pill_bar(panel, ix0, bar_y0, ix1, bar_y1, pct, track_rgba, fill_bar_rgba)
 
         canvas.alpha_composite(panel, (x0, y0))
     finally:
-        for img in (pgrad, pgrad_1d, pmask, panel):
+        for img in (fg, pgrad, pgrad_1d, pmask, panel):
             if img is not None:
                 img.close()
 
@@ -1398,6 +1440,7 @@ def _render_card_sync(
     is_light = False if has_bg else bool(palette.get("light", False))
 
     bg_top_rgb = _hex_to_rgb(palette["bg"])
+    bg_alpha = _hex_to_rgba(palette["bg"])[3] if (prefs.get("theme") == "custom" and prefs.get("bg_color")) else 255
     bg_bot_rgb = _hex_to_rgb(palette["bottom_bg"])
     prim_rgb = (255, 255, 255) if has_bg else _hex_to_rgb(palette["primary_text"])
     sec_rgb = _hex_to_rgb(palette["secondary_text"])
@@ -1411,7 +1454,7 @@ def _render_card_sync(
         bx0, by0 = BODY_X0 * s, BODY_Y0 * s
         bw, bh = BODY_W * s, BODY_H * s
 
-        card_surface = Image.new("RGBA", (bw, bh), (*bg_top_rgb, 255))
+        card_surface = Image.new("RGBA", (bw, bh), (0, 0, 0, 0) if bg_alpha < 255 else (*bg_top_rgb, 255))
         body_mask = None
         mask_crop = None
         try:
@@ -1433,7 +1476,13 @@ def _render_card_sync(
                 finally:
                     bg_buf.close()
 
-            _composite_vertical_gradient_inplace(card_surface, bg_top_rgb, bg_bot_rgb, has_bg_image=has_bg)
+            _composite_vertical_gradient_inplace(
+                card_surface,
+                bg_top_rgb,
+                bg_bot_rgb,
+                has_bg_image=has_bg,
+                alpha_scale=bg_alpha / 255.0,
+            )
 
             # Subtle localized darkening behind profile text (blurred at 1/4 scale to save ~39 MB RAM)
             if has_bg:
@@ -1457,13 +1506,25 @@ def _render_card_sync(
                         blurred_small.close()
                     scrim_small.close()
 
-            # Fine-grained matte noise texture ONLY on the card surface (tiled 256x256 in-place)
-            _apply_fine_grain_inplace(card_surface, opacity=0.04)
+            # Fine-grained matte noise texture ONLY on the card surface (tiled 512x512 in-place)
+            grain_opacity = 0.04 if has_bg else 0.04 * (bg_alpha / 255.0)
+            if grain_opacity > 0.0:
+                _apply_fine_grain_inplace(card_surface, opacity=grain_opacity)
 
             # 2. Composite card surface directly using cropped body mask (avoids 25 MB full_surface copy)
             body_mask = _build_card_body_mask(cw, ch, s)
             mask_crop = body_mask.crop((bx0, by0, bx0 + bw, by0 + bh))
-            canvas.paste(card_surface, (bx0, by0), mask_crop)
+            if has_bg or bg_alpha >= 255:
+                canvas.paste(card_surface, (bx0, by0), mask_crop)
+            else:
+                surf_alpha = card_surface.getchannel("A")
+                clipped_alpha = ImageChops.multiply(surf_alpha, mask_crop)
+                try:
+                    card_surface.putalpha(clipped_alpha)
+                    canvas.alpha_composite(card_surface, (bx0, by0))
+                finally:
+                    clipped_alpha.close()
+                    surf_alpha.close()
         finally:
             if mask_crop is not None:
                 mask_crop.close()
@@ -1566,12 +1627,18 @@ def _render_card_sync(
         # Only Custom Colors theme uses white-default icon/text/XP bar overrides & locked white numbers;
         # all predefined/auto themes keep their exact original color scheme.
         if prefs.get("theme") == "custom":
-            custom_icon_rgb = _hex_to_rgb(_normalize_hex(prefs.get("panel_icon_color")) or "#ffffff")
-            custom_text_rgb = _hex_to_rgb(_normalize_hex(prefs.get("panel_text_color")) or "#ffffff")
-            custom_bar_rgb = _hex_to_rgb(_normalize_hex(prefs.get("panel_bar_color")) or "#ffffff")
-            chat_icon_rgb = voice_icon_rgb = custom_icon_rgb
-            chat_bar_rgb = voice_bar_rgb = custom_bar_rgb
-            panel_head_rgb = panel_label_rgb = custom_text_rgb
+            custom_icon_rgba = _hex_to_rgba(_normalize_hex(prefs.get("panel_icon_color")) or "#ffffffff")
+            custom_text_rgba = _hex_to_rgba(_normalize_hex(prefs.get("panel_text_color")) or "#ffffffff")
+            custom_bar_rgba = _hex_to_rgba(_normalize_hex(prefs.get("panel_bar_color")) or "#ffffffff")
+            chat_icon_rgb = voice_icon_rgb = custom_icon_rgba
+            chat_bar_rgb = voice_bar_rgb = custom_bar_rgba
+            panel_head_rgb = custom_text_rgba
+            panel_label_rgb = (
+                custom_text_rgba[0],
+                custom_text_rgba[1],
+                custom_text_rgba[2],
+                int(round(custom_text_rgba[3] * 240 / 255)),
+            )
             panel_numbers_rgb = (255, 255, 255)
         else:
             chat_icon_rgb = chat_bar_rgb = chat_rgb
@@ -1953,45 +2020,45 @@ _STAT_PILL_OPTIONS = [
 
 class RankCardColorsModal(discord.ui.Modal, title="Custom Rank Card Colors"):
     bg_input = discord.ui.TextInput(
-        label="Primary Card Color (6-digit hex)",
-        placeholder="#351747",
+        label="Accent Color (#RRGGBB or #RRGGBBAA)",
+        placeholder="#351747 or #351747cc",
         required=False,
-        max_length=7,
+        max_length=9,
     )
     icon_input = discord.ui.TextInput(
-        label="Icon Color (6-digit hex, default #ffffff)",
-        placeholder="#ffffff",
+        label="Icon Color (#RRGGBB or #RRGGBBAA)",
+        placeholder="#ffffffff",
         required=False,
-        max_length=7,
+        max_length=9,
     )
     text_input = discord.ui.TextInput(
-        label="Text Color (6-digit hex, default #ffffff)",
-        placeholder="#ffffff",
+        label="Text Color (#RRGGBB or #RRGGBBAA)",
+        placeholder="#ffffffff",
         required=False,
-        max_length=7,
+        max_length=9,
     )
     bar_input = discord.ui.TextInput(
-        label="XP Bar Color (6-digit hex, default #ffffff)",
-        placeholder="#ffffff",
+        label="XP Bar Color (#RRGGBB or #RRGGBBAA)",
+        placeholder="#ffffffff",
         required=False,
-        max_length=7,
+        max_length=9,
     )
 
     def __init__(self, parent_view: "RankCardSetView"):
         super().__init__()
         self.parent_view = parent_view
         if parent_view.draft.get("bg_color"):
-            self.bg_input.default = parent_view.draft["bg_color"]
+            self.bg_input.default = _normalize_hex(parent_view.draft["bg_color"]) or parent_view.draft["bg_color"]
         if parent_view.draft.get("panel_icon_color"):
-            self.icon_input.default = parent_view.draft["panel_icon_color"]
+            self.icon_input.default = _normalize_hex(parent_view.draft["panel_icon_color"]) or parent_view.draft["panel_icon_color"]
         if parent_view.draft.get("panel_text_color"):
-            self.text_input.default = parent_view.draft["panel_text_color"]
+            self.text_input.default = _normalize_hex(parent_view.draft["panel_text_color"]) or parent_view.draft["panel_text_color"]
         if parent_view.draft.get("panel_bar_color"):
-            self.bar_input.default = parent_view.draft["panel_bar_color"]
+            self.bar_input.default = _normalize_hex(parent_view.draft["panel_bar_color"]) or parent_view.draft["panel_bar_color"]
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         fields = (
-            ("bg_color", self.bg_input.value.strip(), "primary card color", "#351747"),
+            ("bg_color", self.bg_input.value.strip(), "accent color", "#351747"),
             ("panel_icon_color", self.icon_input.value.strip(), "icon color", "#ffffff"),
             ("panel_text_color", self.text_input.value.strip(), "text color", "#ffffff"),
             ("panel_bar_color", self.bar_input.value.strip(), "XP bar color", "#ffffff"),
@@ -2001,7 +2068,10 @@ class RankCardColorsModal(discord.ui.Modal, title="Custom Rank Card Colors"):
                 norm = _normalize_hex(raw)
                 if not norm:
                     await interaction.response.send_message(
-                        view=v2_card(f"❌ Invalid {label}. Use a 6-digit hex code like `{example}`.", accent=discord.Color.red()),
+                        view=v2_card(
+                            f"❌ Invalid {label}. Use a 6- or 8-digit hex code like `{example}` or `{example}80`.",
+                            accent=discord.Color.red(),
+                        ),
                         ephemeral=True,
                     )
                     return
@@ -2025,10 +2095,10 @@ class RankCardSetView(OwnedLayoutView):
     def _render(self) -> None:
         self.clear_items()
         theme = self.draft.get("theme", "auto")
-        bg = self.draft.get("bg_color") or "Theme Default"
-        icon_c = self.draft.get("panel_icon_color") or "#ffffff"
-        text_c = self.draft.get("panel_text_color") or "#ffffff"
-        bar_c = self.draft.get("panel_bar_color") or "#ffffff"
+        bg = _normalize_hex(self.draft.get("bg_color")) or "Theme Default"
+        icon_c = _normalize_hex(self.draft.get("panel_icon_color")) or "#ffffffff"
+        text_c = _normalize_hex(self.draft.get("panel_text_color")) or "#ffffffff"
+        bar_c = _normalize_hex(self.draft.get("panel_bar_color")) or "#ffffffff"
         show_bday = bool(self.draft.get("show_birthday", True))
         show_deco = bool(self.draft.get("show_avatar_decoration", True))
 
@@ -2039,7 +2109,7 @@ class RankCardSetView(OwnedLayoutView):
         ]
         if theme == "custom":
             summary_lines.append(
-                f"**Custom Colors:** Primary `{bg}` • Icon `{icon_c}` • Text `{text_c}` • XP Bar `{bar_c}`"
+                f"**Custom Colors:** Accent `{bg}` • Icon `{icon_c}` • Text `{text_c}` • XP Bar `{bar_c}`"
             )
         summary_lines.append("-# Use `/rankcard bg` to upload or remove a custom background image.")
 
