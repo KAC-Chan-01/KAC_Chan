@@ -145,6 +145,9 @@ DEFAULT_CARD_PREFS = {
     "theme": "auto",
     "accent_color": None,
     "bg_color": None,
+    "panel_icon_color": None,
+    "panel_text_color": None,
+    "panel_bar_color": None,
     "bar_style": "rounded",
     "show_messages": True,
     "show_voice": True,
@@ -914,6 +917,9 @@ async def save_card_prefs(
     theme: str | None = None,
     accent_color: str | None = None,
     bg_color: str | None = None,
+    panel_icon_color: str | None = None,
+    panel_text_color: str | None = None,
+    panel_bar_color: str | None = None,
     bar_style: str | None = None,
     show_messages: bool | None = None,
     show_voice: bool | None = None,
@@ -927,24 +933,32 @@ async def save_card_prefs(
 
     prefs = await get_card_prefs(user_id)
 
-    if accent_color is not None:
-        norm = _normalize_hex(accent_color)
-        if not norm:
-            return False, "Invalid `accent_color`. Use a 6-digit hex code like `#bf8af5`."
-        prefs["accent_color"] = norm
-
-    if bg_color is not None:
-        norm = _normalize_hex(bg_color)
-        if not norm:
-            return False, "Invalid `bg_color`. Use a 6-digit hex code like `#351747`."
-        prefs["bg_color"] = norm
+    for key, val, label in (
+        ("accent_color", accent_color, "#bf8af5"),
+        ("bg_color", bg_color, "#351747"),
+        ("panel_icon_color", panel_icon_color, "#ffffff"),
+        ("panel_text_color", panel_text_color, "#ffffff"),
+        ("panel_bar_color", panel_bar_color, "#ffffff"),
+    ):
+        if val is not None:
+            norm = _normalize_hex(val)
+            if not norm:
+                return False, f"Invalid `{key}`. Use a 6-digit hex code like `{label}`."
+            prefs[key] = norm
 
     if theme is not None:
         prefs["theme"] = theme
-        if theme != "custom" and accent_color is None:
-            prefs["accent_color"] = None
-        if theme != "custom" and bg_color is None:
-            prefs["bg_color"] = None
+        if theme != "custom":
+            if accent_color is None:
+                prefs["accent_color"] = None
+            if bg_color is None:
+                prefs["bg_color"] = None
+            if panel_icon_color is None:
+                prefs["panel_icon_color"] = None
+            if panel_text_color is None:
+                prefs["panel_text_color"] = None
+            if panel_bar_color is None:
+                prefs["panel_bar_color"] = None
 
     if bar_style is not None:
         prefs["bar_style"] = bar_style
@@ -1249,6 +1263,8 @@ def _draw_stat_panel(
     primary_rgb: tuple[int, int, int],
     secondary_rgb: tuple[int, int, int],
     is_light: bool,
+    bar_rgb: tuple[int, int, int] | None = None,
+    numbers_rgb: tuple[int, int, int] | None = None,
 ) -> None:
     rad = PANEL_RADIUS * s
     pad_x = PANEL_PAD_X * s
@@ -1296,9 +1312,11 @@ def _draw_stat_panel(
         f_label = _load_font(26 * s, weight="semibold")
         f_val = _load_font(26 * s, weight="semibold")
 
-        prim_rgba = (*primary_rgb, 255)
-        sec_rgba = (*secondary_rgb, 240)
+        numbers_rgba = (*(numbers_rgb if numbers_rgb is not None else primary_rgb), 255)
+        head_rgba = (*primary_rgb, 255)
+        label_rgba = (*secondary_rgb, 240)
         icon_rgba = (*accent_rgb, 255)
+        fill_bar_rgb = bar_rgb if bar_rgb is not None else accent_rgb
 
         # Vertical row layout inside 305px panel
         r1_yc = int(round(56 * s))
@@ -1313,35 +1331,35 @@ def _draw_stat_panel(
             bb = pdraw.textbbox((0, 0), txt, font=font)
             return int(round(yc - (bb[3] - bb[1]) / 2 - bb[1]))
 
-        # Row 1: Icon + Heading (left) | Level Number (right)
+        # Row 1: Icon + Heading (left) | Level Number (right, always white)
         icon_size = 34 * s
         if icon_type == "chat":
             _draw_chat_icon(pdraw, ix0, r1_yc - icon_size // 2, icon_size, icon_rgba)
         else:
             _draw_mic_icon(pdraw, ix0, r1_yc - icon_size // 2, icon_size, icon_rgba)
 
-        pdraw.text((ix0 + icon_size + 14 * s, _vy(r1_yc, title, f_head)), title, font=f_head, fill=prim_rgba)
+        pdraw.text((ix0 + icon_size + 14 * s, _vy(r1_yc, title, f_head)), title, font=f_head, fill=head_rgba)
         lvl_str = f"{level:,}"
         lw = int(round(pdraw.textlength(lvl_str, font=f_lvl)))
-        pdraw.text((ix1 - lw, _vy(r1_yc, lvl_str, f_lvl)), lvl_str, font=f_lvl, fill=prim_rgba)
+        pdraw.text((ix1 - lw, _vy(r1_yc, lvl_str, f_lvl)), lvl_str, font=f_lvl, fill=numbers_rgba)
 
         pdraw.line([(ix0, sep1_y), (ix1, sep1_y)], fill=sep_rgba, width=sep_w)
 
-        # Row 2: Messages Sent / Time Spent in Voice
-        pdraw.text((ix0, _vy(r2_yc, row2_label, f_label)), row2_label, font=f_label, fill=sec_rgba)
+        # Row 2: Messages Sent / Time Spent in Voice (value always white)
+        pdraw.text((ix0, _vy(r2_yc, row2_label, f_label)), row2_label, font=f_label, fill=label_rgba)
         r2w = int(round(pdraw.textlength(row2_value, font=f_val)))
-        pdraw.text((ix1 - r2w, _vy(r2_yc, row2_value, f_val)), row2_value, font=f_val, fill=prim_rgba)
+        pdraw.text((ix1 - r2w, _vy(r2_yc, row2_value, f_val)), row2_value, font=f_val, fill=numbers_rgba)
 
         pdraw.line([(ix0, sep2_y), (ix1, sep2_y)], fill=sep_rgba, width=sep_w)
 
-        # Row 3: Experience
+        # Row 3: Experience (value always white)
         exp_lbl = "Experience"
-        pdraw.text((ix0, _vy(r3_yc, exp_lbl, f_label)), exp_lbl, font=f_label, fill=sec_rgba)
+        pdraw.text((ix0, _vy(r3_yc, exp_lbl, f_label)), exp_lbl, font=f_label, fill=label_rgba)
         r3w = int(round(pdraw.textlength(row3_value, font=f_val)))
-        pdraw.text((ix1 - r3w, _vy(r3_yc, row3_value, f_val)), row3_value, font=f_val, fill=prim_rgba)
+        pdraw.text((ix1 - r3w, _vy(r3_yc, row3_value, f_val)), row3_value, font=f_val, fill=numbers_rgba)
 
         # Row 4: Flat pill progress bar (no % text)
-        _draw_pill_bar(panel, ix0, bar_y0, ix1, bar_y1, pct, track_rgba, accent_rgb)
+        _draw_pill_bar(panel, ix0, bar_y0, ix1, bar_y1, pct, track_rgba, fill_bar_rgb)
 
         canvas.alpha_composite(panel, (x0, y0))
     finally:
@@ -1545,6 +1563,23 @@ def _render_card_sync(
             draw.text((rx + icon_s + gap, ty), bday_text, font=bday_font, fill=(*sec_rgb, 255))
 
         # 5. Statistics Panels (Side-by-side Chat & Voice by default; centered single panel if filtered/overall)
+        # Only Custom Colors theme uses white-default icon/text/XP bar overrides & locked white numbers;
+        # all predefined/auto themes keep their exact original color scheme.
+        if prefs.get("theme") == "custom":
+            custom_icon_rgb = _hex_to_rgb(_normalize_hex(prefs.get("panel_icon_color")) or "#ffffff")
+            custom_text_rgb = _hex_to_rgb(_normalize_hex(prefs.get("panel_text_color")) or "#ffffff")
+            custom_bar_rgb = _hex_to_rgb(_normalize_hex(prefs.get("panel_bar_color")) or "#ffffff")
+            chat_icon_rgb = voice_icon_rgb = custom_icon_rgb
+            chat_bar_rgb = voice_bar_rgb = custom_bar_rgb
+            panel_head_rgb = panel_label_rgb = custom_text_rgb
+            panel_numbers_rgb = (255, 255, 255)
+        else:
+            chat_icon_rgb = chat_bar_rgb = chat_rgb
+            voice_icon_rgb = voice_bar_rgb = voice_rgb
+            panel_head_rgb = prim_rgb
+            panel_label_rgb = sec_rgb
+            panel_numbers_rgb = prim_rgb
+
         c = stats["chat"]
         v = stats["voice"]
         t = stats["total"]
@@ -1563,11 +1598,13 @@ def _render_card_sync(
                 row3_value=t_xp_str,
                 pct=t["pct"],
                 icon_type="chat",
-                accent_rgb=chat_rgb,
+                accent_rgb=chat_icon_rgb,
                 border_rgb=border_rgb,
-                primary_rgb=prim_rgb,
-                secondary_rgb=sec_rgb,
+                primary_rgb=panel_head_rgb,
+                secondary_rgb=panel_label_rgb,
                 is_light=is_light,
+                bar_rgb=chat_bar_rgb,
+                numbers_rgb=panel_numbers_rgb,
             )
         elif view == "chat":
             single_w = (PANEL_W * 2 + PANEL_GAP) * s
@@ -1580,11 +1617,13 @@ def _render_card_sync(
                 row3_value=c_xp_str,
                 pct=c["pct"],
                 icon_type="chat",
-                accent_rgb=chat_rgb,
+                accent_rgb=chat_icon_rgb,
                 border_rgb=border_rgb,
-                primary_rgb=prim_rgb,
-                secondary_rgb=sec_rgb,
+                primary_rgb=panel_head_rgb,
+                secondary_rgb=panel_label_rgb,
                 is_light=is_light,
+                bar_rgb=chat_bar_rgb,
+                numbers_rgb=panel_numbers_rgb,
             )
         elif view == "voice":
             single_w = (PANEL_W * 2 + PANEL_GAP) * s
@@ -1597,11 +1636,13 @@ def _render_card_sync(
                 row3_value=v_xp_str,
                 pct=v["pct"],
                 icon_type="voice",
-                accent_rgb=voice_rgb,
+                accent_rgb=voice_icon_rgb,
                 border_rgb=border_rgb,
-                primary_rgb=prim_rgb,
-                secondary_rgb=sec_rgb,
+                primary_rgb=panel_head_rgb,
+                secondary_rgb=panel_label_rgb,
                 is_light=is_light,
+                bar_rgb=voice_bar_rgb,
+                numbers_rgb=panel_numbers_rgb,
             )
         else:
             _draw_stat_panel(
@@ -1613,11 +1654,13 @@ def _render_card_sync(
                 row3_value=c_xp_str,
                 pct=c["pct"],
                 icon_type="chat",
-                accent_rgb=chat_rgb,
+                accent_rgb=chat_icon_rgb,
                 border_rgb=border_rgb,
-                primary_rgb=prim_rgb,
-                secondary_rgb=sec_rgb,
+                primary_rgb=panel_head_rgb,
+                secondary_rgb=panel_label_rgb,
                 is_light=is_light,
+                bar_rgb=chat_bar_rgb,
+                numbers_rgb=panel_numbers_rgb,
             )
             _draw_stat_panel(
                 canvas, DUAL_RIGHT_X0 * s, PANEL_Y0 * s, PANEL_W * s, PANEL_H * s, s,
@@ -1628,11 +1671,13 @@ def _render_card_sync(
                 row3_value=v_xp_str,
                 pct=v["pct"],
                 icon_type="voice",
-                accent_rgb=voice_rgb,
+                accent_rgb=voice_icon_rgb,
                 border_rgb=border_rgb,
-                primary_rgb=prim_rgb,
-                secondary_rgb=sec_rgb,
+                primary_rgb=panel_head_rgb,
+                secondary_rgb=panel_label_rgb,
                 is_light=is_light,
+                bar_rgb=voice_bar_rgb,
+                numbers_rgb=panel_numbers_rgb,
             )
 
         # 6. Downsample 2x -> 1400x1120 crisp transparent PNG
@@ -1913,9 +1958,21 @@ class RankCardColorsModal(discord.ui.Modal, title="Custom Rank Card Colors"):
         required=False,
         max_length=7,
     )
-    accent_input = discord.ui.TextInput(
-        label="Chat Accent Color (6-digit hex, optional)",
-        placeholder="#bf8af5",
+    icon_input = discord.ui.TextInput(
+        label="Icon Color (6-digit hex, default #ffffff)",
+        placeholder="#ffffff",
+        required=False,
+        max_length=7,
+    )
+    text_input = discord.ui.TextInput(
+        label="Text Color (6-digit hex, default #ffffff)",
+        placeholder="#ffffff",
+        required=False,
+        max_length=7,
+    )
+    bar_input = discord.ui.TextInput(
+        label="XP Bar Color (6-digit hex, default #ffffff)",
+        placeholder="#ffffff",
         required=False,
         max_length=7,
     )
@@ -1925,36 +1982,32 @@ class RankCardColorsModal(discord.ui.Modal, title="Custom Rank Card Colors"):
         self.parent_view = parent_view
         if parent_view.draft.get("bg_color"):
             self.bg_input.default = parent_view.draft["bg_color"]
-        if parent_view.draft.get("accent_color"):
-            self.accent_input.default = parent_view.draft["accent_color"]
+        if parent_view.draft.get("panel_icon_color"):
+            self.icon_input.default = parent_view.draft["panel_icon_color"]
+        if parent_view.draft.get("panel_text_color"):
+            self.text_input.default = parent_view.draft["panel_text_color"]
+        if parent_view.draft.get("panel_bar_color"):
+            self.bar_input.default = parent_view.draft["panel_bar_color"]
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
-        raw_bg = self.bg_input.value.strip()
-        raw_accent = self.accent_input.value.strip()
-
-        if raw_bg:
-            norm_bg = _normalize_hex(raw_bg)
-            if not norm_bg:
-                await interaction.response.send_message(
-                    view=v2_card("❌ Invalid primary card color. Use a 6-digit hex code like `#351747`.", accent=discord.Color.red()),
-                    ephemeral=True,
-                )
-                return
-            self.parent_view.draft["bg_color"] = norm_bg
-        else:
-            self.parent_view.draft["bg_color"] = None
-
-        if raw_accent:
-            norm_accent = _normalize_hex(raw_accent)
-            if not norm_accent:
-                await interaction.response.send_message(
-                    view=v2_card("❌ Invalid accent color. Use a 6-digit hex code like `#bf8af5`.", accent=discord.Color.red()),
-                    ephemeral=True,
-                )
-                return
-            self.parent_view.draft["accent_color"] = norm_accent
-        else:
-            self.parent_view.draft["accent_color"] = None
+        fields = (
+            ("bg_color", self.bg_input.value.strip(), "primary card color", "#351747"),
+            ("panel_icon_color", self.icon_input.value.strip(), "icon color", "#ffffff"),
+            ("panel_text_color", self.text_input.value.strip(), "text color", "#ffffff"),
+            ("panel_bar_color", self.bar_input.value.strip(), "XP bar color", "#ffffff"),
+        )
+        for key, raw, label, example in fields:
+            if raw:
+                norm = _normalize_hex(raw)
+                if not norm:
+                    await interaction.response.send_message(
+                        view=v2_card(f"❌ Invalid {label}. Use a 6-digit hex code like `{example}`.", accent=discord.Color.red()),
+                        ephemeral=True,
+                    )
+                    return
+                self.parent_view.draft[key] = norm
+            else:
+                self.parent_view.draft[key] = None
 
         self.parent_view.draft["theme"] = "custom"
         self.parent_view._render()
@@ -1972,8 +2025,10 @@ class RankCardSetView(OwnedLayoutView):
     def _render(self) -> None:
         self.clear_items()
         theme = self.draft.get("theme", "auto")
-        accent = self.draft.get("accent_color") or "Theme Default"
         bg = self.draft.get("bg_color") or "Theme Default"
+        icon_c = self.draft.get("panel_icon_color") or "#ffffff"
+        text_c = self.draft.get("panel_text_color") or "#ffffff"
+        bar_c = self.draft.get("panel_bar_color") or "#ffffff"
         show_bday = bool(self.draft.get("show_birthday", True))
         show_deco = bool(self.draft.get("show_avatar_decoration", True))
 
@@ -1983,7 +2038,9 @@ class RankCardSetView(OwnedLayoutView):
             f"**Avatar Decoration:** **{'Visible' if show_deco else 'Hidden'}**",
         ]
         if theme == "custom":
-            summary_lines.append(f"**Custom Colors:** Primary `{bg}` • Accent `{accent}`")
+            summary_lines.append(
+                f"**Custom Colors:** Primary `{bg}` • Icon `{icon_c}` • Text `{text_c}` • XP Bar `{bar_c}`"
+            )
         summary_lines.append("-# Use `/rankcard bg` to upload or remove a custom background image.")
 
         container = discord.ui.Container(accent_color=ACCENT_PRIMARY)
@@ -2013,6 +2070,9 @@ class RankCardSetView(OwnedLayoutView):
             if chosen != "custom":
                 self.draft["accent_color"] = None
                 self.draft["bg_color"] = None
+                self.draft["panel_icon_color"] = None
+                self.draft["panel_text_color"] = None
+                self.draft["panel_bar_color"] = None
             self._render()
             await interaction.response.edit_message(view=self)
 
@@ -2092,6 +2152,9 @@ class RankCardSetView(OwnedLayoutView):
                     theme=self.draft.get("theme"),
                     accent_color=self.draft.get("accent_color"),
                     bg_color=self.draft.get("bg_color"),
+                    panel_icon_color=self.draft.get("panel_icon_color"),
+                    panel_text_color=self.draft.get("panel_text_color"),
+                    panel_bar_color=self.draft.get("panel_bar_color"),
                     show_birthday=self.draft.get("show_birthday"),
                     show_avatar_decoration=self.draft.get("show_avatar_decoration"),
                 )
