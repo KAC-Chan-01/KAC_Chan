@@ -67,7 +67,7 @@ BAR_H = 30
 DUAL_LEFT_X0 = (CARD_WIDTH - (PANEL_W * 2 + PANEL_GAP)) // 2  # 77
 DUAL_RIGHT_X0 = DUAL_LEFT_X0 + PANEL_W + PANEL_GAP  # 718
 
-# Background gradient stops from card body top (0%) to bottom (100%)
+# Background gradient stops for Overlay Mode from card body top (0%) to bottom (100%)
 BG_GRADIENT_STOPS = (
     (0.00, 0.00),
     (0.15, 0.05),
@@ -78,6 +78,23 @@ BG_GRADIENT_STOPS = (
     (0.60, 1.00),
     (1.00, 1.00),
 )
+
+# Background image opacity stops for Fade Mode from card body top (0%) to bottom (100%)
+BG_FADE_STOPS = (
+    (0.00, 1.00),
+    (0.10, 1.00),
+    (0.20, 0.95),
+    (0.30, 0.80),
+    (0.35, 0.70),
+    (0.40, 0.55),
+    (0.45, 0.40),
+    (0.50, 0.25),
+    (0.55, 0.10),
+    (0.60, 0.00),
+    (1.00, 0.00),
+)
+
+BG_BLEND_MODES = ("overlay", "fade")
 
 MAX_BG_UPLOAD_BYTES = 5 * 1024 * 1024  # 5 MB upload cap before compression
 BG_STORAGE_DIR = Path(__file__).resolve().parent.parent / "data" / "rank_backgrounds"
@@ -143,6 +160,7 @@ THEMES = {
 
 DEFAULT_CARD_PREFS = {
     "theme": "auto",
+    "bg_blend_mode": "fade",
     "accent_color": None,
     "bg_color": None,
     "panel_icon_color": None,
@@ -921,12 +939,16 @@ async def get_card_prefs(user_id: int) -> dict:
         for key in DEFAULT_CARD_PREFS:
             if key in doc:
                 prefs[key] = doc[key]
+        # Existing users without a saved blend mode keep Overlay to preserve prior appearance
+        if doc.get("bg_blend_mode") not in BG_BLEND_MODES:
+            prefs["bg_blend_mode"] = "overlay"
     return prefs
 
 
 async def save_card_prefs(
     user_id: int,
     theme: str | None = None,
+    bg_blend_mode: str | None = None,
     accent_color: str | None = None,
     bg_color: str | None = None,
     panel_icon_color: str | None = None,
@@ -971,6 +993,12 @@ async def save_card_prefs(
                 prefs["panel_text_color"] = None
             if panel_bar_color is None:
                 prefs["panel_bar_color"] = None
+
+    if bg_blend_mode is not None:
+        mode = bg_blend_mode.strip().lower()
+        if mode not in BG_BLEND_MODES:
+            return False, "Invalid background blend mode. Choose `overlay` or `fade`."
+        prefs["bg_blend_mode"] = mode
 
     if bar_style is not None:
         prefs["bar_style"] = bar_style
@@ -1171,6 +1199,32 @@ def _interpolate_gradient_alpha(t: float) -> float:
     return 1.0
 
 
+def _interpolate_fade_alpha(t: float) -> float:
+    """Smoothstep interpolation across BG_FADE_STOPS for progressive background image fade."""
+    t = max(0.0, min(1.0, t))
+    for i in range(len(BG_FADE_STOPS) - 1):
+        t0, a0 = BG_FADE_STOPS[i]
+        t1, a1 = BG_FADE_STOPS[i + 1]
+        if t0 <= t <= t1:
+            local = (t - t0) / max(1e-6, t1 - t0)
+            smooth = local * local * (3.0 - 2.0 * local)
+            return a0 + (a1 - a0) * smooth
+    return 0.0
+
+
+def _build_fade_mask(width: int, height: int) -> Image.Image:
+    """Build a vertical progressive alpha mask for Fade Mode background images."""
+    strip_1d = Image.new("L", (1, height))
+    try:
+        px = strip_1d.load()
+        denom = max(1, height - 1)
+        for y in range(height):
+            px[0, y] = int(round(_interpolate_fade_alpha(y / denom) * 255))
+        return strip_1d.resize((width, height), Image.Resampling.NEAREST)
+    finally:
+        strip_1d.close()
+
+
 def _composite_vertical_gradient_inplace(
     surface: Image.Image,
     top_rgb: tuple[int, int, int],
@@ -1209,23 +1263,55 @@ def _composite_vertical_gradient_inplace(
 
 
 def _apply_fine_grain_inplace(surface: Image.Image, opacity: float = 0.04) -> None:
-    """Apply subtle fine-grained matte noise by tiling a 512x512 tile in-place."""
+    """Apply subtle fine-grained matte noise while strictly preserving surface alpha."""
+    if opacity <= 0.0:
+        return
     w, h = surface.size
     tile_sz = 512
     noise_raw = None
     noise_l = None
     alpha_mask = None
-    tile = None
+    orig_alpha = None
     try:
+        orig_alpha = surface.getchannel("A")
+        if orig_alpha.getbbox() is None:
+            return
         noise_raw = Image.effect_noise((tile_sz, tile_sz), 48)
         noise_l = noise_raw.convert("L")
         alpha_mask = Image.new("L", (tile_sz, tile_sz), int(round(255 * opacity)))
-        tile = Image.merge("RGBA", (noise_l, noise_l, noise_l, alpha_mask))
         for y in range(0, h, tile_sz):
+            y2 = min(h, y + tile_sz)
+            th = y2 - y
             for x in range(0, w, tile_sz):
-                surface.alpha_composite(tile, (x, y))
+                x2 = min(w, x + tile_sz)
+                tw = x2 - x
+                surf_a_crop = orig_alpha.crop((x, y, x2, y2))
+                noise_crop = None
+                base_a_crop = None
+                scaled_a = None
+                tile = None
+                try:
+                    if surf_a_crop.getbbox() is None:
+                        continue
+                    noise_crop = noise_l if (tw == tile_sz and th == tile_sz) else noise_l.crop((0, 0, tw, th))
+                    base_a_crop = alpha_mask if (tw == tile_sz and th == tile_sz) else alpha_mask.crop((0, 0, tw, th))
+                    scaled_a = ImageChops.multiply(base_a_crop, surf_a_crop)
+                    tile = Image.merge("RGBA", (noise_crop, noise_crop, noise_crop, scaled_a))
+                    surface.alpha_composite(tile, (x, y))
+                finally:
+                    if tile is not None:
+                        tile.close()
+                    if scaled_a is not None:
+                        scaled_a.close()
+                    if base_a_crop is not None and base_a_crop is not alpha_mask:
+                        base_a_crop.close()
+                    if noise_crop is not None and noise_crop is not noise_l:
+                        noise_crop.close()
+                    surf_a_crop.close()
+        # Restore exact original alpha so grain never increases opacity of translucent pixels
+        surface.putalpha(orig_alpha)
     finally:
-        for img in (tile, alpha_mask, noise_l, noise_raw):
+        for img in (orig_alpha, alpha_mask, noise_l, noise_raw):
             if img is not None:
                 img.close()
 
@@ -1437,24 +1523,34 @@ def _render_card_sync(
         precomputed_avatar_color=precomputed_avatar_color,
     )
     has_bg = bool(bg_bytes)
-    is_light = False if has_bg else bool(palette.get("light", False))
+    blend_mode = prefs.get("bg_blend_mode", "overlay")
+    if blend_mode not in BG_BLEND_MODES:
+        blend_mode = "overlay"
 
     bg_top_rgb = _hex_to_rgb(palette["bg"])
     bg_alpha = _hex_to_rgba(palette["bg"])[3] if (prefs.get("theme") == "custom" and prefs.get("bg_color")) else 255
     bg_bot_rgb = _hex_to_rgb(palette["bottom_bg"])
-    prim_rgb = (255, 255, 255) if has_bg else _hex_to_rgb(palette["primary_text"])
+
+    # Derive foreground colours independently from background alpha while preserving contrast
+    is_light = False if (has_bg or bg_alpha < 128) else bool(palette.get("light", False))
+    prim_rgb = (255, 255, 255) if (has_bg or bg_alpha < 128) else _hex_to_rgb(palette["primary_text"])
     sec_rgb = _hex_to_rgb(palette["secondary_text"])
     chat_rgb = _hex_to_rgb(palette["chat_accent"])
     voice_rgb = _hex_to_rgb(palette["voice_accent"])
     border_rgb = _hex_to_rgb(palette["panel_border"])
+    if not is_light and not _is_light_color(palette["secondary_text"]):
+        sec_rgb = (226, 232, 240)
+    if not is_light and not _is_light_color(palette["panel_border"]):
+        border_rgb = (226, 232, 240)
 
     canvas = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
     try:
-        # 1. Build card surface (background image or smooth vertical gradient)
+        # 1. Build isolated card background surface (Overlay Mode or Fade Mode)
         bx0, by0 = BODY_X0 * s, BODY_Y0 * s
         bw, bh = BODY_W * s, BODY_H * s
 
-        card_surface = Image.new("RGBA", (bw, bh), (0, 0, 0, 0) if bg_alpha < 255 else (*bg_top_rgb, 255))
+        card_surface = Image.new("RGBA", (bw, bh), (0, 0, 0, 0))
+        fitted_bg = None
         body_mask = None
         mask_crop = None
         try:
@@ -1465,56 +1561,96 @@ def _render_card_sync(
                         bg_rgba = bg_img.convert("RGBA")
                         try:
                             fitted_bg = ImageOps.fit(bg_rgba, (bw, bh), method=Image.Resampling.LANCZOS)
-                            try:
-                                card_surface.paste(fitted_bg, (0, 0))
-                            finally:
-                                fitted_bg.close()
                         finally:
                             bg_rgba.close()
                 except Exception:
                     has_bg = False
+                    fitted_bg = None
                 finally:
                     bg_buf.close()
 
-            _composite_vertical_gradient_inplace(
-                card_surface,
-                bg_top_rgb,
-                bg_bot_rgb,
-                has_bg_image=has_bg,
-                alpha_scale=bg_alpha / 255.0,
-            )
-
-            # Subtle localized darkening behind profile text (blurred at 1/4 scale to save ~39 MB RAM)
-            if has_bg:
-                sw, sh = max(1, bw // 4), max(1, bh // 4)
-                scrim_small = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
-                blurred_small = None
-                text_scrim = None
-                try:
-                    scdraw = ImageDraw.Draw(scrim_small)
-                    scdraw.ellipse(
-                        (sw // 2 - 105 * s, int(round(52.5 * s)), sw // 2 + 105 * s, int(round(132.5 * s))),
-                        fill=(bg_bot_rgb[0], bg_bot_rgb[1], bg_bot_rgb[2], 105),
+            if has_bg and fitted_bg is not None and blend_mode == "fade":
+                # Fade Mode: accent colour layer underneath, isolated alpha-masked background image above
+                if bg_alpha > 0:
+                    _composite_vertical_gradient_inplace(
+                        card_surface,
+                        bg_top_rgb,
+                        bg_bot_rgb,
+                        has_bg_image=False,
+                        alpha_scale=bg_alpha / 255.0,
                     )
-                    blurred_small = scrim_small.filter(ImageFilter.GaussianBlur(radius=15 * s))
-                    text_scrim = blurred_small.resize((bw, bh), Image.Resampling.BILINEAR)
-                    card_surface.alpha_composite(text_scrim)
+                fade_mask = None
+                src_alpha = None
+                masked_alpha = None
+                try:
+                    fade_mask = _build_fade_mask(bw, bh)
+                    src_alpha = fitted_bg.getchannel("A")
+                    masked_alpha = ImageChops.multiply(src_alpha, fade_mask)
+                    fitted_bg.putalpha(masked_alpha)
+                    card_surface.alpha_composite(fitted_bg, (0, 0))
                 finally:
-                    if text_scrim is not None:
-                        text_scrim.close()
-                    if blurred_small is not None:
-                        blurred_small.close()
-                    scrim_small.close()
+                    if masked_alpha is not None:
+                        masked_alpha.close()
+                    if src_alpha is not None:
+                        src_alpha.close()
+                    if fade_mask is not None:
+                        fade_mask.close()
+            elif has_bg and fitted_bg is not None:
+                # Overlay Mode: preserve exact existing background + accent gradient overlay behaviour
+                card_surface.paste(fitted_bg, (0, 0))
+                _composite_vertical_gradient_inplace(
+                    card_surface,
+                    bg_top_rgb,
+                    bg_bot_rgb,
+                    has_bg_image=True,
+                    alpha_scale=bg_alpha / 255.0,
+                )
+                # Subtle localized darkening behind profile text scaled by accent alpha
+                scrim_alpha = int(round(105 * (bg_alpha / 255.0)))
+                if scrim_alpha > 0:
+                    sw, sh = max(1, bw // 4), max(1, bh // 4)
+                    scrim_small = Image.new("RGBA", (sw, sh), (0, 0, 0, 0))
+                    blurred_small = None
+                    text_scrim = None
+                    try:
+                        scdraw = ImageDraw.Draw(scrim_small)
+                        scdraw.ellipse(
+                            (sw // 2 - 105 * s, int(round(52.5 * s)), sw // 2 + 105 * s, int(round(132.5 * s))),
+                            fill=(bg_bot_rgb[0], bg_bot_rgb[1], bg_bot_rgb[2], scrim_alpha),
+                        )
+                        blurred_small = scrim_small.filter(ImageFilter.GaussianBlur(radius=15 * s))
+                        text_scrim = blurred_small.resize((bw, bh), Image.Resampling.BILINEAR)
+                        card_surface.alpha_composite(text_scrim)
+                    finally:
+                        if text_scrim is not None:
+                            text_scrim.close()
+                        if blurred_small is not None:
+                            blurred_small.close()
+                        scrim_small.close()
+            else:
+                # No background image: both modes render the accent gradient respecting its alpha
+                if bg_alpha > 0:
+                    _composite_vertical_gradient_inplace(
+                        card_surface,
+                        bg_top_rgb,
+                        bg_bot_rgb,
+                        has_bg_image=False,
+                        alpha_scale=bg_alpha / 255.0,
+                    )
 
-            # Fine-grained matte noise texture ONLY on the card surface (tiled 512x512 in-place)
-            grain_opacity = 0.04 if has_bg else 0.04 * (bg_alpha / 255.0)
-            if grain_opacity > 0.0:
-                _apply_fine_grain_inplace(card_surface, opacity=grain_opacity)
+            # Release fitted background image immediately before grain & masking
+            if fitted_bg is not None:
+                fitted_bg.close()
+                fitted_bg = None
 
-            # 2. Composite card surface directly using cropped body mask (avoids 25 MB full_surface copy)
+            # Alpha-preserving matte grain (never adds pixels to transparent regions or increases alpha)
+            if has_bg or bg_alpha > 0:
+                _apply_fine_grain_inplace(card_surface, opacity=0.04)
+
+            # 2. Composite card surface cleanly using cropped body mask
             body_mask = _build_card_body_mask(cw, ch, s)
             mask_crop = body_mask.crop((bx0, by0, bx0 + bw, by0 + bh))
-            if has_bg or bg_alpha >= 255:
+            if (has_bg and blend_mode == "overlay") or (not has_bg and bg_alpha >= 255):
                 canvas.paste(card_surface, (bx0, by0), mask_crop)
             else:
                 surf_alpha = card_surface.getchannel("A")
@@ -1526,6 +1662,8 @@ def _render_card_sync(
                     clipped_alpha.close()
                     surf_alpha.close()
         finally:
+            if fitted_bg is not None:
+                fitted_bg.close()
             if mask_crop is not None:
                 mask_crop.close()
             if body_mask is not None:
@@ -1605,23 +1743,32 @@ def _render_card_sync(
             nick_yc = int(round(area_mid - line_gap / 2))  # 458px
             user_yc = nick_yc + line_gap  # 533px
 
-        draw = ImageDraw.Draw(canvas)
-        text_max_w = (BODY_W - 120) * s
-        _draw_centered_text_auto(draw, AVATAR_CX * s, nick_yc * s, display_name, 60 * s, 36 * s, "bold", (*prim_rgb, 255), text_max_w)
-        _draw_centered_text_auto(draw, AVATAR_CX * s, user_yc * s, f"@{username}", 32 * s, 22 * s, "semibold", (*sec_rgb, 255), text_max_w)
+        # Draw profile text on an isolated transparent band and alpha-composite for clean edges
+        band_y0 = 340 * s
+        band_h = 320 * s
+        profile_layer = Image.new("RGBA", (cw, band_h), (0, 0, 0, 0))
+        try:
+            pdraw = ImageDraw.Draw(profile_layer)
+            text_max_w = (BODY_W - 120) * s
+            _draw_centered_text_auto(pdraw, AVATAR_CX * s, nick_yc * s - band_y0, display_name, 60 * s, 36 * s, "bold", (*prim_rgb, 255), text_max_w)
+            _draw_centered_text_auto(pdraw, AVATAR_CX * s, user_yc * s - band_y0, f"@{username}", 32 * s, 22 * s, "semibold", (*sec_rgb, 255), text_max_w)
 
-        if show_bday:
-            bday_font = _load_font(28 * s, weight="semibold")
-            bday_text = f"Birthday  •  {stats['birthday']}"
-            icon_s = 30 * s
-            gap = 12 * s
-            tw = draw.textlength(bday_text, font=bday_font)
-            total_w = icon_s + gap + tw
-            rx = int(round(AVATAR_CX * s - total_w / 2))
-            _draw_cake_icon(draw, rx, BDAY_YC * s - icon_s // 2, icon_s, (*sec_rgb, 255))
-            bb = draw.textbbox((0, 0), bday_text, font=bday_font)
-            ty = int(round(BDAY_YC * s - (bb[3] - bb[1]) / 2 - bb[1]))
-            draw.text((rx + icon_s + gap, ty), bday_text, font=bday_font, fill=(*sec_rgb, 255))
+            if show_bday:
+                bday_font = _load_font(28 * s, weight="semibold")
+                bday_text = f"Birthday  •  {stats['birthday']}"
+                icon_s = 30 * s
+                gap = 12 * s
+                tw = pdraw.textlength(bday_text, font=bday_font)
+                total_w = icon_s + gap + tw
+                rx = int(round(AVATAR_CX * s - total_w / 2))
+                _draw_cake_icon(pdraw, rx, BDAY_YC * s - band_y0 - icon_s // 2, icon_s, (*sec_rgb, 255))
+                bb = pdraw.textbbox((0, 0), bday_text, font=bday_font)
+                ty = int(round(BDAY_YC * s - band_y0 - (bb[3] - bb[1]) / 2 - bb[1]))
+                pdraw.text((rx + icon_s + gap, ty), bday_text, font=bday_font, fill=(*sec_rgb, 255))
+
+            canvas.alpha_composite(profile_layer, (0, band_y0))
+        finally:
+            profile_layer.close()
 
         # 5. Statistics Panels (Side-by-side Chat & Voice by default; centered single panel if filtered/overall)
         # Only Custom Colors theme uses white-default icon/text/XP bar overrides & locked white numbers;
@@ -2095,6 +2242,10 @@ class RankCardSetView(OwnedLayoutView):
     def _render(self) -> None:
         self.clear_items()
         theme = self.draft.get("theme", "auto")
+        blend_mode = self.draft.get("bg_blend_mode", "fade")
+        if blend_mode not in BG_BLEND_MODES:
+            blend_mode = "overlay"
+        blend_label = "Fade" if blend_mode == "fade" else "Overlay"
         bg = _normalize_hex(self.draft.get("bg_color")) or "Theme Default"
         icon_c = _normalize_hex(self.draft.get("panel_icon_color")) or "#ffffffff"
         text_c = _normalize_hex(self.draft.get("panel_text_color")) or "#ffffffff"
@@ -2104,6 +2255,7 @@ class RankCardSetView(OwnedLayoutView):
 
         summary_lines = [
             f"**Theme:** **{_THEME_LABELS.get(theme, theme)}**",
+            f"**Background Blend Mode:** **{blend_label}**",
             f"**Birthday Row:** **{'Visible' if show_bday else 'Hidden'}**",
             f"**Avatar Decoration:** **{'Visible' if show_deco else 'Hidden'}**",
         ]
@@ -2149,7 +2301,36 @@ class RankCardSetView(OwnedLayoutView):
         theme_select.callback = on_theme
         container.add_item(discord.ui.ActionRow(theme_select))
 
-        # 2. Birthday visibility dropdown
+        # 2. Background Blend Mode dropdown
+        blend_select = discord.ui.Select(
+            placeholder="Select background blend mode...",
+            min_values=1,
+            max_values=1,
+            options=[
+                discord.SelectOption(
+                    label="Fade",
+                    value="fade",
+                    description="Gradually blend your background image into your accent colour or transparency.",
+                    default=(blend_mode == "fade"),
+                ),
+                discord.SelectOption(
+                    label="Overlay",
+                    value="overlay",
+                    description="Tint your background image using your accent colour.",
+                    default=(blend_mode == "overlay"),
+                ),
+            ],
+        )
+
+        async def on_blend(interaction: discord.Interaction) -> None:
+            self.draft["bg_blend_mode"] = blend_select.values[0]
+            self._render()
+            await interaction.response.edit_message(view=self)
+
+        blend_select.callback = on_blend
+        container.add_item(discord.ui.ActionRow(blend_select))
+
+        # 3. Birthday visibility dropdown
         bday_select = discord.ui.Select(
             placeholder="Birthday visibility...",
             min_values=1,
@@ -2168,7 +2349,7 @@ class RankCardSetView(OwnedLayoutView):
         bday_select.callback = on_bday
         container.add_item(discord.ui.ActionRow(bday_select))
 
-        # 3. Avatar Decoration visibility dropdown
+        # 4. Avatar Decoration visibility dropdown
         deco_select = discord.ui.Select(
             placeholder="Avatar decoration visibility...",
             min_values=1,
@@ -2187,7 +2368,7 @@ class RankCardSetView(OwnedLayoutView):
         deco_select.callback = on_deco
         container.add_item(discord.ui.ActionRow(deco_select))
 
-        # 4. Custom hex colors button (only shown when Custom Colors theme is selected)
+        # 5. Custom hex colors button (only shown when Custom Colors theme is selected)
         if theme == "custom":
             color_btn = discord.ui.Button(
                 label="🎨 Edit Custom Colors",
@@ -2200,7 +2381,7 @@ class RankCardSetView(OwnedLayoutView):
             color_btn.callback = on_colors
             container.add_item(discord.ui.ActionRow(color_btn))
 
-        # 5. Footer actions: Exit (Red left) & Confirm & Save (Green right)
+        # 6. Footer actions: Exit (Red left) & Confirm & Save (Green right)
         exit_btn = discord.ui.Button(label="Exit", style=discord.ButtonStyle.danger)
         save_btn = discord.ui.Button(label="Confirm & Save", style=discord.ButtonStyle.success)
 
@@ -2220,6 +2401,7 @@ class RankCardSetView(OwnedLayoutView):
                 ok, msg = await save_card_prefs(
                     self.owner_id,
                     theme=self.draft.get("theme"),
+                    bg_blend_mode=self.draft.get("bg_blend_mode"),
                     accent_color=self.draft.get("accent_color"),
                     bg_color=self.draft.get("bg_color"),
                     panel_icon_color=self.draft.get("panel_icon_color"),
@@ -2229,6 +2411,7 @@ class RankCardSetView(OwnedLayoutView):
                     show_avatar_decoration=self.draft.get("show_avatar_decoration"),
                 )
                 saved_theme = _THEME_LABELS.get(self.draft.get("theme", "auto"), "Auto (From Banner / Avatar)")
+                saved_blend = "Fade" if self.draft.get("bg_blend_mode") == "fade" else "Overlay"
                 saved_bday = "Visible" if self.draft.get("show_birthday", True) else "Hidden"
                 saved_deco = "Visible" if self.draft.get("show_avatar_decoration", True) else "Hidden"
                 self.draft.clear()
@@ -2236,7 +2419,7 @@ class RankCardSetView(OwnedLayoutView):
                 if ok:
                     summary = (
                         f"✅ **Saved your rank card settings!**\n"
-                        f"Theme: **{saved_theme}** • Birthday: **{saved_bday}** • Avatar Decoration: **{saved_deco}**\n"
+                        f"Theme: **{saved_theme}** • Blend Mode: **{saved_blend}** • Birthday: **{saved_bday}** • Avatar Decoration: **{saved_deco}**\n"
                         f"-# Run `/rank` to preview your updated card."
                     )
                     await interaction.response.edit_message(
