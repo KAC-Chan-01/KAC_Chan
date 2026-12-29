@@ -141,6 +141,7 @@ DEFAULT_CARD_PREFS = {
     "show_voice": True,
     "show_joined": True,
     "show_birthday": True,
+    "show_avatar_decoration": True,
     "bg_jpeg": None,
 }
 
@@ -658,6 +659,7 @@ async def save_card_prefs(
     show_voice: bool | None = None,
     show_joined: bool | None = None,
     show_birthday: bool | None = None,
+    show_avatar_decoration: bool | None = None,
 ) -> tuple[bool, str]:
     db = get_db()
     if db is None:
@@ -694,6 +696,8 @@ async def save_card_prefs(
         prefs["show_joined"] = show_joined
     if show_birthday is not None:
         prefs["show_birthday"] = show_birthday
+    if show_avatar_decoration is not None:
+        prefs["show_avatar_decoration"] = show_avatar_decoration
 
     doc = {"_id": _card_doc_id(user_id), "type": "card", "user_id": user_id, **prefs}
     await db[COLLECTION_NAME].replace_one({"_id": doc["_id"]}, doc, upsert=True)
@@ -997,6 +1001,7 @@ def _render_card_sync(
     stats: dict,
     prefs: dict,
     active_bg_bytes: bytes | None = None,
+    decoration_bytes: bytes | None = None,
 ) -> bytes:
     s = SS
     cw, ch = CARD_WIDTH * s, CARD_HEIGHT * s
@@ -1067,6 +1072,22 @@ def _render_card_sync(
     else:
         fallback_av = Image.new("RGBA", (av_d, av_d), (*bg_top_rgb, 255))
         canvas.paste(fallback_av, (av_x, av_y), av_mask)
+
+    # 3b. Optional Avatar Decoration as a separate unclipped transparent layer above the avatar
+    if decoration_bytes and prefs.get("show_avatar_decoration", True):
+        try:
+            with Image.open(io.BytesIO(decoration_bytes)) as deco_img:
+                try:
+                    deco_img.seek(0)  # Static first frame for animated APNG decorations
+                except EOFError:
+                    pass
+                deco_size = int(round(AVATAR_DIAM * 1.2)) * s  # Discord's standard 1.2x decoration scale
+                deco = deco_img.convert("RGBA").resize((deco_size, deco_size), Image.Resampling.LANCZOS)
+                dx = AVATAR_CX * s - deco_size // 2
+                dy = AVATAR_CY * s - deco_size // 2
+                canvas.alpha_composite(deco, (dx, dy))
+        except Exception:
+            pass
 
     # 4. Centered Profile Information (Nickname -> @username -> optional Birthday)
     show_bday = bool(prefs.get("show_birthday", True) and stats.get("birthday"))
@@ -1224,7 +1245,8 @@ async def generate_rank_card_file(
     c_prog = get_progress("chat", chat_xp)
     v_prog = get_progress("voice", voice_xp)
 
-    # Pull birthday from existing "birthday" collection if saved & not private (day + full month)
+    # Pull birthday from existing "birthday" collection if saved & not private
+    # Format: <Ordinal Date> <Full Month> [<Full Year if added>]
     bday_str = None
     bday_doc = await db["birthday"].find_one({"_id": "users"})
     if bday_doc:
@@ -1233,7 +1255,12 @@ async def generate_rank_card_file(
             mo = int(entry.get("month", 0))
             dy = int(entry.get("day", 0))
             if 1 <= mo <= 12 and 1 <= dy <= 31:
-                bday_str = f"{dy} {MONTH_FULL[mo]}"
+                if 11 <= (dy % 100) <= 13:
+                    suffix = "th"
+                else:
+                    suffix = {1: "st", 2: "nd", 3: "rd"}.get(dy % 10, "th")
+                yr = entry.get("year")
+                bday_str = f"{dy}{suffix} {MONTH_FULL[mo]}" + (f" {int(yr)}" if yr else "")
 
     stats = {
         "total": t_prog,
@@ -1257,6 +1284,7 @@ async def generate_rank_card_file(
     # 2. Server-specific Discord profile banner
     # 3. Global Discord profile banner
     # 4. None (card colour gradient with fine grain)
+    fetched_user = None
     active_bg_bytes: bytes | None = prefs.get("bg_jpeg") or None
     if not active_bg_bytes:
         guild_banner = getattr(member, "guild_banner", None)
@@ -1272,6 +1300,27 @@ async def generate_rank_card_file(
                 active_bg_bytes = await fetched_user.banner.replace(size=1024, format="png").read()
         except Exception:
             active_bg_bytes = None
+
+    # Avatar Decoration Priority (server-specific over global, static PNG frame)
+    decoration_bytes: bytes | None = None
+    if prefs.get("show_avatar_decoration", True):
+        deco_asset = getattr(member, "guild_avatar_decoration", None) or getattr(member, "avatar_decoration", None)
+        if deco_asset is None and bot is not None:
+            if fetched_user is None:
+                try:
+                    fetched_user = await bot.fetch_user(member.id)
+                except Exception:
+                    fetched_user = None
+            if fetched_user is not None:
+                deco_asset = getattr(fetched_user, "avatar_decoration", None)
+        if deco_asset is not None:
+            try:
+                decoration_bytes = await deco_asset.with_format("png").read()
+            except Exception:
+                try:
+                    decoration_bytes = await deco_asset.read()
+                except Exception:
+                    decoration_bytes = None
 
     display_mode = get_display_mode()
     if display_mode == "overall":
@@ -1294,6 +1343,7 @@ async def generate_rank_card_file(
         stats,
         prefs,
         active_bg_bytes,
+        decoration_bytes,
     )
 
     return True, discord.File(io.BytesIO(png_bytes), filename=f"rank_{member.id}.png")
@@ -1386,10 +1436,12 @@ class RankCardSetView(OwnedLayoutView):
         accent = self.draft.get("accent_color") or "Theme Default"
         bg = self.draft.get("bg_color") or "Theme Default"
         show_bday = bool(self.draft.get("show_birthday", True))
+        show_deco = bool(self.draft.get("show_avatar_decoration", True))
 
         summary_lines = [
             f"**Theme:** **{_THEME_LABELS.get(theme, theme)}**",
             f"**Birthday Row:** **{'Visible' if show_bday else 'Hidden'}**",
+            f"**Avatar Decoration:** **{'Visible' if show_deco else 'Hidden'}**",
         ]
         if theme == "custom":
             summary_lines.append(f"**Custom Colors:** Primary `{bg}` • Accent `{accent}`")
@@ -1447,7 +1499,26 @@ class RankCardSetView(OwnedLayoutView):
         bday_select.callback = on_bday
         container.add_item(discord.ui.ActionRow(bday_select))
 
-        # 3. Custom hex colors button (only shown when Custom Colors theme is selected)
+        # 3. Avatar Decoration visibility dropdown
+        deco_select = discord.ui.Select(
+            placeholder="Avatar decoration visibility...",
+            min_values=1,
+            max_values=1,
+            options=[
+                discord.SelectOption(label="Show Avatar Decoration", value="show", default=show_deco),
+                discord.SelectOption(label="Hide Avatar Decoration", value="hide", default=(not show_deco)),
+            ],
+        )
+
+        async def on_deco(interaction: discord.Interaction) -> None:
+            self.draft["show_avatar_decoration"] = (deco_select.values[0] == "show")
+            self._render()
+            await interaction.response.edit_message(view=self)
+
+        deco_select.callback = on_deco
+        container.add_item(discord.ui.ActionRow(deco_select))
+
+        # 4. Custom hex colors button (only shown when Custom Colors theme is selected)
         if theme == "custom":
             color_btn = discord.ui.Button(
                 label="🎨 Edit Custom Colors",
@@ -1460,7 +1531,7 @@ class RankCardSetView(OwnedLayoutView):
             color_btn.callback = on_colors
             container.add_item(discord.ui.ActionRow(color_btn))
 
-        # 4. Footer actions: Exit (Red left) & Confirm & Save (Green right)
+        # 5. Footer actions: Exit (Red left) & Confirm & Save (Green right)
         exit_btn = discord.ui.Button(label="Exit", style=discord.ButtonStyle.danger)
         save_btn = discord.ui.Button(label="Confirm & Save", style=discord.ButtonStyle.success)
 
@@ -1482,13 +1553,16 @@ class RankCardSetView(OwnedLayoutView):
                     accent_color=self.draft.get("accent_color"),
                     bg_color=self.draft.get("bg_color"),
                     show_birthday=self.draft.get("show_birthday"),
+                    show_avatar_decoration=self.draft.get("show_avatar_decoration"),
                 )
                 self.stop()
                 if ok:
-                    saved_theme = _THEME_LABELS.get(self.draft.get("theme", "deep_purple"), "Deep Purple (Default)")
+                    saved_theme = _THEME_LABELS.get(self.draft.get("theme", "auto"), "Auto (From Banner / Avatar)")
+                    saved_bday = "Visible" if self.draft.get("show_birthday", True) else "Hidden"
+                    saved_deco = "Visible" if self.draft.get("show_avatar_decoration", True) else "Hidden"
                     summary = (
                         f"✅ **Saved your rank card settings!**\n"
-                        f"Theme: **{saved_theme}** • Birthday: **{'Visible' if self.draft.get('show_birthday', True) else 'Hidden'}**\n"
+                        f"Theme: **{saved_theme}** • Birthday: **{saved_bday}** • Avatar Decoration: **{saved_deco}**\n"
                         f"-# Run `/rank` to preview your updated card."
                     )
                     await interaction.response.edit_message(

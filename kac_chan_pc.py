@@ -582,9 +582,27 @@ async def rankcard_set(interaction: discord.Interaction):
         await interaction.response.send_message(view=v2_error(result), ephemeral=True)
 
 
-@rankcard_group.command(name="bg", description="Upload a custom background image for your rank card (or leave empty to remove)")
-@app_commands.describe(image="PNG, JPG, or WebP image (under 5 MB; leave empty to clear)")
-async def rankcard_bg(interaction: discord.Interaction, image: discord.Attachment | None = None):
+@rankcard_group.command(name="bg", description="Upload or remove a custom background image for your rank card")
+@app_commands.describe(
+    image="PNG, JPG, or WebP image (under 5 MB)",
+    remove="Set to True to remove your custom background image",
+)
+async def rankcard_bg(
+    interaction: discord.Interaction,
+    image: discord.Attachment | None = None,
+    remove: bool = False,
+):
+    if remove:
+        await interaction.response.defer(ephemeral=True)
+        _, reply = await save_card_background(interaction.user.id, None)
+        await interaction.followup.send(reply, ephemeral=True)
+        return
+    if image is None:
+        await interaction.response.send_message(
+            "No background image was changed. Attach an `image` to upload one, or set `remove: True` to clear your current background.",
+            ephemeral=True,
+        )
+        return
     await interaction.response.defer(ephemeral=True)
     _, reply = await save_card_background(interaction.user.id, image)
     await interaction.followup.send(reply, ephemeral=True)
