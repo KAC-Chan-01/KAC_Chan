@@ -32,10 +32,14 @@ VOICE_FLUSH_TICKS = 4  # Flush pending voice XP to MongoDB every ~60s (4 x 15s)
 DUPLICATE_WINDOW_SEC = 300  # 5-minute duplicate message guard
 MAX_XP_CAP = 10**12
 MAX_MULTIPLIER = 100.0
+DEFAULT_RETENTION_DAYS = 365
+MIN_RETENTION_DAYS = 28
+MAX_RETENTION_DAYS = 365 * 5  # 1825 days (5 years)
 
 DEFAULT_CONFIG = {
     "_id": "config",
     "display_mode": "chat_voice",
+    "retention_days": DEFAULT_RETENTION_DAYS,
     "chat": {
         "enabled": True,
         "min_xp": 10,
@@ -141,8 +145,14 @@ async def ensure_leveling_sections() -> bool:
         if existing is None:
             await col.insert_one(copy.deepcopy(doc))
             created.append(doc["_id"])
-        elif doc["_id"] == "config" and "display_mode" not in existing:
-            await col.update_one({"_id": "config"}, {"$set": {"display_mode": "chat_voice"}})
+        elif doc["_id"] == "config":
+            missing_updates = {}
+            if "display_mode" not in existing:
+                missing_updates["display_mode"] = "chat_voice"
+            if "retention_days" not in existing:
+                missing_updates["retention_days"] = DEFAULT_RETENTION_DAYS
+            if missing_updates:
+                await col.update_one({"_id": "config"}, {"$set": missing_updates})
 
     # Indexes for fast /leaderboard sorting and /level rank counts
     await col.create_index([("type", 1), ("total_xp", -1)])
@@ -175,6 +185,16 @@ def get_display_mode() -> str:
     """Return active XP display mode: 'chat_voice' (default) or 'overall'."""
     mode = str(_config_cache.get("display_mode", "chat_voice")).strip().lower()
     return "overall" if mode == "overall" else "chat_voice"
+
+
+def get_retention_days() -> int:
+    """Return configured data retention window (days) for users who left the server."""
+    raw = _config_cache.get("retention_days", DEFAULT_RETENTION_DAYS)
+    try:
+        days = int(raw)
+    except (TypeError, ValueError):
+        days = DEFAULT_RETENTION_DAYS
+    return max(MIN_RETENTION_DAYS, min(MAX_RETENTION_DAYS, days))
 
 
 # ==============================================================================
@@ -712,6 +732,58 @@ async def voice_xp_loop():
     _sync_voice_engine_state()
 
 
+async def handle_member_leave(member: discord.Member) -> None:
+    """Mark a departing member's leveling document with left_at timestamp for retention cleanup."""
+    _voice_sessions.pop(member.id, None)
+    _voice_pending.pop(member.id, None)
+    col = _col()
+    if col is None:
+        return
+    try:
+        await col.update_one(
+            {"_id": _user_doc_id(member.id), "type": "member"},
+            {"$set": {"left_at": time.time()}},
+        )
+    except Exception as exc:
+        print(f"[XP] Failed to mark left_at for user {member.id}: {exc}")
+
+
+async def handle_member_rejoin(member: discord.Member) -> None:
+    """Clear left_at when a member rejoins so their leveling data is retained."""
+    col = _col()
+    if col is None:
+        return
+    try:
+        await col.update_one(
+            {"_id": _user_doc_id(member.id), "type": "member"},
+            {"$unset": {"left_at": ""}},
+        )
+    except Exception as exc:
+        print(f"[XP] Failed to clear left_at for user {member.id}: {exc}")
+
+
+async def purge_expired_left_members() -> int:
+    """Delete leveling records for members who left longer than retention_days ago."""
+    col = _col()
+    if col is None:
+        return 0
+    days = get_retention_days()
+    cutoff = time.time() - (days * 86400)
+    try:
+        res = await col.delete_many({"type": "member", "left_at": {"$lte": cutoff}})
+        if res.deleted_count > 0:
+            print(f"[XP] Retention cleanup purged {res.deleted_count} departed member record(s) older than {days} days.")
+        return int(res.deleted_count)
+    except Exception as exc:
+        print(f"[XP] Retention cleanup failed: {exc}")
+        return 0
+
+
+@tasks.loop(hours=24)
+async def retention_cleanup_loop() -> None:
+    await purge_expired_left_members()
+
+
 def start_voice_xp_loop(client: discord.Client) -> None:
     """Seed anyone already in voice channels and start the 15-second voice XP loop."""
     global _voice_client
@@ -733,6 +805,8 @@ def start_voice_xp_loop(client: discord.Client) -> None:
     if not voice_xp_loop.is_running():
         voice_xp_loop.start()
         _sync_voice_engine_state()
+    if not retention_cleanup_loop.is_running():
+        retention_cleanup_loop.start()
         print(f"[XP] Started voice XP loop (tick={VOICE_TICK_SECONDS}s, seeded={seeded} active VC member(s)).")
 
 
@@ -1261,7 +1335,7 @@ class LeaderboardView(OwnedLayoutView):
         # 4. Footer page indicator ("Page 1 of 1" etc.)
         container.add_item(discord.ui.TextDisplay(f"-# Page {page} of {max_page}"))
 
-        # 5. Navigation controls (Previous / Next hidden on single page) + accessible Text View toggle
+        # 5. Navigation controls (Previous / Next hidden on single page)
         nav_items: list[discord.ui.Button] = []
         if max_page > 1:
             prev_btn = discord.ui.Button(
@@ -1286,20 +1360,6 @@ class LeaderboardView(OwnedLayoutView):
             prev_btn.callback = on_prev
             next_btn.callback = on_next
             nav_items.extend([prev_btn, next_btn])
-
-        if total_users > 0:
-            toggle_btn = discord.ui.Button(
-                label="Text View" if not self.text_mode else "Image View",
-                emoji="📄" if not self.text_mode else "🖼️",
-                style=discord.ButtonStyle.secondary,
-            )
-
-            async def on_toggle_mode(interaction: discord.Interaction) -> None:
-                await interaction.response.defer()
-                await self._update_view(interaction, self.category, self.page_data["page"], not self.text_mode)
-
-            toggle_btn.callback = on_toggle_mode
-            nav_items.append(toggle_btn)
 
         if nav_items:
             container.add_item(discord.ui.ActionRow(*nav_items))
@@ -1369,6 +1429,7 @@ async def build_leaderboard_view(
     per_page: int = 10,
     owner_id: int | None = None,
     bot: discord.Client | None = None,
+    style: str = "image",
 ) -> tuple[bool, discord.ui.LayoutView | str, discord.File | None]:
     """Build paged Components V2 /leaderboard view and optional PNG attachment."""
     display_mode = get_display_mode()
@@ -1377,6 +1438,7 @@ async def build_leaderboard_view(
     else:
         effective_category = category
 
+    want_text = str(style or "image").strip().lower() == "text"
     target_page = 1 if page is None else page
     ok, result = await _fetch_leaderboard_page(guild, effective_category, target_page, per_page, bot=bot)
     if not ok:
@@ -1386,7 +1448,7 @@ async def build_leaderboard_view(
 
     lb_file: discord.File | None = None
     lb_filename: str | None = None
-    if result["total_users"] > 0:
+    if not want_text and result["total_users"] > 0:
         lb_file, lb_filename = await _render_lb_attachment(
             guild, effective_category, result["page"], result["entries"], 0, bot=bot
         )
@@ -1399,7 +1461,7 @@ async def build_leaderboard_view(
         owner_id=owner_id,
         bot=bot,
         image_filename=lb_filename,
-        text_mode=(result["total_users"] > 0 and lb_filename is None),
+        text_mode=want_text or (result["total_users"] > 0 and lb_filename is None),
     )
     return True, view, lb_file
 
@@ -2007,6 +2069,44 @@ def _voice_interval_options(selected_val: int) -> list[discord.SelectOption]:
     ]
 
 
+class RetentionDaysModal(discord.ui.Modal, title="Set Data Retention (Days)"):
+    days_input = discord.ui.TextInput(
+        label=f"Days to keep left members ({MIN_RETENTION_DAYS}–{MAX_RETENTION_DAYS})",
+        placeholder=f"Default: {DEFAULT_RETENTION_DAYS} (max 5 years = {MAX_RETENTION_DAYS})",
+        required=True,
+        max_length=5,
+    )
+
+    def __init__(self, parent_view: "XpConfigView"):
+        super().__init__()
+        self.parent_view = parent_view
+        cur = parent_view.draft.get("retention_days", DEFAULT_RETENTION_DAYS)
+        self.days_input.default = str(int(cur))
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        raw = (self.days_input.value or "").strip().replace(",", "")
+        if not raw.isdigit():
+            await interaction.response.send_message(
+                view=v2_card("❌ Please enter a valid whole number of days.", accent=discord.Color.red()),
+                ephemeral=True,
+            )
+            return
+        val = int(raw)
+        if val < MIN_RETENTION_DAYS or val > MAX_RETENTION_DAYS:
+            await interaction.response.send_message(
+                view=v2_card(
+                    f"❌ Retention must be between **{MIN_RETENTION_DAYS}** and **{MAX_RETENTION_DAYS:,}** days (5 years).",
+                    accent=discord.Color.red(),
+                ),
+                ephemeral=True,
+            )
+            return
+        self.parent_view.draft["retention_days"] = val
+        self.parent_view.dirty = True
+        self.parent_view._render()
+        await interaction.response.edit_message(view=self.parent_view)
+
+
 class XpConfigView(OwnedLayoutView):
     """Interactive Components V2 /xp config panel with Overview, Chat XP, and Voice XP tabs."""
 
@@ -2107,9 +2207,10 @@ class XpConfigView(OwnedLayoutView):
                 chat = self.draft["chat"]
                 voice = self.draft["voice"]
                 mode_lbl = _display_mode_label(new_mode)
+                ret_days = int(self.draft.get("retention_days", DEFAULT_RETENTION_DAYS))
                 summary = (
                     f"✅ **Saved leveling configuration!**\n"
-                    f"Display Mode: **{mode_lbl}**\n"
+                    f"Display Mode: **{mode_lbl}** • Data Retention: **{ret_days:,} days**\n"
                     f"Chat XP: **{chat['min_xp']} XP per message** • Cooldown: **{chat['cooldown_sec']}s** • "
                     f"Minimum Length: **{chat['min_length']}** • Duplicate Guard: **{'ON' if chat.get('duplicate_guard', True) else 'OFF'}**\n"
                     f"Voice XP: **{voice['xp_per_interval']} XP** per **{_voice_interval_label(int(voice.get('interval_sec', 60)))}**"
@@ -2130,6 +2231,7 @@ class XpConfigView(OwnedLayoutView):
         chat = self.draft["chat"]
         voice = self.draft["voice"]
         mode = self.draft.get("display_mode", "chat_voice")
+        ret_days = max(MIN_RETENTION_DAYS, min(MAX_RETENTION_DAYS, int(self.draft.get("retention_days", DEFAULT_RETENTION_DAYS))))
 
         container = discord.ui.Container(accent_color=ACCENT_TEAL)
         dirty_tag = " • *Unsaved changes*" if self.dirty else ""
@@ -2146,7 +2248,9 @@ class XpConfigView(OwnedLayoutView):
             container.add_item(
                 discord.ui.TextDisplay(
                     f"**Display Mode:** **{_display_mode_label(mode)}**\n"
-                    f"-# Controls what `/level`, `/leaderboard`, and `/rank` show to members.\n\n"
+                    f"-# Controls what `/level`, `/leaderboard`, and `/rank` show to members.\n"
+                    f"**Data Retention:** **{ret_days:,} days** *(min {MIN_RETENTION_DAYS}, max {MAX_RETENTION_DAYS:,})*\n"
+                    f"-# How long XP data is kept after a member leaves the server.\n\n"
                     f"**💬 Chat XP ({'ON' if chat.get('enabled', True) else 'OFF'})**\n"
                     f"XP/msg: **{chat['min_xp']}** • Cooldown: **{chat['cooldown_sec']}s** • "
                     f"Minimum length: **{chat['min_length']}** • Duplicate guard: **{'ON' if chat.get('duplicate_guard', True) else 'OFF'}**\n"
@@ -2185,6 +2289,18 @@ class XpConfigView(OwnedLayoutView):
 
             mode_select.callback = on_mode
             container.add_item(discord.ui.ActionRow(mode_select))
+
+            ret_btn = discord.ui.Button(
+                label=f"Set Data Retention ({ret_days:,}d)",
+                emoji="🗓️",
+                style=discord.ButtonStyle.secondary,
+            )
+
+            async def on_ret_modal(interaction: discord.Interaction) -> None:
+                await interaction.response.send_modal(RetentionDaysModal(self))
+
+            ret_btn.callback = on_ret_modal
+            container.add_item(discord.ui.ActionRow(ret_btn))
             container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
 
             container.add_item(

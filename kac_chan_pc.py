@@ -49,6 +49,8 @@ from functions.leveling import (
     get_display_mode,
     get_voice_runtime_stats,
     handle_chat_xp,
+    handle_member_leave,
+    handle_member_rejoin,
     handle_voice_state_update,
     set_display_mode_callback,
     start_voice_xp_loop,
@@ -171,6 +173,16 @@ async def on_guild_channel_delete(channel: discord.abc.GuildChannel):
 @client.event
 async def on_voice_state_update(member: discord.Member, before: discord.VoiceState, after: discord.VoiceState):
     await handle_voice_state_update(member, before, after)
+
+
+@client.event
+async def on_member_remove(member: discord.Member):
+    await handle_member_leave(member)
+
+
+@client.event
+async def on_member_join(member: discord.Member):
+    await handle_member_rejoin(member)
 
 
 async def _deny_admin(interaction: discord.Interaction) -> None:
@@ -411,10 +423,19 @@ def register_display_mode_commands(guild: discord.abc.Snowflake | None = None) -
             else:
                 await interaction.response.send_message(view=v2_error(result), ephemeral=True)
 
+        _lb_style_choices = [
+            app_commands.Choice(name="Image", value="image"),
+            app_commands.Choice(name="Text", value="text"),
+        ]
+
         @client.tree.command(name="leaderboard", description="View the server XP leaderboard")
         @app_commands.guild_only()
-        @app_commands.describe(page="Optional page number (10 members/page; > max goes to last page)")
-        async def leaderboard_cmd(interaction: discord.Interaction, page: int | None = None):
+        @app_commands.describe(
+            page="Optional page number (10 members/page; > max goes to last page)",
+            style="Display style: Image (default) or Text",
+        )
+        @app_commands.choices(style=_lb_style_choices)
+        async def leaderboard_cmd(interaction: discord.Interaction, page: int | None = None, style: str = "image"):
             await interaction.response.defer()
             ok, result, lb_file = await build_leaderboard_view(
                 interaction.guild,
@@ -423,6 +444,7 @@ def register_display_mode_commands(guild: discord.abc.Snowflake | None = None) -
                 per_page=10,
                 owner_id=interaction.user.id,
                 bot=interaction.client,
+                style=style,
             )
             if ok:
                 try:
@@ -458,6 +480,10 @@ def register_display_mode_commands(guild: discord.abc.Snowflake | None = None) -
             app_commands.Choice(name="Chat XP", value="chat"),
             app_commands.Choice(name="Voice XP", value="voice"),
         ]
+        _lb_style_choices = [
+            app_commands.Choice(name="Image", value="image"),
+            app_commands.Choice(name="Text", value="text"),
+        ]
 
         @client.tree.command(name="level", description="View your (or a member's) level")
         @app_commands.guild_only()
@@ -476,9 +502,15 @@ def register_display_mode_commands(guild: discord.abc.Snowflake | None = None) -
         @app_commands.describe(
             category="Choose Both, Chat XP, or Voice XP",
             page="Optional page number (10 members/page; > max goes to last page)",
+            style="Display style: Image (default) or Text",
         )
-        @app_commands.choices(category=_cv_choices)
-        async def leaderboard_cmd(interaction: discord.Interaction, category: str = "auto", page: int | None = None):
+        @app_commands.choices(category=_cv_choices, style=_lb_style_choices)
+        async def leaderboard_cmd(
+            interaction: discord.Interaction,
+            category: str = "auto",
+            page: int | None = None,
+            style: str = "image",
+        ):
             await interaction.response.defer()
             ok, result, lb_file = await build_leaderboard_view(
                 interaction.guild,
@@ -487,6 +519,7 @@ def register_display_mode_commands(guild: discord.abc.Snowflake | None = None) -
                 per_page=10,
                 owner_id=interaction.user.id,
                 bot=interaction.client,
+                style=style,
             )
             if ok:
                 try:

@@ -64,13 +64,25 @@ ROW_BOT_RGB = (25, 27, 35)           # Subtle depth gradient bottom
 TEXT_PRIMARY = (249, 250, 255, 255)  # Bright white for nicknames
 TEXT_MUTED = (200, 204, 218, 255)    # Slightly muted light grey for secondary stats
 TEXT_LEVEL = (244, 245, 252, 255)    # High-contrast Level pill text
+RANK_TOP3_DARK = (26, 28, 36, 255)   # Dark charcoal for #1–#3 on metallic backgrounds
 AVATAR_RIM = (255, 255, 255, 44)
 
-MEDAL_ACCENTS: dict[int, tuple[int, int, int]] = {
-    1: (244, 194, 78),   # Gold
-    2: (204, 215, 230),  # Silver
-    3: (224, 148, 96),   # Bronze
+# Satin metallic palettes for absolute ranks #1, #2, #3: (highlight, base, shadow)
+METALLIC_PALETTES: dict[int, tuple[tuple[int, int, int], tuple[int, int, int], tuple[int, int, int]]] = {
+    1: ((255, 232, 163), (232, 184, 78), (169, 120, 40)),   # Champagne Gold
+    2: ((240, 244, 250), (190, 200, 214), (128, 139, 156)), # Platinum Silver
+    3: ((255, 196, 154), (216, 139, 86), (146, 80, 46)),    # Copper Bronze
 }
+
+# Progressive horizontal opacity stops (fraction of bar width, opacity)
+METALLIC_FADE_STOPS: tuple[tuple[float, float], ...] = (
+    (0.00, 1.00),
+    (0.05, 0.95),
+    (0.10, 0.85),
+    (0.15, 0.55),
+    (0.20, 0.20),
+    (0.25, 0.00),
+)
 
 # Known Discord NameplatePalette colors -> subtle base tint RGB
 NAMEPLATE_PALETTES: dict[str, tuple[int, int, int]] = {
@@ -243,184 +255,7 @@ def _draw_runs_return_width(
 
 
 # ==============================================================================
-# REFINED VECTOR MEDAL ICONS (RANKS 1, 2, 3) WITH SYMMETRICAL LAUREL WREATHS
-# ==============================================================================
-
-def _leaf_polygon(
-    bx: float,
-    by: float,
-    angle: float,
-    length: float,
-    half_width: float,
-) -> list[tuple[float, float]]:
-    """Generate a tapered, pointed laurel leaf polygon anchored at (bx, by)."""
-    cos_a = math.cos(angle)
-    sin_a = math.sin(angle)
-    px, py = -sin_a, cos_a
-    pts = [
-        (0.0, 0.0),
-        (length * 0.28, half_width * 0.78),
-        (length * 0.62, half_width * 0.62),
-        (length, 0.0),
-        (length * 0.62, -half_width * 0.62),
-        (length * 0.28, -half_width * 0.78),
-    ]
-    return [(bx + u * cos_a + v * px, by + u * sin_a + v * py) for u, v in pts]
-
-
-def _draw_medal_badge(
-    target: Image.Image,
-    cx: int,
-    cy: int,
-    rank: int,
-    s: int,
-) -> None:
-    """Draw refined gold/silver/bronze symmetrical laurel wreath medal (~12% smaller)."""
-    accent = MEDAL_ACCENTS[rank]
-    bright = (
-        min(255, accent[0] + 38),
-        min(255, accent[1] + 35),
-        min(255, accent[2] + 30),
-        255,
-    )
-    mid = (*accent, 255)
-    dark = (
-        max(0, int(accent[0] * 0.56)),
-        max(0, int(accent[1] * 0.56)),
-        max(0, int(accent[2] * 0.56)),
-        255,
-    )
-    rim_shadow = (
-        max(0, int(accent[0] * 0.34)),
-        max(0, int(accent[1] * 0.34)),
-        max(0, int(accent[2] * 0.34)),
-        255,
-    )
-    num_dark = (34, 28, 26, 255)
-
-    draw = ImageDraw.Draw(target)
-
-    # 1. Symmetrical curved laurel stems + paired tapered leaves
-    stem_r = 28.5 * s
-    stem_steps = 28
-    # Sweep from bottom (near 72°) around side to upper-outer (near -58°)
-    deg_start = 112.0
-    deg_end = 236.0
-    leaf_degs = (128.0, 146.0, 165.0, 185.0, 205.0, 224.0)
-
-    for side in (-1, 1):
-        stem_pts: list[tuple[float, float]] = []
-        for i in range(stem_steps + 1):
-            t = i / stem_steps
-            deg = deg_start + (deg_end - deg_start) * t
-            rad = math.radians(deg)
-            sx = cx + side * (-math.cos(rad) * stem_r)
-            sy = cy + math.sin(rad) * stem_r * 0.96
-            stem_pts.append((sx, sy))
-        draw.line(stem_pts, fill=dark, width=max(2, int(round(2.4 * s))), joint="curve")
-        draw.line(stem_pts, fill=mid, width=max(1, int(round(1.4 * s))), joint="curve")
-
-        for idx, deg in enumerate(leaf_degs):
-            rad = math.radians(deg)
-            bx = cx + side * (-math.cos(rad) * stem_r)
-            by = cy + math.sin(rad) * stem_r * 0.96
-
-            # Tangent direction moving up along the arc
-            tx = side * (math.sin(rad))
-            ty = math.cos(rad) * 0.96
-            tang_ang = math.atan2(ty, tx)
-
-            # Scale leaves subtly smaller toward top tip
-            size_scale = 1.0 - idx * 0.055
-            leaf_len = 11.5 * s * size_scale
-            leaf_hw = 3.6 * s * size_scale
-
-            # Outer leaf & inner leaf branching symmetrically off the stem
-            outer_ang = tang_ang - side * math.radians(34)
-            inner_ang = tang_ang + side * math.radians(28)
-
-            outer_poly = _leaf_polygon(bx, by, outer_ang, leaf_len, leaf_hw)
-            inner_poly = _leaf_polygon(bx, by, inner_ang, leaf_len * 0.88, leaf_hw * 0.92)
-            draw.polygon(outer_poly, fill=bright)
-            draw.polygon(inner_poly, fill=mid)
-
-    # Small bottom tie accent uniting both stems
-    tie_y = cy + int(round(stem_r * 0.96 * math.sin(math.radians(deg_start))))
-    draw.ellipse(
-        (cx - 3.2 * s, tie_y - 2.6 * s, cx + 3.2 * s, tie_y + 2.6 * s),
-        fill=bright,
-        outline=dark,
-        width=max(1, int(s * 0.8)),
-    )
-
-    # 2. Central metallic medallion with subtle vertical gradient
-    r_outer = int(round(21.5 * s))
-    r_inner = int(round(17.5 * s))
-    d_outer = r_outer * 2 + 1
-
-    disc_mask = Image.new("L", (d_outer, d_outer), 0)
-    disc_grad = Image.new("RGBA", (1, d_outer))
-    disc_full = None
-    try:
-        ImageDraw.Draw(disc_mask).ellipse((0, 0, d_outer - 1, d_outer - 1), fill=255)
-        gpx = disc_grad.load()
-        for y in range(d_outer):
-            t = y / max(1, d_outer - 1)
-            # Subtle top highlight -> metallic mid -> warm deep bottom
-            if t < 0.5:
-                k = t * 2.0
-                r = int(round(bright[0] + (mid[0] - bright[0]) * k))
-                g = int(round(bright[1] + (mid[1] - bright[1]) * k))
-                b = int(round(bright[2] + (mid[2] - bright[2]) * k))
-            else:
-                k = (t - 0.5) * 2.0
-                r = int(round(mid[0] + (dark[0] - mid[0]) * k))
-                g = int(round(mid[1] + (dark[1] - mid[1]) * k))
-                b = int(round(mid[2] + (dark[2] - mid[2]) * k))
-            gpx[0, y] = (r, g, b, 255)
-        disc_full = disc_grad.resize((d_outer, d_outer), Image.Resampling.NEAREST)
-        target.paste(disc_full, (cx - r_outer, cy - r_outer), disc_mask)
-    finally:
-        if disc_full is not None:
-            disc_full.close()
-        disc_grad.close()
-        disc_mask.close()
-
-    # Crisp rim highlights and recessed inner ring
-    draw.ellipse(
-        (cx - r_outer, cy - r_outer, cx + r_outer, cy + r_outer),
-        outline=bright,
-        width=max(1, int(round(1.4 * s))),
-    )
-    draw.ellipse(
-        (cx - r_inner, cy - r_inner, cx + r_inner, cy + r_inner),
-        outline=rim_shadow,
-        width=max(1, int(round(1.2 * s))),
-    )
-
-    # 3. Slightly embossed rank numeral (700 bold)
-    f_num = _load_font(int(round(26 * s)), weight="bold")
-    num_txt = str(rank)
-    bb = draw.textbbox((0, 0), num_txt, font=f_num)
-    nw = bb[2] - bb[0]
-    nh = bb[3] - bb[1]
-    nx = int(round(cx - nw / 2 - bb[0]))
-    ny = int(round(cy - nh / 2 - bb[1]))
-    # Subtle lower bevel highlight composited via overlay so target alpha stays opaque
-    emb_layer = Image.new("RGBA", (d_outer, d_outer), (0, 0, 0, 0))
-    try:
-        ed = ImageDraw.Draw(emb_layer)
-        ex = nx - (cx - r_outer)
-        ey = ny - (cy - r_outer)
-        ed.text((ex, ey + max(1, int(round(0.9 * s)))), num_txt, font=f_num, fill=(*bright[:3], 170))
-        target.alpha_composite(emb_layer, (cx - r_outer, cy - r_outer))
-    finally:
-        emb_layer.close()
-    draw.text((nx, ny), num_txt, font=f_num, fill=num_dark)
-
-
-# ==============================================================================
-# PILL GRADIENT, NAMEPLATE FADE & LEFT ACCENT HELPERS
+# PILL GRADIENT, NAMEPLATE FADE & TOP-3 SATIN METALLIC GRADIENT HELPERS
 # ==============================================================================
 
 def _fill_row_gradient(
@@ -511,31 +346,86 @@ def _composite_nameplate_art(row_content: Image.Image, np_rgba: Image.Image) -> 
         resized.close()
 
 
-def _composite_curved_left_accent(
-    row_content: Image.Image,
-    pill_mask: Image.Image,
-    accent_rgb: tuple[int, int, int],
-    thickness: int,
-) -> None:
-    """Draw a thin left-edge accent that hugs the exact inner curve of the pill bar."""
+def _lerp_rgb(c0: tuple[int, int, int], c1: tuple[int, int, int], t: float) -> tuple[int, int, int]:
+    return (
+        int(round(c0[0] + (c1[0] - c0[0]) * t)),
+        int(round(c0[1] + (c1[1] - c0[1]) * t)),
+        int(round(c0[2] + (c1[2] - c0[2]) * t)),
+    )
+
+
+def _sample_metallic_alpha(frac_x: float) -> float:
+    """Smoothly interpolate horizontal opacity across METALLIC_FADE_STOPS."""
+    if frac_x <= METALLIC_FADE_STOPS[0][0]:
+        return METALLIC_FADE_STOPS[0][1]
+    if frac_x >= METALLIC_FADE_STOPS[-1][0]:
+        return METALLIC_FADE_STOPS[-1][1]
+    for i in range(len(METALLIC_FADE_STOPS) - 1):
+        x0, a0 = METALLIC_FADE_STOPS[i]
+        x1, a1 = METALLIC_FADE_STOPS[i + 1]
+        if x0 <= frac_x <= x1:
+            t = _smoothstep(x0, x1, frac_x)
+            return a0 + (a1 - a0) * t
+    return 0.0
+
+
+def _composite_metallic_left_gradient(row_content: Image.Image, rank: int) -> None:
+    """Composite a refined matte satin metallic gradient on the left 25% of ranks #1–#3.
+
+    Covers full bar height with subtle vertical satin shading and progressively fades
+    from 100% at x=0% to 0% at x=25% of the bar width, blending seamlessly into the
+    Nameplate or default row background.
+    """
+    palette = METALLIC_PALETTES.get(rank)
+    if palette is None:
+        return
+    hi_rgb, base_rgb, sh_rgb = palette
     row_w, row_h = row_content.size
-    rad = row_h // 2
-    inner_mask = Image.new("L", (row_w, row_h), 0)
-    ring_mask = None
-    accent_layer = Image.new("RGBA", (row_w, row_h), (*accent_rgb, 240))
+    grad_w = min(row_w, int(math.ceil(row_w * METALLIC_FADE_STOPS[-1][0])) + 2)
+    if grad_w <= 0:
+        return
+
+    # Predominantly matte satin vertical stops: subtle upper sheen -> base -> muted lower shadow
+    v_top = _lerp_rgb(base_rgb, hi_rgb, 0.35)
+    v_satin = _lerp_rgb(base_rgb, hi_rgb, 0.58)
+    v_bot = _lerp_rgb(base_rgb, sh_rgb, 0.58)
+
+    v_strip = Image.new("RGB", (1, row_h))
+    h_alpha = Image.new("L", (grad_w, 1))
+    rgb_full = None
+    alpha_full = None
+    metal_layer = None
     try:
-        ImageDraw.Draw(inner_mask).rounded_rectangle(
-            (thickness, 0, row_w + thickness, row_h - 1),
-            radius=rad,
-            fill=255,
-        )
-        ring_mask = ImageChops.subtract(pill_mask, inner_mask)
-        row_content.paste(accent_layer, (0, 0), ring_mask)
+        vpx = v_strip.load()
+        for y in range(row_h):
+            fy = y / max(1, row_h - 1)
+            if fy <= 0.24:
+                c = _lerp_rgb(v_top, v_satin, _smoothstep(0.0, 0.24, fy))
+            elif fy <= 0.58:
+                c = _lerp_rgb(v_satin, base_rgb, _smoothstep(0.24, 0.58, fy))
+            else:
+                c = _lerp_rgb(base_rgb, v_bot, _smoothstep(0.58, 1.0, fy))
+            vpx[0, y] = c
+
+        apx = h_alpha.load()
+        for x in range(grad_w):
+            fx = x / max(1, row_w - 1)
+            apx[x, 0] = int(round(_sample_metallic_alpha(fx) * 255))
+
+        rgb_full = v_strip.resize((grad_w, row_h), Image.Resampling.NEAREST)
+        alpha_full = h_alpha.resize((grad_w, row_h), Image.Resampling.NEAREST)
+        metal_layer = rgb_full.convert("RGBA")
+        metal_layer.putalpha(alpha_full)
+        row_content.alpha_composite(metal_layer, (0, 0))
     finally:
-        accent_layer.close()
-        if ring_mask is not None:
-            ring_mask.close()
-        inner_mask.close()
+        if metal_layer is not None:
+            metal_layer.close()
+        if alpha_full is not None:
+            alpha_full.close()
+        if rgb_full is not None:
+            rgb_full.close()
+        h_alpha.close()
+        v_strip.close()
 
 
 def _draw_level_pill(
@@ -673,14 +563,14 @@ def _render_row_into_canvas(
             finally:
                 np_buf.close()
 
-        # Subtle monochromatic grain (~2.4% opacity) clipped inside pill
+        # Top-3 progressively fading satin metallic left gradient (above Nameplate, beneath grain & foreground)
+        if is_medal:
+            _composite_metallic_left_gradient(row_content, rank)
+
+        # Subtle monochromatic grain (~2.4% opacity) applied consistently across gradient & Nameplate
         _apply_subtle_grain(row_content)
 
-        # Thin curved left-edge accent stripe for ranks 1, 2, 3 following exact pill curvature
-        if is_medal:
-            _composite_curved_left_accent(row_content, row_mask, MEDAL_ACCENTS[rank], thickness=int(round(6.5 * s)))
-
-        # Clip bar background, grain, Nameplate, and accent to the exact pill shape
+        # Clip bar background, Nameplate, metallic gradient, and grain to the exact pill shape
         row_pill.paste(row_content, (0, 0), row_mask)
 
         # Composite pill onto transparent canvas
@@ -690,18 +580,16 @@ def _render_row_into_canvas(
         draw = ImageDraw.Draw(canvas)
         cy = y_cursor + row_h // 2
 
-        # A. Rank (identical alignment across all rows)
+        # A. Rank (#1, #2, #3 in dark charcoal 700 bold; #4+ in white 600 semibold; identical alignment)
         rank_cx = RANK_CX * s
-        if is_medal:
-            _draw_medal_badge(canvas, rank_cx, cy, rank, s)
-        else:
-            rank_txt = f"#{rank}"
-            r_size = 34 * s if len(rank_txt) <= 3 else (28 * s if len(rank_txt) == 4 else 24 * s)
-            f_rank = _load_font(r_size, weight="semibold")
-            bb = draw.textbbox((0, 0), rank_txt, font=f_rank)
-            rx = int(round(rank_cx - (bb[2] - bb[0]) / 2 - bb[0]))
-            ry = int(round(cy - (bb[3] - bb[1]) / 2 - bb[1]))
-            draw.text((rx, ry), rank_txt, font=f_rank, fill=TEXT_PRIMARY)
+        rank_txt = f"#{rank}"
+        r_size = 34 * s if len(rank_txt) <= 3 else (28 * s if len(rank_txt) == 4 else 24 * s)
+        f_rank = _load_font(r_size, weight="bold" if is_medal else "semibold")
+        rank_fill = RANK_TOP3_DARK if is_medal else TEXT_PRIMARY
+        bb = draw.textbbox((0, 0), rank_txt, font=f_rank)
+        rx = int(round(rank_cx - (bb[2] - bb[0]) / 2 - bb[0]))
+        ry = int(round(cy - (bb[3] - bb[1]) / 2 - bb[1]))
+        draw.text((rx, ry), rank_txt, font=f_rank, fill=rank_fill)
 
         # B. Avatar (circularly clipped) & optional Avatar Decoration (unclipped)
         av_cx = AVATAR_CX * s
