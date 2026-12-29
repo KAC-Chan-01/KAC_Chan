@@ -422,7 +422,7 @@ def register_display_mode_commands(guild: discord.abc.Snowflake | None = None) -
                 owner_id=interaction.user.id,
             )
             if ok:
-                await interaction.response.send_message(view=result)
+                await interaction.response.send_message(view=result, allowed_mentions=discord.AllowedMentions.none())
                 if isinstance(result, OwnedLayoutView):
                     result.message = await interaction.original_response()
             else:
@@ -474,7 +474,7 @@ def register_display_mode_commands(guild: discord.abc.Snowflake | None = None) -
                 owner_id=interaction.user.id,
             )
             if ok:
-                await interaction.response.send_message(view=result)
+                await interaction.response.send_message(view=result, allowed_mentions=discord.AllowedMentions.none())
                 if isinstance(result, OwnedLayoutView):
                     result.message = await interaction.original_response()
             else:
