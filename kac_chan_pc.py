@@ -32,7 +32,7 @@ from functions.birthdays import (
 )
 from functions.database import check_db_on_startup, close_db, get_db
 from functions.honeypot import (
-    build_honeypot_create_view,
+    build_honeypot_config_view,
     build_honeypot_logs_view,
     ensure_honeypot_sections,
     get_honeypot_count,
@@ -708,8 +708,8 @@ honeypot_group = app_commands.Group(
 )
 
 
-@honeypot_group.command(name="create", description="Create an inconspicuous honeypot channel under a chosen category")
-async def honeypot_create(interaction: discord.Interaction):
+@honeypot_group.command(name="config", description="Configure which categories have active honeypot channels")
+async def honeypot_config(interaction: discord.Interaction):
     if not isinstance(interaction.user, discord.Member) or not interaction.user.guild_permissions.administrator:
         return await _deny_admin(interaction)
 
@@ -721,21 +721,21 @@ async def honeypot_create(interaction: discord.Interaction):
         )
     if not bot_member.guild_permissions.manage_channels:
         return await interaction.response.send_message(
-            view=v2_error("I need the **Manage Channels** permission to create a honeypot channel."),
+            view=v2_error("I need the **Manage Channels** permission to configure honeypot channels."),
             ephemeral=True,
         )
     if not bot_member.guild_permissions.ban_members:
         return await interaction.response.send_message(
-            view=v2_error("I need the **Ban Members** permission before creating a honeypot channel."),
+            view=v2_error("I need the **Ban Members** permission before configuring honeypot channels."),
             ephemeral=True,
         )
     if not interaction.guild.categories:
         return await interaction.response.send_message(
-            view=v2_error("This server has no channel categories. Create a category first, then run `/honeypot create`."),
+            view=v2_error("This server has no channel categories. Create a category first, then run `/honeypot config`."),
             ephemeral=True,
         )
 
-    view = build_honeypot_create_view(interaction.user.id)
+    view = await build_honeypot_config_view(interaction.guild, interaction.user.id)
     await interaction.response.send_message(view=view, ephemeral=True)
     if isinstance(view, OwnedLayoutView):
         view.message = await interaction.original_response()
@@ -851,7 +851,7 @@ async def help_cmd(interaction: discord.Interaction):
             (
                 "**🛡️ Honeypot**\n"
                 "Admin:\n"
-                f"{_row('/honeypot create', '/honeypot list', '/honeypot logs', '/honeypot log')}"
+                f"{_row('/honeypot config', '/honeypot list', '/honeypot logs', '/honeypot log')}"
             ),
         ]
         footer = "38 total commands • 13 User | 25 Admin"

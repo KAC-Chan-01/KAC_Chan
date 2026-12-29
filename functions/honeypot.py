@@ -70,6 +70,8 @@ USER_MESSAGE_TYPES = {
 _honeypot_ids: set[int] = set()
 # In-memory guard preventing duplicate concurrent bans for the same (guild_id, user_id)
 _banning_users: set[tuple[int, int]] = set()
+# In-memory guard preventing duplicate delete logs when /honeypot config removes a channel
+_deleting_ids: set[int] = set()
 # Cached optional admin-only log channel ID
 _log_channel_id: int | None = None
 
@@ -262,6 +264,8 @@ async def unregister_honeypot_channel(channel_id: int) -> bool:
 
 async def handle_honeypot_channel_delete(channel: discord.abc.GuildChannel) -> None:
     """Clean up registration gracefully if a honeypot channel is manually deleted."""
+    if channel.id in _deleting_ids:
+        return
     if channel.id not in _honeypot_ids:
         return
     try:
@@ -985,24 +989,158 @@ async def create_honeypot_channel(
     )
 
 
-def build_honeypot_create_view(admin_user_id: int) -> discord.ui.LayoutView:
-    """Build the ephemeral Components V2 category-selection panel for /honeypot create."""
+async def _get_active_honeypot_by_category(guild: discord.Guild) -> dict[int, list[discord.TextChannel]]:
+    """Return a mapping of category_id -> list of live honeypot TextChannels in this guild."""
+    db = get_db()
+    entries = {}
+    if db is not None:
+        doc = await db[COLLECTION].find_one({"_id": "channels"}) or {}
+        entries = doc.get("entries", {})
+
+    active_map: dict[int, list[discord.TextChannel]] = {}
+    for key, meta in entries.items():
+        if not str(key).isdigit():
+            continue
+        cid = int(key)
+        meta_dict = meta if isinstance(meta, dict) else {}
+        if meta_dict.get("guild_id") and int(meta_dict["guild_id"]) != guild.id:
+            continue
+        ch = guild.get_channel(cid)
+        if isinstance(ch, discord.TextChannel) and isinstance(ch.category, discord.CategoryChannel):
+            active_map.setdefault(ch.category.id, []).append(ch)
+    return active_map
+
+
+async def reconcile_honeypot_categories(
+    guild: discord.Guild,
+    selected_category_ids: set[int],
+    admin_user_id: int,
+) -> tuple[bool, str]:
+    """Create honeypots for newly selected categories and delete honeypots for unselected ones."""
+    active_map = await _get_active_honeypot_by_category(guild)
+    current_cat_ids = set(active_map.keys())
+
+    to_add = selected_category_ids - current_cat_ids
+    to_remove = current_cat_ids - selected_category_ids
+
+    if not to_add and not to_remove:
+        return True, "No changes made — your honeypot categories are already up to date."
+
+    added_lines: list[str] = []
+    removed_lines: list[str] = []
+    error_lines: list[str] = []
+
+    admin_member = guild.get_member(admin_user_id)
+    admin_label = str(admin_member) if admin_member else f"Admin {admin_user_id}"
+
+    # 1. Create honeypot channels for newly selected categories (ordered by category position)
+    add_cats: list[discord.CategoryChannel] = []
+    for cat_id in to_add:
+        cat = guild.get_channel(cat_id)
+        if isinstance(cat, discord.CategoryChannel):
+            add_cats.append(cat)
+        else:
+            error_lines.append(f"- Category ID `{cat_id}` no longer exists.")
+    add_cats.sort(key=lambda c: (c.position, c.name.lower()))
+
+    for cat in add_cats:
+        ok, msg = await create_honeypot_channel(guild, cat, admin_user_id)
+        if ok:
+            new_ch = next((c for c in cat.text_channels if c.id in _honeypot_ids), None)
+            if new_ch is not None:
+                added_lines.append(f"- **{cat.name}** → {new_ch.mention} (`#{new_ch.name}`)")
+            else:
+                added_lines.append(f"- **{cat.name}** → created")
+        else:
+            error_lines.append(f"- **{cat.name}:** {msg}")
+
+    # 2. Delete honeypot channels for unselected categories
+    rem_cats = sorted(
+        to_remove,
+        key=lambda cid: (
+            guild.get_channel(cid).position if isinstance(guild.get_channel(cid), discord.CategoryChannel) else 9999,
+            cid,
+        ),
+    )
+    for cat_id in rem_cats:
+        cat_obj = guild.get_channel(cat_id)
+        cat_name = cat_obj.name if isinstance(cat_obj, discord.CategoryChannel) else f"ID {cat_id}"
+        for ch in active_map.get(cat_id, []):
+            ch_name = ch.name
+            ch_id = ch.id
+            _deleting_ids.add(ch_id)
+            try:
+                try:
+                    await ch.delete(reason=f"Honeypot disabled for category '{cat_name}' by {admin_label}")
+                except discord.NotFound:
+                    pass
+                await unregister_honeypot_channel(ch_id)
+                await _record_honeypot_log(
+                    guild_id=guild.id,
+                    action_label="Channel Removed",
+                    channel_label=f"`#{ch_name}` (`{ch_id}`)",
+                    detail=f"Removed from category '{cat_name}' via /honeypot config.",
+                    succeeded=True,
+                    user_label=admin_label,
+                    user_id=admin_user_id,
+                )
+                removed_lines.append(f"- **{cat_name}** → `#{ch_name}` deleted")
+            except discord.Forbidden:
+                error_lines.append(f"- **{cat_name}:** Missing permission to delete `#{ch_name}`.")
+            except discord.HTTPException as e:
+                error_lines.append(f"- **{cat_name}:** Failed to delete `#{ch_name}` (HTTP {e.status}).")
+            except Exception as e:
+                error_lines.append(f"- **{cat_name}:** Error deleting `#{ch_name}`: {e}")
+            finally:
+                _deleting_ids.discard(ch_id)
+
+    sections: list[str] = []
+    if added_lines:
+        sections.append("**✅ Added Honeypots:**\n" + "\n".join(added_lines))
+    if removed_lines:
+        sections.append("**🗑️ Removed Honeypots:**\n" + "\n".join(removed_lines))
+    if error_lines:
+        sections.append("**⚠️ Issues:**\n" + "\n".join(error_lines))
+
+    summary = "\n\n".join(sections) if sections else "No changes applied."
+    overall_ok = (len(added_lines) + len(removed_lines) > 0) or (len(error_lines) == 0)
+    return overall_ok, summary
+
+
+async def build_honeypot_config_view(guild: discord.Guild, admin_user_id: int) -> discord.ui.LayoutView:
+    """Build the ephemeral Components V2 multi-category config panel for /honeypot config."""
+    active_map = await _get_active_honeypot_by_category(guild)
+    active_cat_ids = sorted(
+        active_map.keys(),
+        key=lambda cid: (
+            guild.get_channel(cid).position if isinstance(guild.get_channel(cid), discord.CategoryChannel) else 9999,
+            cid,
+        ),
+    )
+
     view = OwnedLayoutView(owner_id=admin_user_id, timeout=180)
     container = discord.ui.Container(accent_color=ACCENT_PRIMARY)
     container.add_item(
         discord.ui.TextDisplay(
-            f"## {EMOJI_HONEYPOT} Create Honeypot Channel\n"
-            "Select a category below to create an inconspicuous honeypot text channel. "
-            "It will inherit that category's permissions and post the Honeypot Warning Card automatically."
+            f"## {EMOJI_HONEYPOT} Honeypot Configuration\n"
+            "Select the categories that should have an active honeypot channel. "
+            "Categories with an existing honeypot are already ticked — **select** new categories to create honeypots, "
+            "or **unselect** existing ones to delete their honeypot channel."
         )
     )
     container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
 
+    max_selectable = min(25, max(1, len(guild.categories)))
+    default_vals = [
+        discord.SelectDefaultValue(id=cid, type=discord.SelectDefaultValueType.channel)
+        for cid in active_cat_ids[:25]
+    ]
     cat_select = discord.ui.ChannelSelect(
-        placeholder="Select a category for the honeypot channel...",
+        placeholder="Select categories for honeypot channels (clear to remove all)...",
         channel_types=[discord.ChannelType.category],
-        min_values=1,
-        max_values=1,
+        min_values=0,
+        max_values=max_selectable,
+        default_values=default_vals,
     )
     exit_btn = discord.ui.Button(label="Exit", style=discord.ButtonStyle.danger)
 
@@ -1011,25 +1149,17 @@ def build_honeypot_create_view(admin_user_id: int) -> discord.ui.LayoutView:
             return
         if not isinstance(interaction.user, discord.Member) or not interaction.user.guild_permissions.administrator:
             return await interaction.response.send_message(
-                view=v2_error("You need the **Administrator** permission to create a honeypot channel."),
+                view=v2_error("You need the **Administrator** permission to configure honeypots."),
                 ephemeral=True,
-            )
-
-        selected = cat_select.values[0]
-        live_category = interaction.guild.get_channel(selected.id) if interaction.guild else None
-        if not isinstance(live_category, discord.CategoryChannel):
-            view.disable_all()
-            view.stop()
-            return await interaction.response.edit_message(
-                view=v2_error("The selected category no longer exists. Please run `/honeypot create` again."),
             )
 
         view._locked = True
         await interaction.response.defer(ephemeral=True)
-        ok, reply = await create_honeypot_channel(interaction.guild, live_category, interaction.user.id)
+        selected_ids = {ch.id for ch in cat_select.values}
+        ok, reply = await reconcile_honeypot_categories(interaction.guild, selected_ids, interaction.user.id)
         view.disable_all()
         view.stop()
-        result_view = v2_result(ok, reply, title="Honeypot Channel" if ok else "Honeypot Error")
+        result_view = v2_result(ok, reply, title="Honeypot Configuration" if ok else "Honeypot Error")
         try:
             await interaction.edit_original_response(view=result_view)
         except discord.HTTPException:
@@ -1039,7 +1169,7 @@ def build_honeypot_create_view(admin_user_id: int) -> discord.ui.LayoutView:
         view.disable_all()
         view.stop()
         await interaction.response.edit_message(
-            view=v2_card("Exited without creating a honeypot channel.", title=f"## {EMOJI_HONEYPOT} Create Honeypot Channel", accent=ACCENT_MUTED),
+            view=v2_card("Exited without changing honeypot configuration.", title=f"## {EMOJI_HONEYPOT} Honeypot Configuration", accent=ACCENT_MUTED),
         )
 
     cat_select.callback = on_category_select
