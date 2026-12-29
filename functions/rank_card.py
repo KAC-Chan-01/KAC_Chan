@@ -1,11 +1,14 @@
 import asyncio
 import colorsys
 import copy
+import hashlib
 import io
 import math
 import os
 import re
+import time
 import unicodedata
+from collections import OrderedDict
 from pathlib import Path
 
 import discord
@@ -76,6 +79,11 @@ BG_GRADIENT_STOPS = (
 )
 
 MAX_BG_UPLOAD_BYTES = 5 * 1024 * 1024  # 5 MB upload cap before compression
+BG_STORAGE_DIR = Path(__file__).resolve().parent.parent / "data" / "rank_backgrounds"
+RANK_BG_CACHE_MAX_BYTES = max(1024 * 1024, int(os.getenv("RANK_BG_CACHE_MAX_BYTES", str(16 * 1024 * 1024))))
+RANK_ASSET_CACHE_MAX_BYTES = max(1024 * 1024, int(os.getenv("RANK_ASSET_CACHE_MAX_BYTES", str(16 * 1024 * 1024))))
+RANK_CACHE_TTL_SECONDS = max(10.0, float(os.getenv("RANK_CACHE_TTL_SECONDS", "300")))
+MAX_CONCURRENT_IMAGE_OPS = max(1, int(os.getenv("MAX_CONCURRENT_IMAGE_OPS", "2")))
 
 MONTH_FULL = [
     "",
@@ -142,7 +150,10 @@ DEFAULT_CARD_PREFS = {
     "show_joined": True,
     "show_birthday": True,
     "show_avatar_decoration": True,
-    "bg_jpeg": None,
+    "bg_file": None,
+    "bg_size": None,
+    "bg_hash": None,
+    "bg_dominant_color": None,
 }
 
 HEX_RE = re.compile(r"^#?([0-9a-fA-F]{6})$")
@@ -205,16 +216,17 @@ def _derive_palette_from_bg(bg_hex: str, custom_accent: str | None = None) -> di
     }
 
 
-def _extract_dominant_color(img_bytes: bytes | None) -> str | None:
-    """Extract a representative dark-card-friendly dominant hex colour, ignoring transparent pixels."""
-    if not img_bytes:
-        return None
+def _extract_dominant_color_from_image(img: Image.Image) -> str | None:
+    """Extract a representative dark-card-friendly dominant hex colour from an open PIL Image."""
+    rgba = None
     try:
-        with Image.open(io.BytesIO(img_bytes)) as img:
-            rgba = img.convert("RGBA").resize((64, 64), Image.Resampling.BILINEAR)
-            pixels = list(rgba.getdata())
+        rgba = img.convert("RGBA").resize((64, 64), Image.Resampling.BILINEAR)
+        pixels = list(rgba.getdata())
     except Exception:
         return None
+    finally:
+        if rgba is not None:
+            rgba.close()
 
     opaque = [(r, g, b) for r, g, b, a in pixels if a >= 128]
     if not opaque:
@@ -265,10 +277,26 @@ def _extract_dominant_color(img_bytes: bytes | None) -> str | None:
     return f"#{int(round(rr * 255)):02x}{int(round(gg * 255)):02x}{int(round(bb * 255)):02x}"
 
 
+def _extract_dominant_color(img_bytes: bytes | None) -> str | None:
+    """Extract a representative dark-card-friendly dominant hex colour, ignoring transparent pixels."""
+    if not img_bytes:
+        return None
+    buf = io.BytesIO(img_bytes)
+    try:
+        with Image.open(buf) as img:
+            return _extract_dominant_color_from_image(img)
+    except Exception:
+        return None
+    finally:
+        buf.close()
+
+
 def _resolve_palette(
     prefs: dict,
     active_bg_bytes: bytes | None = None,
     avatar_bytes: bytes | None = None,
+    precomputed_bg_color: str | None = None,
+    precomputed_avatar_color: str | None = None,
 ) -> dict:
     """Resolve card colour palette using priority: manual -> active bg -> avatar -> deep purple."""
     theme_name = prefs.get("theme", "auto")
@@ -288,11 +316,11 @@ def _resolve_palette(
         base["light"] = _is_light_color(base["bg"])
         return base
 
-    # 2. Auto-extracted colour from active background image
-    extracted = _extract_dominant_color(active_bg_bytes)
-    # 3. Auto-extracted colour from user's avatar
+    # 2. Precomputed / extracted colour from active background image
+    extracted = _normalize_hex(precomputed_bg_color) or _extract_dominant_color(active_bg_bytes)
+    # 3. Precomputed / extracted colour from user's avatar
     if not extracted:
-        extracted = _extract_dominant_color(avatar_bytes)
+        extracted = _normalize_hex(precomputed_avatar_color) or _extract_dominant_color(avatar_bytes)
     # 4. Fallback to default Deep Purple
     if extracted:
         return _derive_palette_from_bg(extracted, custom_accent=accent_override)
@@ -629,6 +657,226 @@ def _draw_mic_icon(draw: ImageDraw.ImageDraw, x: int, y: int, size: int, color: 
 
 
 # ==============================================================================
+# BOUNDED LRU + TTL ASSET CACHE, CONCURRENCY LIMITER & DISK STORAGE
+# ==============================================================================
+
+class _AssetCache:
+    """Bounded in-memory LRU + TTL cache storing only compressed bytes and extracted hex colours."""
+
+    def __init__(self, max_bytes: int, ttl_seconds: float):
+        self.max_bytes = max(1, max_bytes)
+        self.ttl_seconds = max(1.0, ttl_seconds)
+        self._entries: OrderedDict[str, tuple[bytes, str | None, float]] = OrderedDict()
+        self._total_bytes = 0
+
+    def _purge_expired(self, now: float) -> None:
+        expired = [k for k, (_, _, exp) in self._entries.items() if exp <= now]
+        for k in expired:
+            data, _, _ = self._entries.pop(k)
+            self._total_bytes -= len(data)
+
+    def get(self, key: str) -> tuple[bytes, str | None] | None:
+        now = time.monotonic()
+        entry = self._entries.get(key)
+        if entry is None:
+            return None
+        data, color, exp = entry
+        if exp <= now:
+            self._entries.pop(key, None)
+            self._total_bytes -= len(data)
+            return None
+        self._entries.move_to_end(key)
+        return data, color
+
+    def set(self, key: str, data: bytes, dominant_color: str | None = None) -> None:
+        if not data or len(data) > self.max_bytes:
+            return
+        now = time.monotonic()
+        self._purge_expired(now)
+        existing = self._entries.pop(key, None)
+        if existing is not None:
+            self._total_bytes -= len(existing[0])
+        self._entries[key] = (data, dominant_color, now + self.ttl_seconds)
+        self._total_bytes += len(data)
+        while self._total_bytes > self.max_bytes and self._entries:
+            _, (old_data, _, _) = self._entries.popitem(last=False)
+            self._total_bytes -= len(old_data)
+
+    def delete(self, key: str) -> None:
+        existing = self._entries.pop(key, None)
+        if existing is not None:
+            self._total_bytes -= len(existing[0])
+
+    def delete_prefix(self, prefix: str) -> None:
+        matches = [k for k in self._entries if k.startswith(prefix)]
+        for k in matches:
+            self.delete(k)
+
+    def stats(self) -> dict:
+        self._purge_expired(time.monotonic())
+        return {
+            "items": len(self._entries),
+            "bytes": self._total_bytes,
+            "max_bytes": self.max_bytes,
+        }
+
+
+_bg_cache = _AssetCache(RANK_BG_CACHE_MAX_BYTES, RANK_CACHE_TTL_SECONDS)
+_asset_cache = _AssetCache(RANK_ASSET_CACHE_MAX_BYTES, RANK_CACHE_TTL_SECONDS)
+_inflight_downloads: dict[str, asyncio.Task[tuple[bytes | None, str | None]]] = {}
+_image_semaphore = asyncio.Semaphore(MAX_CONCURRENT_IMAGE_OPS)
+_bg_in_use: dict[str, int] = {}
+_bg_pending_delete: set[str] = set()
+
+
+def get_rank_cache_stats() -> dict:
+    """Return lightweight cache usage metrics for diagnostics."""
+    return {
+        "backgrounds": _bg_cache.stats(),
+        "assets": _asset_cache.stats(),
+        "inflight_downloads": len(_inflight_downloads),
+        "backgrounds_in_use": len(_bg_in_use),
+        "pending_deletes": len(_bg_pending_delete),
+    }
+
+
+def _bg_full_path(filename: str | None) -> Path | None:
+    if not filename or Path(filename).name != filename:
+        return None
+    return BG_STORAGE_DIR / filename
+
+
+def _write_bg_file_sync(user_id: int, data: bytes) -> tuple[str, int, str]:
+    """Persist processed background JPEG atomically and return (filename, size_bytes, sha256_prefix)."""
+    digest = hashlib.sha256(data).hexdigest()[:16]
+    filename = f"{user_id}_{digest}.jpg"
+    BG_STORAGE_DIR.mkdir(parents=True, exist_ok=True)
+    target = BG_STORAGE_DIR / filename
+    tmp = BG_STORAGE_DIR / f".{filename}.{os.getpid()}.{time.monotonic_ns()}.tmp"
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, target)
+    except Exception:
+        try:
+            if tmp.exists():
+                tmp.unlink()
+        except OSError:
+            pass
+        raise
+    return filename, len(data), digest
+
+
+def _read_bg_file_sync(filename: str) -> bytes | None:
+    path = _bg_full_path(filename)
+    if path is None or not path.is_file():
+        return None
+    try:
+        with open(path, "rb") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def _delete_bg_file_safe(filename: str | None) -> None:
+    path = _bg_full_path(filename)
+    if path is None:
+        return
+    if _bg_in_use.get(filename, 0) > 0:
+        _bg_pending_delete.add(filename)
+        return
+    try:
+        if path.exists():
+            path.unlink()
+    except OSError:
+        pass
+    finally:
+        _bg_pending_delete.discard(filename)
+
+
+def _acquire_bg_ref(filename: str | None) -> None:
+    if filename:
+        _bg_in_use[filename] = _bg_in_use.get(filename, 0) + 1
+
+
+def _release_bg_ref(filename: str | None) -> None:
+    if not filename:
+        return
+    remaining = _bg_in_use.get(filename, 0) - 1
+    if remaining <= 0:
+        _bg_in_use.pop(filename, None)
+        if filename in _bg_pending_delete:
+            _delete_bg_file_safe(filename)
+    else:
+        _bg_in_use[filename] = remaining
+
+
+async def _fetch_asset_cached(
+    asset,
+    cache_key: str,
+    *,
+    size: int | None = None,
+    format_name: str | None = None,
+    extract_color: bool = False,
+) -> tuple[bytes | None, str | None]:
+    """Fetch a Discord asset once with bounded LRU+TTL caching and in-flight deduplication."""
+    if asset is None:
+        return None, None
+
+    cached = _asset_cache.get(cache_key)
+    if cached is not None:
+        data, color = cached
+        if extract_color and color is None:
+            async with _image_semaphore:
+                color = await asyncio.to_thread(_extract_dominant_color, data)
+            _asset_cache.set(cache_key, data, color)
+        return data, color
+
+    existing_task = _inflight_downloads.get(cache_key)
+    if existing_task is not None:
+        return await existing_task
+
+    async def _download() -> tuple[bytes | None, str | None]:
+        data: bytes | None = None
+        color: str | None = None
+        try:
+            target = asset
+            if size is not None and format_name is not None:
+                try:
+                    target = asset.replace(size=size, format=format_name)
+                except Exception:
+                    target = asset
+            elif format_name is not None:
+                try:
+                    target = asset.with_format(format_name)
+                except Exception:
+                    target = asset
+            try:
+                data = await target.read()
+            except Exception:
+                if target is not asset:
+                    data = await asset.read()
+                else:
+                    return None, None
+            if extract_color and data:
+                async with _image_semaphore:
+                    color = await asyncio.to_thread(_extract_dominant_color, data)
+            if data:
+                _asset_cache.set(cache_key, data, color)
+            return data, color
+        except Exception:
+            return None, None
+        finally:
+            _inflight_downloads.pop(cache_key, None)
+
+    task = asyncio.create_task(_download())
+    _inflight_downloads[cache_key] = task
+    return await task
+
+
+# ==============================================================================
 # MONGODB CARD PREFERENCES (_id: "card:<user_id>" inside "leveling")
 # ==============================================================================
 
@@ -641,7 +889,11 @@ async def get_card_prefs(user_id: int) -> dict:
     db = get_db()
     if db is None:
         return prefs
-    doc = await db[COLLECTION_NAME].find_one({"_id": _card_doc_id(user_id)})
+    # Exclude legacy binary bg_jpeg so customization panels never load raw images into RAM
+    doc = await db[COLLECTION_NAME].find_one(
+        {"_id": _card_doc_id(user_id)},
+        projection={"bg_jpeg": 0},
+    )
     if doc:
         for key in DEFAULT_CARD_PREFS:
             if key in doc:
@@ -699,18 +951,40 @@ async def save_card_prefs(
     if show_avatar_decoration is not None:
         prefs["show_avatar_decoration"] = show_avatar_decoration
 
-    doc = {"_id": _card_doc_id(user_id), "type": "card", "user_id": user_id, **prefs}
-    await db[COLLECTION_NAME].replace_one({"_id": doc["_id"]}, doc, upsert=True)
+    update_fields = {"type": "card", "user_id": user_id, **prefs}
+    await db[COLLECTION_NAME].update_one(
+        {"_id": _card_doc_id(user_id)},
+        {"$set": update_fields},
+        upsert=True,
+    )
     return True, "Updated your rank card settings! Run `/rank` to preview."
 
 
-def _compress_background_sync(raw_bytes: bytes) -> bytes:
-    with Image.open(io.BytesIO(raw_bytes)) as img:
-        rgb = ImageOps.exif_transpose(img).convert("RGB")
+def _compress_background_sync(raw_bytes: bytes) -> tuple[bytes, str | None]:
+    """Compress uploaded background to JPEG and extract dominant colour in a single decode pass."""
+    src_buf = io.BytesIO(raw_bytes)
+    out = io.BytesIO()
+    rgb = None
+    fitted = None
+    try:
+        with Image.open(src_buf) as img:
+            transposed = ImageOps.exif_transpose(img)
+            try:
+                rgb = transposed.convert("RGB")
+            finally:
+                if transposed is not img:
+                    transposed.close()
         fitted = ImageOps.fit(rgb, (BODY_W, BODY_H), method=Image.Resampling.LANCZOS)
-        out = io.BytesIO()
+        dominant_color = _extract_dominant_color_from_image(fitted)
         fitted.save(out, format="JPEG", quality=85, optimize=True)
-        return out.getvalue()
+        return out.getvalue(), dominant_color
+    finally:
+        if fitted is not None:
+            fitted.close()
+        if rgb is not None:
+            rgb.close()
+        out.close()
+        src_buf.close()
 
 
 async def save_card_background(user_id: int, attachment: discord.Attachment | None) -> tuple[bool, str]:
@@ -719,11 +993,23 @@ async def save_card_background(user_id: int, attachment: discord.Attachment | No
         return False, "MongoDB is not connected."
 
     prefs = await get_card_prefs(user_id)
+    old_bg_file = prefs.get("bg_file")
 
     if attachment is None:
-        prefs["bg_jpeg"] = None
-        doc = {"_id": _card_doc_id(user_id), "type": "card", "user_id": user_id, **prefs}
-        await db[COLLECTION_NAME].replace_one({"_id": doc["_id"]}, doc, upsert=True)
+        prefs["bg_file"] = None
+        prefs["bg_size"] = None
+        prefs["bg_hash"] = None
+        prefs["bg_dominant_color"] = None
+        await db[COLLECTION_NAME].update_one(
+            {"_id": _card_doc_id(user_id)},
+            {
+                "$set": {"type": "card", "user_id": user_id, **prefs},
+                "$unset": {"bg_jpeg": ""},
+            },
+            upsert=True,
+        )
+        _bg_cache.delete_prefix(f"{user_id}:")
+        await asyncio.to_thread(_delete_bg_file_safe, old_bg_file)
         return True, "Removed your custom rank card background."
 
     if attachment.size > MAX_BG_UPLOAD_BYTES:
@@ -734,24 +1020,59 @@ async def save_card_background(user_id: int, attachment: discord.Attachment | No
     if not (ctype.startswith("image/") or fname.endswith((".png", ".jpg", ".jpeg", ".webp"))):
         return False, "Please upload a valid PNG, JPG, or WebP image."
 
+    raw: bytes | None = None
+    compressed: bytes | None = None
+    new_bg_file: str | None = None
+    dominant_color: str | None = None
+    kb = 0.0
+    db_saved = False
     try:
         raw = await attachment.read()
-        compressed = await asyncio.to_thread(_compress_background_sync, raw)
-    except Exception as e:
-        return False, f"Could not process that image: `{e}`"
+        async with _image_semaphore:
+            compressed, dominant_color = await asyncio.to_thread(_compress_background_sync, raw)
+        raw = None  # Release original upload buffer immediately before writing to disk
+        new_bg_file, bg_size, bg_hash = await asyncio.to_thread(_write_bg_file_sync, user_id, compressed)
+        kb = bg_size / 1024
 
-    prefs["bg_jpeg"] = compressed
-    doc = {"_id": _card_doc_id(user_id), "type": "card", "user_id": user_id, **prefs}
-    await db[COLLECTION_NAME].replace_one({"_id": doc["_id"]}, doc, upsert=True)
-    kb = len(compressed) / 1024
-    return True, f"Saved your custom rank card background (optimized to **{kb:.1f} KB**)! Run `/rank` to preview."
+        prefs["bg_file"] = new_bg_file
+        prefs["bg_size"] = bg_size
+        prefs["bg_hash"] = bg_hash
+        prefs["bg_dominant_color"] = dominant_color
+        await db[COLLECTION_NAME].update_one(
+            {"_id": _card_doc_id(user_id)},
+            {
+                "$set": {"type": "card", "user_id": user_id, **prefs},
+                "$unset": {"bg_jpeg": ""},
+            },
+            upsert=True,
+        )
+        db_saved = True
+        _bg_cache.delete_prefix(f"{user_id}:")
+        _bg_cache.set(f"{user_id}:{new_bg_file}", compressed, dominant_color)
+        if old_bg_file and old_bg_file != new_bg_file:
+            await asyncio.to_thread(_delete_bg_file_safe, old_bg_file)
+        return True, f"Saved your custom rank card background (optimized to **{kb:.1f} KB**)! Run `/rank` to preview."
+    except Exception as e:
+        if not db_saved and new_bg_file and new_bg_file != old_bg_file:
+            await asyncio.to_thread(_delete_bg_file_safe, new_bg_file)
+        return False, f"Could not process that image: `{e}`"
+    finally:
+        raw = None
+        compressed = None
 
 
 async def reset_card_prefs(user_id: int) -> tuple[bool, str]:
     db = get_db()
     if db is None:
         return False, "MongoDB is not connected."
+    doc = await db[COLLECTION_NAME].find_one(
+        {"_id": _card_doc_id(user_id)},
+        projection={"bg_file": 1},
+    )
+    old_bg_file = doc.get("bg_file") if doc else None
     await db[COLLECTION_NAME].delete_one({"_id": _card_doc_id(user_id)})
+    _bg_cache.delete_prefix(f"{user_id}:")
+    await asyncio.to_thread(_delete_bg_file_safe, old_bg_file)
     return True, "Reset your rank card back to the default **Deep Purple** theme."
 
 
@@ -825,27 +1146,41 @@ def _build_vertical_gradient(
 ) -> Image.Image:
     """Build vertical gradient overlay matching exact spec opacity stops when a background image is used."""
     grad_1d = Image.new("RGBA", (1, height))
-    px = grad_1d.load()
-    for y in range(height):
-        t = y / max(1, height - 1)
-        # Shift color smoothly from top primary colour to darker bottom colour
-        ct = max(0.0, min(1.0, (t - 0.35) / 0.65)) if has_bg_image else t
-        r = int(round(top_rgb[0] + (bot_rgb[0] - top_rgb[0]) * ct))
-        g = int(round(top_rgb[1] + (bot_rgb[1] - top_rgb[1]) * ct))
-        b = int(round(top_rgb[2] + (bot_rgb[2] - top_rgb[2]) * ct))
-        a = int(round(_interpolate_gradient_alpha(t) * 255)) if has_bg_image else 255
-        px[0, y] = (r, g, b, a)
-    return grad_1d.resize((width, height), Image.Resampling.NEAREST)
+    try:
+        px = grad_1d.load()
+        for y in range(height):
+            t = y / max(1, height - 1)
+            # Shift color smoothly from top primary colour to darker bottom colour
+            ct = max(0.0, min(1.0, (t - 0.35) / 0.65)) if has_bg_image else t
+            r = int(round(top_rgb[0] + (bot_rgb[0] - top_rgb[0]) * ct))
+            g = int(round(top_rgb[1] + (bot_rgb[1] - top_rgb[1]) * ct))
+            b = int(round(top_rgb[2] + (bot_rgb[2] - top_rgb[2]) * ct))
+            a = int(round(_interpolate_gradient_alpha(t) * 255)) if has_bg_image else 255
+            px[0, y] = (r, g, b, a)
+        return grad_1d.resize((width, height), Image.Resampling.NEAREST)
+    finally:
+        grad_1d.close()
 
 
 def _apply_fine_grain(surface: Image.Image, opacity: float = 0.04) -> Image.Image:
     """Apply subtle fine-grained matte noise texture to the card surface only."""
     w, h = surface.size
-    noise = Image.effect_noise((max(1, w // 2), max(1, h // 2)), 48).convert("L")
-    noise = noise.resize((w, h), Image.Resampling.BILINEAR)
-    alpha_mask = Image.new("L", (w, h), int(round(255 * opacity)))
-    grain_rgba = Image.merge("RGBA", (noise, noise, noise, alpha_mask))
-    return Image.alpha_composite(surface, grain_rgba)
+    noise_raw = None
+    noise_l = None
+    noise = None
+    alpha_mask = None
+    grain_rgba = None
+    try:
+        noise_raw = Image.effect_noise((max(1, w // 2), max(1, h // 2)), 48)
+        noise_l = noise_raw.convert("L")
+        noise = noise_l.resize((w, h), Image.Resampling.BILINEAR)
+        alpha_mask = Image.new("L", (w, h), int(round(255 * opacity)))
+        grain_rgba = Image.merge("RGBA", (noise, noise, noise, alpha_mask))
+        return Image.alpha_composite(surface, grain_rgba)
+    finally:
+        for img in (grain_rgba, alpha_mask, noise, noise_l, noise_raw):
+            if img is not None:
+                img.close()
 
 
 def _draw_pill_bar(
@@ -864,16 +1199,19 @@ def _draw_pill_bar(
     rad = h // 2
 
     track = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-    tdraw = ImageDraw.Draw(track)
-    tdraw.rounded_rectangle((0, 0, w, h), radius=rad, fill=track_rgba)
+    try:
+        tdraw = ImageDraw.Draw(track)
+        tdraw.rounded_rectangle((0, 0, w, h), radius=rad, fill=track_rgba)
 
-    clamped = max(0.0, min(1.0, pct / 100.0))
-    fill_w = int(round(w * clamped))
-    if fill_w > 0:
-        fill_w = max(min(w, h), fill_w)
-        tdraw.rounded_rectangle((0, 0, fill_w, h), radius=rad, fill=(*fill_rgb, 255))
+        clamped = max(0.0, min(1.0, pct / 100.0))
+        fill_w = int(round(w * clamped))
+        if fill_w > 0:
+            fill_w = max(min(w, h), fill_w)
+            tdraw.rounded_rectangle((0, 0, fill_w, h), radius=rad, fill=(*fill_rgb, 255))
 
-    canvas.alpha_composite(track, (x0, y0))
+        canvas.alpha_composite(track, (x0, y0))
+    finally:
+        track.close()
 
 
 def _draw_stat_panel(
@@ -904,89 +1242,96 @@ def _draw_stat_panel(
     # Translucent panel with subtle vertical darkening gradient
     panel = Image.new("RGBA", (pw, ph), (0, 0, 0, 0))
     pmask = Image.new("L", (pw, ph), 0)
-    ImageDraw.Draw(pmask).rounded_rectangle((0, 0, pw - 1, ph - 1), radius=rad, fill=255)
+    pgrad_1d = None
+    pgrad = None
+    try:
+        ImageDraw.Draw(pmask).rounded_rectangle((0, 0, pw - 1, ph - 1), radius=rad, fill=255)
 
-    pgrad = Image.new("RGBA", (1, ph))
-    gpx = pgrad.load()
-    for yy in range(ph):
-        t = yy / max(1, ph - 1)
-        if is_light:
-            a = int(round(170 - 30 * t))
-            gpx[0, yy] = (255, 255, 255, a)
-        else:
-            # Top: subtle lighter tint (~5% white); bottom: subtly darker (~2% black)
-            if t < 0.5:
-                a = int(round(16 * (1 - t * 2)))
+        pgrad_1d = Image.new("RGBA", (1, ph))
+        gpx = pgrad_1d.load()
+        for yy in range(ph):
+            t = yy / max(1, ph - 1)
+            if is_light:
+                a = int(round(170 - 30 * t))
                 gpx[0, yy] = (255, 255, 255, a)
             else:
-                a = int(round(28 * ((t - 0.5) * 2)))
-                gpx[0, yy] = (0, 0, 0, a)
-    pgrad = pgrad.resize((pw, ph), Image.Resampling.NEAREST)
-    panel.paste(pgrad, (0, 0), pmask)
+                # Top: subtle lighter tint (~5% white); bottom: subtly darker (~2% black)
+                if t < 0.5:
+                    a = int(round(16 * (1 - t * 2)))
+                    gpx[0, yy] = (255, 255, 255, a)
+                else:
+                    a = int(round(28 * ((t - 0.5) * 2)))
+                    gpx[0, yy] = (0, 0, 0, a)
+        pgrad = pgrad_1d.resize((pw, ph), Image.Resampling.NEAREST)
+        panel.paste(pgrad, (0, 0), pmask)
 
-    pdraw = ImageDraw.Draw(panel)
-    border_rgba = (*border_rgb, 90 if not is_light else 75)
-    pdraw.rounded_rectangle((0, 0, pw - 1, ph - 1), radius=rad, outline=border_rgba, width=border_w)
+        pdraw = ImageDraw.Draw(panel)
+        border_rgba = (*border_rgb, 90 if not is_light else 75)
+        pdraw.rounded_rectangle((0, 0, pw - 1, ph - 1), radius=rad, outline=border_rgba, width=border_w)
 
-    sep_rgba = (15, 23, 42, 42) if is_light else (255, 255, 255, 51)
-    track_rgba = (15, 23, 42, 34) if is_light else (255, 255, 255, 41)
+        sep_rgba = (15, 23, 42, 42) if is_light else (255, 255, 255, 51)
+        track_rgba = (15, 23, 42, 34) if is_light else (255, 255, 255, 41)
 
-    ix0 = pad_x
-    ix1 = pw - pad_x
+        ix0 = pad_x
+        ix1 = pw - pad_x
 
-    f_head = _load_font(30 * s, weight="bold")
-    f_lvl = _load_font(36 * s, weight="bold")
-    f_label = _load_font(26 * s, weight="semibold")
-    f_val = _load_font(26 * s, weight="semibold")
+        f_head = _load_font(30 * s, weight="bold")
+        f_lvl = _load_font(36 * s, weight="bold")
+        f_label = _load_font(26 * s, weight="semibold")
+        f_val = _load_font(26 * s, weight="semibold")
 
-    prim_rgba = (*primary_rgb, 255)
-    sec_rgba = (*secondary_rgb, 240)
-    icon_rgba = (*accent_rgb, 255)
+        prim_rgba = (*primary_rgb, 255)
+        sec_rgba = (*secondary_rgb, 240)
+        icon_rgba = (*accent_rgb, 255)
 
-    # Vertical row layout inside 305px panel
-    r1_yc = int(round(56 * s))
-    sep1_y = int(round(92 * s))
-    r2_yc = int(round(128 * s))
-    sep2_y = int(round(162 * s))
-    r3_yc = int(round(198 * s))
-    bar_y0 = int(round(236 * s))
-    bar_y1 = bar_y0 + BAR_H * s
+        # Vertical row layout inside 305px panel
+        r1_yc = int(round(56 * s))
+        sep1_y = int(round(92 * s))
+        r2_yc = int(round(128 * s))
+        sep2_y = int(round(162 * s))
+        r3_yc = int(round(198 * s))
+        bar_y0 = int(round(236 * s))
+        bar_y1 = bar_y0 + BAR_H * s
 
-    def _vy(yc: int, txt: str, font) -> int:
-        bb = pdraw.textbbox((0, 0), txt, font=font)
-        return int(round(yc - (bb[3] - bb[1]) / 2 - bb[1]))
+        def _vy(yc: int, txt: str, font) -> int:
+            bb = pdraw.textbbox((0, 0), txt, font=font)
+            return int(round(yc - (bb[3] - bb[1]) / 2 - bb[1]))
 
-    # Row 1: Icon + Heading (left) | Level Number (right)
-    icon_size = 34 * s
-    if icon_type == "chat":
-        _draw_chat_icon(pdraw, ix0, r1_yc - icon_size // 2, icon_size, icon_rgba)
-    else:
-        _draw_mic_icon(pdraw, ix0, r1_yc - icon_size // 2, icon_size, icon_rgba)
+        # Row 1: Icon + Heading (left) | Level Number (right)
+        icon_size = 34 * s
+        if icon_type == "chat":
+            _draw_chat_icon(pdraw, ix0, r1_yc - icon_size // 2, icon_size, icon_rgba)
+        else:
+            _draw_mic_icon(pdraw, ix0, r1_yc - icon_size // 2, icon_size, icon_rgba)
 
-    pdraw.text((ix0 + icon_size + 14 * s, _vy(r1_yc, title, f_head)), title, font=f_head, fill=prim_rgba)
-    lvl_str = f"{level:,}"
-    lw = int(round(pdraw.textlength(lvl_str, font=f_lvl)))
-    pdraw.text((ix1 - lw, _vy(r1_yc, lvl_str, f_lvl)), lvl_str, font=f_lvl, fill=prim_rgba)
+        pdraw.text((ix0 + icon_size + 14 * s, _vy(r1_yc, title, f_head)), title, font=f_head, fill=prim_rgba)
+        lvl_str = f"{level:,}"
+        lw = int(round(pdraw.textlength(lvl_str, font=f_lvl)))
+        pdraw.text((ix1 - lw, _vy(r1_yc, lvl_str, f_lvl)), lvl_str, font=f_lvl, fill=prim_rgba)
 
-    pdraw.line([(ix0, sep1_y), (ix1, sep1_y)], fill=sep_rgba, width=sep_w)
+        pdraw.line([(ix0, sep1_y), (ix1, sep1_y)], fill=sep_rgba, width=sep_w)
 
-    # Row 2: Messages Sent / Time Spent in Voice
-    pdraw.text((ix0, _vy(r2_yc, row2_label, f_label)), row2_label, font=f_label, fill=sec_rgba)
-    r2w = int(round(pdraw.textlength(row2_value, font=f_val)))
-    pdraw.text((ix1 - r2w, _vy(r2_yc, row2_value, f_val)), row2_value, font=f_val, fill=prim_rgba)
+        # Row 2: Messages Sent / Time Spent in Voice
+        pdraw.text((ix0, _vy(r2_yc, row2_label, f_label)), row2_label, font=f_label, fill=sec_rgba)
+        r2w = int(round(pdraw.textlength(row2_value, font=f_val)))
+        pdraw.text((ix1 - r2w, _vy(r2_yc, row2_value, f_val)), row2_value, font=f_val, fill=prim_rgba)
 
-    pdraw.line([(ix0, sep2_y), (ix1, sep2_y)], fill=sep_rgba, width=sep_w)
+        pdraw.line([(ix0, sep2_y), (ix1, sep2_y)], fill=sep_rgba, width=sep_w)
 
-    # Row 3: Experience
-    exp_lbl = "Experience"
-    pdraw.text((ix0, _vy(r3_yc, exp_lbl, f_label)), exp_lbl, font=f_label, fill=sec_rgba)
-    r3w = int(round(pdraw.textlength(row3_value, font=f_val)))
-    pdraw.text((ix1 - r3w, _vy(r3_yc, row3_value, f_val)), row3_value, font=f_val, fill=prim_rgba)
+        # Row 3: Experience
+        exp_lbl = "Experience"
+        pdraw.text((ix0, _vy(r3_yc, exp_lbl, f_label)), exp_lbl, font=f_label, fill=sec_rgba)
+        r3w = int(round(pdraw.textlength(row3_value, font=f_val)))
+        pdraw.text((ix1 - r3w, _vy(r3_yc, row3_value, f_val)), row3_value, font=f_val, fill=prim_rgba)
 
-    # Row 4: Flat pill progress bar (no % text)
-    _draw_pill_bar(panel, ix0, bar_y0, ix1, bar_y1, pct, track_rgba, accent_rgb)
+        # Row 4: Flat pill progress bar (no % text)
+        _draw_pill_bar(panel, ix0, bar_y0, ix1, bar_y1, pct, track_rgba, accent_rgb)
 
-    canvas.alpha_composite(panel, (x0, y0))
+        canvas.alpha_composite(panel, (x0, y0))
+    finally:
+        for img in (pgrad, pgrad_1d, pmask, panel):
+            if img is not None:
+                img.close()
 
 
 # ==============================================================================
@@ -1002,11 +1347,19 @@ def _render_card_sync(
     prefs: dict,
     active_bg_bytes: bytes | None = None,
     decoration_bytes: bytes | None = None,
+    precomputed_bg_color: str | None = None,
+    precomputed_avatar_color: str | None = None,
 ) -> bytes:
     s = SS
     cw, ch = CARD_WIDTH * s, CARD_HEIGHT * s
-    bg_bytes = active_bg_bytes if active_bg_bytes is not None else prefs.get("bg_jpeg")
-    palette = _resolve_palette(prefs, active_bg_bytes=bg_bytes, avatar_bytes=avatar_bytes)
+    bg_bytes = active_bg_bytes
+    palette = _resolve_palette(
+        prefs,
+        active_bg_bytes=bg_bytes,
+        avatar_bytes=avatar_bytes,
+        precomputed_bg_color=precomputed_bg_color,
+        precomputed_avatar_color=precomputed_avatar_color,
+    )
     has_bg = bool(bg_bytes)
     is_light = False if has_bg else bool(palette.get("light", False))
 
@@ -1018,208 +1371,348 @@ def _render_card_sync(
     voice_rgb = _hex_to_rgb(palette["voice_accent"])
     border_rgb = _hex_to_rgb(palette["panel_border"])
 
-    # 1. Build card surface (background image or smooth vertical gradient)
-    bx0, by0 = BODY_X0 * s, BODY_Y0 * s
-    bw, bh = BODY_W * s, BODY_H * s
-
-    card_surface = Image.new("RGBA", (bw, bh), (*bg_top_rgb, 255))
-    if has_bg:
-        try:
-            with Image.open(io.BytesIO(bg_bytes)) as bg_img:
-                fitted_bg = ImageOps.fit(bg_img.convert("RGBA"), (bw, bh), method=Image.Resampling.LANCZOS)
-                card_surface.paste(fitted_bg, (0, 0))
-        except Exception:
-            has_bg = False
-
-    grad = _build_vertical_gradient(bw, bh, bg_top_rgb, bg_bot_rgb, has_bg_image=has_bg)
-    card_surface = Image.alpha_composite(card_surface, grad)
-
-    # Subtle localized darkening behind profile text when a custom background is present
-    if has_bg:
-        text_scrim = Image.new("RGBA", (bw, bh), (0, 0, 0, 0))
-        scdraw = ImageDraw.Draw(text_scrim)
-        scdraw.ellipse(
-            (bw // 2 - 420 * s, 210 * s, bw // 2 + 420 * s, 530 * s),
-            fill=(bg_bot_rgb[0], bg_bot_rgb[1], bg_bot_rgb[2], 105),
-        )
-        text_scrim = text_scrim.filter(ImageFilter.GaussianBlur(radius=60 * s))
-        card_surface = Image.alpha_composite(card_surface, text_scrim)
-
-    # Fine-grained matte noise texture ONLY on the card surface (never on text, icons, or avatar)
-    card_surface = _apply_fine_grain(card_surface, opacity=0.04)
-
-    # 2. Composite card surface through rounded body + concave transparent avatar cutout mask
-    body_mask = _build_card_body_mask(cw, ch, s)
     canvas = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
-    full_surface = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
-    full_surface.paste(card_surface, (bx0, by0))
-    canvas.paste(full_surface, (0, 0), body_mask)
+    try:
+        # 1. Build card surface (background image or smooth vertical gradient)
+        bx0, by0 = BODY_X0 * s, BODY_Y0 * s
+        bw, bh = BODY_W * s, BODY_H * s
 
-    # 3. Floating circular avatar (zero border, ring, shadow, or glow; genuine alpha gap)
-    av_d = AVATAR_DIAM * s
-    av_x = (AVATAR_CX - AVATAR_R) * s
-    av_y = (AVATAR_CY - AVATAR_R) * s
-    av_mask = Image.new("L", (av_d, av_d), 0)
-    ImageDraw.Draw(av_mask).ellipse((0, 0, av_d - 1, av_d - 1), fill=255)
-    if avatar_bytes:
+        card_surface = Image.new("RGBA", (bw, bh), (*bg_top_rgb, 255))
+        body_mask = None
+        full_surface = None
         try:
-            with Image.open(io.BytesIO(avatar_bytes)) as av_img:
-                av = ImageOps.fit(av_img.convert("RGBA"), (av_d, av_d), method=Image.Resampling.LANCZOS)
-                canvas.paste(av, (av_x, av_y), av_mask)
-        except Exception:
-            fallback_av = Image.new("RGBA", (av_d, av_d), (*bg_top_rgb, 255))
-            canvas.paste(fallback_av, (av_x, av_y), av_mask)
-    else:
-        fallback_av = Image.new("RGBA", (av_d, av_d), (*bg_top_rgb, 255))
-        canvas.paste(fallback_av, (av_x, av_y), av_mask)
-
-    # 3b. Optional Avatar Decoration as a separate unclipped transparent layer above the avatar
-    if decoration_bytes and prefs.get("show_avatar_decoration", True):
-        try:
-            with Image.open(io.BytesIO(decoration_bytes)) as deco_img:
+            if has_bg:
+                bg_buf = io.BytesIO(bg_bytes)
                 try:
-                    deco_img.seek(0)  # Static first frame for animated APNG decorations
-                except EOFError:
-                    pass
-                deco_size = int(round(AVATAR_DIAM * 1.2)) * s  # Discord's standard 1.2x decoration scale
-                deco = deco_img.convert("RGBA").resize((deco_size, deco_size), Image.Resampling.LANCZOS)
-                dx = AVATAR_CX * s - deco_size // 2
-                dy = AVATAR_CY * s - deco_size // 2
-                canvas.alpha_composite(deco, (dx, dy))
-        except Exception:
-            pass
+                    with Image.open(bg_buf) as bg_img:
+                        bg_rgba = bg_img.convert("RGBA")
+                        try:
+                            fitted_bg = ImageOps.fit(bg_rgba, (bw, bh), method=Image.Resampling.LANCZOS)
+                            try:
+                                card_surface.paste(fitted_bg, (0, 0))
+                            finally:
+                                fitted_bg.close()
+                        finally:
+                            bg_rgba.close()
+                except Exception:
+                    has_bg = False
+                finally:
+                    bg_buf.close()
 
-    # 4. Centered Profile Information (Nickname -> @username -> optional Birthday)
-    show_bday = bool(prefs.get("show_birthday", True) and stats.get("birthday"))
-    if show_bday:
-        nick_yc = NICK_YC
-        user_yc = USER_YC
-    else:
-        # Vertically recenter Nickname + Username between avatar cutout bottom and stats panels
-        area_mid = (AVATAR_CY + CUTOUT_R + PANEL_Y0) / 2  # 495.5px
-        line_gap = USER_YC - NICK_YC  # 75px
-        nick_yc = int(round(area_mid - line_gap / 2))  # 458px
-        user_yc = nick_yc + line_gap  # 533px
+            grad = _build_vertical_gradient(bw, bh, bg_top_rgb, bg_bot_rgb, has_bg_image=has_bg)
+            try:
+                next_surface = Image.alpha_composite(card_surface, grad)
+                card_surface.close()
+                card_surface = next_surface
+            finally:
+                grad.close()
 
-    draw = ImageDraw.Draw(canvas)
-    text_max_w = (BODY_W - 120) * s
-    _draw_centered_text_auto(draw, AVATAR_CX * s, nick_yc * s, display_name, 60 * s, 36 * s, "bold", (*prim_rgb, 255), text_max_w)
-    _draw_centered_text_auto(draw, AVATAR_CX * s, user_yc * s, f"@{username}", 32 * s, 22 * s, "semibold", (*sec_rgb, 255), text_max_w)
+            # Subtle localized darkening behind profile text when a custom background is present
+            if has_bg:
+                scrim_raw = Image.new("RGBA", (bw, bh), (0, 0, 0, 0))
+                text_scrim = None
+                try:
+                    scdraw = ImageDraw.Draw(scrim_raw)
+                    scdraw.ellipse(
+                        (bw // 2 - 420 * s, 210 * s, bw // 2 + 420 * s, 530 * s),
+                        fill=(bg_bot_rgb[0], bg_bot_rgb[1], bg_bot_rgb[2], 105),
+                    )
+                    text_scrim = scrim_raw.filter(ImageFilter.GaussianBlur(radius=60 * s))
+                    next_surface = Image.alpha_composite(card_surface, text_scrim)
+                    card_surface.close()
+                    card_surface = next_surface
+                finally:
+                    if text_scrim is not None:
+                        text_scrim.close()
+                    scrim_raw.close()
 
-    if show_bday:
-        bday_font = _load_font(28 * s, weight="semibold")
-        bday_text = f"Birthday  •  {stats['birthday']}"
-        icon_s = 30 * s
-        gap = 12 * s
-        tw = draw.textlength(bday_text, font=bday_font)
-        total_w = icon_s + gap + tw
-        rx = int(round(AVATAR_CX * s - total_w / 2))
-        _draw_cake_icon(draw, rx, BDAY_YC * s - icon_s // 2, icon_s, (*sec_rgb, 255))
-        bb = draw.textbbox((0, 0), bday_text, font=bday_font)
-        ty = int(round(BDAY_YC * s - (bb[3] - bb[1]) / 2 - bb[1]))
-        draw.text((rx + icon_s + gap, ty), bday_text, font=bday_font, fill=(*sec_rgb, 255))
+            # Fine-grained matte noise texture ONLY on the card surface (never on text, icons, or avatar)
+            grained = _apply_fine_grain(card_surface, opacity=0.04)
+            card_surface.close()
+            card_surface = grained
 
-    # 5. Statistics Panels (Side-by-side Chat & Voice by default; centered single panel if filtered/overall)
-    c = stats["chat"]
-    v = stats["voice"]
-    t = stats["total"]
-    c_xp_str = "MAX LEVEL" if c["at_max"] else f"{c['xp_into_level']:,} / {c['xp_for_next']:,} XP"
-    v_xp_str = "MAX LEVEL" if v["at_max"] else f"{v['xp_into_level']:,} / {v['xp_for_next']:,} XP"
-    t_xp_str = "MAX LEVEL" if t["at_max"] else f"{t['xp_into_level']:,} / {t['xp_for_next']:,} XP"
+            # 2. Composite card surface through rounded body + concave transparent avatar cutout mask
+            body_mask = _build_card_body_mask(cw, ch, s)
+            full_surface = Image.new("RGBA", (cw, ch), (0, 0, 0, 0))
+            full_surface.paste(card_surface, (bx0, by0))
+            canvas.paste(full_surface, (0, 0), body_mask)
+        finally:
+            if full_surface is not None:
+                full_surface.close()
+            if body_mask is not None:
+                body_mask.close()
+            card_surface.close()
 
-    if view == "total":
-        single_w = (PANEL_W * 2 + PANEL_GAP) * s
-        _draw_stat_panel(
-            canvas, DUAL_LEFT_X0 * s, PANEL_Y0 * s, single_w, PANEL_H * s, s,
-            title="Overall Level",
-            level=t["level"],
-            row2_label="Messages & Voice",
-            row2_value=f"{stats['messages']:,}  •  {stats['voice_time']}",
-            row3_value=t_xp_str,
-            pct=t["pct"],
-            icon_type="chat",
-            accent_rgb=chat_rgb,
-            border_rgb=border_rgb,
-            primary_rgb=prim_rgb,
-            secondary_rgb=sec_rgb,
-            is_light=is_light,
-        )
-    elif view == "chat":
-        single_w = (PANEL_W * 2 + PANEL_GAP) * s
-        _draw_stat_panel(
-            canvas, DUAL_LEFT_X0 * s, PANEL_Y0 * s, single_w, PANEL_H * s, s,
-            title="Chat Level",
-            level=c["level"],
-            row2_label="Messages Sent",
-            row2_value=f"{stats['messages']:,}",
-            row3_value=c_xp_str,
-            pct=c["pct"],
-            icon_type="chat",
-            accent_rgb=chat_rgb,
-            border_rgb=border_rgb,
-            primary_rgb=prim_rgb,
-            secondary_rgb=sec_rgb,
-            is_light=is_light,
-        )
-    elif view == "voice":
-        single_w = (PANEL_W * 2 + PANEL_GAP) * s
-        _draw_stat_panel(
-            canvas, DUAL_LEFT_X0 * s, PANEL_Y0 * s, single_w, PANEL_H * s, s,
-            title="Voice Level",
-            level=v["level"],
-            row2_label="Time Spent in Voice",
-            row2_value=stats["voice_time"],
-            row3_value=v_xp_str,
-            pct=v["pct"],
-            icon_type="voice",
-            accent_rgb=voice_rgb,
-            border_rgb=border_rgb,
-            primary_rgb=prim_rgb,
-            secondary_rgb=sec_rgb,
-            is_light=is_light,
-        )
-    else:
-        _draw_stat_panel(
-            canvas, DUAL_LEFT_X0 * s, PANEL_Y0 * s, PANEL_W * s, PANEL_H * s, s,
-            title="Chat Level",
-            level=c["level"],
-            row2_label="Messages Sent",
-            row2_value=f"{stats['messages']:,}",
-            row3_value=c_xp_str,
-            pct=c["pct"],
-            icon_type="chat",
-            accent_rgb=chat_rgb,
-            border_rgb=border_rgb,
-            primary_rgb=prim_rgb,
-            secondary_rgb=sec_rgb,
-            is_light=is_light,
-        )
-        _draw_stat_panel(
-            canvas, DUAL_RIGHT_X0 * s, PANEL_Y0 * s, PANEL_W * s, PANEL_H * s, s,
-            title="Voice Level",
-            level=v["level"],
-            row2_label="Time Spent in Voice",
-            row2_value=stats["voice_time"],
-            row3_value=v_xp_str,
-            pct=v["pct"],
-            icon_type="voice",
-            accent_rgb=voice_rgb,
-            border_rgb=border_rgb,
-            primary_rgb=prim_rgb,
-            secondary_rgb=sec_rgb,
-            is_light=is_light,
-        )
+        # 3. Floating circular avatar (zero border, ring, shadow, or glow; genuine alpha gap)
+        av_d = AVATAR_DIAM * s
+        av_x = (AVATAR_CX - AVATAR_R) * s
+        av_y = (AVATAR_CY - AVATAR_R) * s
+        av_mask = Image.new("L", (av_d, av_d), 0)
+        try:
+            ImageDraw.Draw(av_mask).ellipse((0, 0, av_d - 1, av_d - 1), fill=255)
+            pasted_av = False
+            if avatar_bytes:
+                av_buf = io.BytesIO(avatar_bytes)
+                try:
+                    with Image.open(av_buf) as av_img:
+                        av_rgba = av_img.convert("RGBA")
+                        try:
+                            av = ImageOps.fit(av_rgba, (av_d, av_d), method=Image.Resampling.LANCZOS)
+                            try:
+                                canvas.paste(av, (av_x, av_y), av_mask)
+                                pasted_av = True
+                            finally:
+                                av.close()
+                        finally:
+                            av_rgba.close()
+                except Exception:
+                    pasted_av = False
+                finally:
+                    av_buf.close()
+            if not pasted_av:
+                fallback_av = Image.new("RGBA", (av_d, av_d), (*bg_top_rgb, 255))
+                try:
+                    canvas.paste(fallback_av, (av_x, av_y), av_mask)
+                finally:
+                    fallback_av.close()
+        finally:
+            av_mask.close()
 
-    # 6. Downsample 2x -> 1400x1120 crisp transparent PNG
-    final_img = canvas.resize((CARD_WIDTH, CARD_HEIGHT), Image.Resampling.LANCZOS)
-    out = io.BytesIO()
-    final_img.save(out, format="PNG")
-    return out.getvalue()
+        # 3b. Optional Avatar Decoration as a separate unclipped transparent layer above the avatar
+        if decoration_bytes and prefs.get("show_avatar_decoration", True):
+            deco_buf = io.BytesIO(decoration_bytes)
+            try:
+                with Image.open(deco_buf) as deco_img:
+                    try:
+                        deco_img.seek(0)  # Static first frame for animated APNG decorations
+                    except EOFError:
+                        pass
+                    deco_size = int(round(AVATAR_DIAM * 1.2)) * s  # Discord's standard 1.2x decoration scale
+                    deco_rgba = deco_img.convert("RGBA")
+                    try:
+                        deco = deco_rgba.resize((deco_size, deco_size), Image.Resampling.LANCZOS)
+                        try:
+                            dx = AVATAR_CX * s - deco_size // 2
+                            dy = AVATAR_CY * s - deco_size // 2
+                            canvas.alpha_composite(deco, (dx, dy))
+                        finally:
+                            deco.close()
+                    finally:
+                        deco_rgba.close()
+            except Exception:
+                pass
+            finally:
+                deco_buf.close()
+
+        # 4. Centered Profile Information (Nickname -> @username -> optional Birthday)
+        show_bday = bool(prefs.get("show_birthday", True) and stats.get("birthday"))
+        if show_bday:
+            nick_yc = NICK_YC
+            user_yc = USER_YC
+        else:
+            # Vertically recenter Nickname + Username between avatar cutout bottom and stats panels
+            area_mid = (AVATAR_CY + CUTOUT_R + PANEL_Y0) / 2  # 495.5px
+            line_gap = USER_YC - NICK_YC  # 75px
+            nick_yc = int(round(area_mid - line_gap / 2))  # 458px
+            user_yc = nick_yc + line_gap  # 533px
+
+        draw = ImageDraw.Draw(canvas)
+        text_max_w = (BODY_W - 120) * s
+        _draw_centered_text_auto(draw, AVATAR_CX * s, nick_yc * s, display_name, 60 * s, 36 * s, "bold", (*prim_rgb, 255), text_max_w)
+        _draw_centered_text_auto(draw, AVATAR_CX * s, user_yc * s, f"@{username}", 32 * s, 22 * s, "semibold", (*sec_rgb, 255), text_max_w)
+
+        if show_bday:
+            bday_font = _load_font(28 * s, weight="semibold")
+            bday_text = f"Birthday  •  {stats['birthday']}"
+            icon_s = 30 * s
+            gap = 12 * s
+            tw = draw.textlength(bday_text, font=bday_font)
+            total_w = icon_s + gap + tw
+            rx = int(round(AVATAR_CX * s - total_w / 2))
+            _draw_cake_icon(draw, rx, BDAY_YC * s - icon_s // 2, icon_s, (*sec_rgb, 255))
+            bb = draw.textbbox((0, 0), bday_text, font=bday_font)
+            ty = int(round(BDAY_YC * s - (bb[3] - bb[1]) / 2 - bb[1]))
+            draw.text((rx + icon_s + gap, ty), bday_text, font=bday_font, fill=(*sec_rgb, 255))
+
+        # 5. Statistics Panels (Side-by-side Chat & Voice by default; centered single panel if filtered/overall)
+        c = stats["chat"]
+        v = stats["voice"]
+        t = stats["total"]
+        c_xp_str = "MAX LEVEL" if c["at_max"] else f"{c['xp_into_level']:,} / {c['xp_for_next']:,} XP"
+        v_xp_str = "MAX LEVEL" if v["at_max"] else f"{v['xp_into_level']:,} / {v['xp_for_next']:,} XP"
+        t_xp_str = "MAX LEVEL" if t["at_max"] else f"{t['xp_into_level']:,} / {t['xp_for_next']:,} XP"
+
+        if view == "total":
+            single_w = (PANEL_W * 2 + PANEL_GAP) * s
+            _draw_stat_panel(
+                canvas, DUAL_LEFT_X0 * s, PANEL_Y0 * s, single_w, PANEL_H * s, s,
+                title="Overall Level",
+                level=t["level"],
+                row2_label="Messages & Voice",
+                row2_value=f"{stats['messages']:,}  •  {stats['voice_time']}",
+                row3_value=t_xp_str,
+                pct=t["pct"],
+                icon_type="chat",
+                accent_rgb=chat_rgb,
+                border_rgb=border_rgb,
+                primary_rgb=prim_rgb,
+                secondary_rgb=sec_rgb,
+                is_light=is_light,
+            )
+        elif view == "chat":
+            single_w = (PANEL_W * 2 + PANEL_GAP) * s
+            _draw_stat_panel(
+                canvas, DUAL_LEFT_X0 * s, PANEL_Y0 * s, single_w, PANEL_H * s, s,
+                title="Chat Level",
+                level=c["level"],
+                row2_label="Messages Sent",
+                row2_value=f"{stats['messages']:,}",
+                row3_value=c_xp_str,
+                pct=c["pct"],
+                icon_type="chat",
+                accent_rgb=chat_rgb,
+                border_rgb=border_rgb,
+                primary_rgb=prim_rgb,
+                secondary_rgb=sec_rgb,
+                is_light=is_light,
+            )
+        elif view == "voice":
+            single_w = (PANEL_W * 2 + PANEL_GAP) * s
+            _draw_stat_panel(
+                canvas, DUAL_LEFT_X0 * s, PANEL_Y0 * s, single_w, PANEL_H * s, s,
+                title="Voice Level",
+                level=v["level"],
+                row2_label="Time Spent in Voice",
+                row2_value=stats["voice_time"],
+                row3_value=v_xp_str,
+                pct=v["pct"],
+                icon_type="voice",
+                accent_rgb=voice_rgb,
+                border_rgb=border_rgb,
+                primary_rgb=prim_rgb,
+                secondary_rgb=sec_rgb,
+                is_light=is_light,
+            )
+        else:
+            _draw_stat_panel(
+                canvas, DUAL_LEFT_X0 * s, PANEL_Y0 * s, PANEL_W * s, PANEL_H * s, s,
+                title="Chat Level",
+                level=c["level"],
+                row2_label="Messages Sent",
+                row2_value=f"{stats['messages']:,}",
+                row3_value=c_xp_str,
+                pct=c["pct"],
+                icon_type="chat",
+                accent_rgb=chat_rgb,
+                border_rgb=border_rgb,
+                primary_rgb=prim_rgb,
+                secondary_rgb=sec_rgb,
+                is_light=is_light,
+            )
+            _draw_stat_panel(
+                canvas, DUAL_RIGHT_X0 * s, PANEL_Y0 * s, PANEL_W * s, PANEL_H * s, s,
+                title="Voice Level",
+                level=v["level"],
+                row2_label="Time Spent in Voice",
+                row2_value=stats["voice_time"],
+                row3_value=v_xp_str,
+                pct=v["pct"],
+                icon_type="voice",
+                accent_rgb=voice_rgb,
+                border_rgb=border_rgb,
+                primary_rgb=prim_rgb,
+                secondary_rgb=sec_rgb,
+                is_light=is_light,
+            )
+
+        # 6. Downsample 2x -> 1400x1120 crisp transparent PNG
+        final_img = canvas.resize((CARD_WIDTH, CARD_HEIGHT), Image.Resampling.LANCZOS)
+        out = io.BytesIO()
+        try:
+            final_img.save(out, format="PNG")
+            return out.getvalue()
+        finally:
+            out.close()
+            final_img.close()
+    finally:
+        canvas.close()
 
 
 # ==============================================================================
 # PUBLIC ENTRYPOINT FOR /rank
 # ==============================================================================
+
+async def _load_custom_background(user_id: int, prefs: dict, db) -> tuple[bytes | None, str | None, str | None]:
+    """Load custom background from LRU cache or disk, lazily migrating legacy MongoDB bg_jpeg blobs.
+
+    Returns (bg_bytes, dominant_color_hex, bg_file_ref).
+    """
+    bg_file = prefs.get("bg_file")
+    dominant_color = prefs.get("bg_dominant_color")
+
+    if bg_file:
+        cache_key = f"{user_id}:{bg_file}"
+        cached = _bg_cache.get(cache_key)
+        if cached is not None:
+            return cached[0], dominant_color or cached[1], bg_file
+
+        _acquire_bg_ref(bg_file)
+        try:
+            data = await asyncio.to_thread(_read_bg_file_sync, bg_file)
+        except Exception:
+            _release_bg_ref(bg_file)
+            return None, None, None
+        _release_bg_ref(bg_file)
+
+        if data:
+            if not dominant_color:
+                async with _image_semaphore:
+                    dominant_color = await asyncio.to_thread(_extract_dominant_color, data)
+                if dominant_color:
+                    await db[COLLECTION_NAME].update_one(
+                        {"_id": _card_doc_id(user_id)},
+                        {"$set": {"bg_dominant_color": dominant_color}},
+                    )
+                    prefs["bg_dominant_color"] = dominant_color
+            _bg_cache.set(cache_key, data, dominant_color)
+            return data, dominant_color, bg_file
+        return None, None, None
+
+    # Seamless one-time migration for legacy docs that still store raw bg_jpeg bytes in MongoDB
+    legacy = await db[COLLECTION_NAME].find_one(
+        {"_id": _card_doc_id(user_id), "bg_jpeg": {"$type": "binData"}},
+        projection={"bg_jpeg": 1},
+    )
+    if not legacy or not legacy.get("bg_jpeg"):
+        return None, None, None
+
+    legacy_bytes: bytes = bytes(legacy["bg_jpeg"])
+    legacy = None
+    try:
+        new_bg_file, bg_size, bg_hash = await asyncio.to_thread(_write_bg_file_sync, user_id, legacy_bytes)
+        async with _image_semaphore:
+            dominant_color = await asyncio.to_thread(_extract_dominant_color, legacy_bytes)
+        await db[COLLECTION_NAME].update_one(
+            {"_id": _card_doc_id(user_id)},
+            {
+                "$set": {
+                    "bg_file": new_bg_file,
+                    "bg_size": bg_size,
+                    "bg_hash": bg_hash,
+                    "bg_dominant_color": dominant_color,
+                },
+                "$unset": {"bg_jpeg": ""},
+            },
+        )
+        prefs["bg_file"] = new_bg_file
+        prefs["bg_size"] = bg_size
+        prefs["bg_hash"] = bg_hash
+        prefs["bg_dominant_color"] = dominant_color
+        _bg_cache.set(f"{user_id}:{new_bg_file}", legacy_bytes, dominant_color)
+        return legacy_bytes, dominant_color, new_bg_file
+    except Exception:
+        return legacy_bytes, None, None
+
 
 async def generate_rank_card_file(
     member: discord.Member,
@@ -1272,81 +1765,117 @@ async def generate_rank_card_file(
     }
 
     prefs = await get_card_prefs(member.id)
+    need_auto_color = (prefs.get("theme", "auto") == "auto") and not prefs.get("bg_color")
 
-    avatar_bytes = None
+    avatar_bytes: bytes | None = None
+    avatar_color: str | None = None
+    active_bg_bytes: bytes | None = None
+    bg_color_auto: str | None = None
+    bg_file_ref: str | None = None
+    decoration_bytes: bytes | None = None
+    png_bytes: bytes | None = None
+
     try:
-        avatar_bytes = await member.display_avatar.replace(size=512, format="png").read()
-    except Exception:
-        pass
+        # Avatar (cached & deduplicated)
+        av_asset = member.display_avatar
+        av_key = f"avatar:{member.id}:{av_asset.key}"
+        avatar_bytes, avatar_color = await _fetch_asset_cached(
+            av_asset,
+            av_key,
+            size=512,
+            format_name="png",
+            extract_color=need_auto_color,
+        )
 
-    # Background Image Priority:
-    # 1. Custom uploaded background
-    # 2. Server-specific Discord profile banner
-    # 3. Global Discord profile banner
-    # 4. None (card colour gradient with fine grain)
-    fetched_user = None
-    active_bg_bytes: bytes | None = prefs.get("bg_jpeg") or None
-    if not active_bg_bytes:
-        guild_banner = getattr(member, "guild_banner", None)
-        if guild_banner is not None:
+        # Background Image Priority:
+        # 1. Custom uploaded background (disk + bounded LRU cache + stored dominant colour)
+        # 2. Server-specific Discord profile banner
+        # 3. Global Discord profile banner
+        # 4. None (card colour gradient with fine grain)
+        fetched_user = None
+        active_bg_bytes, bg_color_auto, bg_file_ref = await _load_custom_background(member.id, prefs, db)
+
+        if not active_bg_bytes:
+            guild_banner = getattr(member, "guild_banner", None)
+            if guild_banner is not None:
+                gb_key = f"banner:guild:{member.id}:{guild_banner.key}"
+                active_bg_bytes, bg_color_auto = await _fetch_asset_cached(
+                    guild_banner,
+                    gb_key,
+                    size=1024,
+                    format_name="png",
+                    extract_color=need_auto_color,
+                )
+
+        if not active_bg_bytes and bot is not None:
             try:
-                active_bg_bytes = await guild_banner.replace(size=1024, format="png").read()
+                fetched_user = await bot.fetch_user(member.id)
+                if fetched_user.banner is not None:
+                    ub_key = f"banner:user:{member.id}:{fetched_user.banner.key}"
+                    active_bg_bytes, bg_color_auto = await _fetch_asset_cached(
+                        fetched_user.banner,
+                        ub_key,
+                        size=1024,
+                        format_name="png",
+                        extract_color=need_auto_color,
+                    )
             except Exception:
                 active_bg_bytes = None
-    if not active_bg_bytes and bot is not None:
-        try:
-            fetched_user = await bot.fetch_user(member.id)
-            if fetched_user.banner is not None:
-                active_bg_bytes = await fetched_user.banner.replace(size=1024, format="png").read()
-        except Exception:
-            active_bg_bytes = None
 
-    # Avatar Decoration Priority (server-specific over global, static PNG frame)
-    decoration_bytes: bytes | None = None
-    if prefs.get("show_avatar_decoration", True):
-        deco_asset = getattr(member, "guild_avatar_decoration", None) or getattr(member, "avatar_decoration", None)
-        if deco_asset is None and bot is not None:
-            if fetched_user is None:
-                try:
-                    fetched_user = await bot.fetch_user(member.id)
-                except Exception:
-                    fetched_user = None
-            if fetched_user is not None:
-                deco_asset = getattr(fetched_user, "avatar_decoration", None)
-        if deco_asset is not None:
-            try:
-                decoration_bytes = await deco_asset.with_format("png").read()
-            except Exception:
-                try:
-                    decoration_bytes = await deco_asset.read()
-                except Exception:
-                    decoration_bytes = None
+        # Avatar Decoration Priority (server-specific over global, static PNG frame, cached)
+        if prefs.get("show_avatar_decoration", True):
+            deco_asset = getattr(member, "guild_avatar_decoration", None) or getattr(member, "avatar_decoration", None)
+            if deco_asset is None and bot is not None:
+                if fetched_user is None:
+                    try:
+                        fetched_user = await bot.fetch_user(member.id)
+                    except Exception:
+                        fetched_user = None
+                if fetched_user is not None:
+                    deco_asset = getattr(fetched_user, "avatar_decoration", None)
+            if deco_asset is not None:
+                deco_key = f"deco:{member.id}:{deco_asset.key}"
+                decoration_bytes, _ = await _fetch_asset_cached(
+                    deco_asset,
+                    deco_key,
+                    format_name="png",
+                    extract_color=False,
+                )
 
-    display_mode = get_display_mode()
-    if display_mode == "overall":
-        effective_view = "total"
-    elif view in ("auto", "all", "total"):
-        effective_view = "chat_voice"
-    elif view in ("chat", "voice"):
-        effective_view = view
-    else:
-        effective_view = "chat_voice"
+        display_mode = get_display_mode()
+        if display_mode == "overall":
+            effective_view = "total"
+        elif view in ("auto", "all", "total"):
+            effective_view = "chat_voice"
+        elif view in ("chat", "voice"):
+            effective_view = view
+        else:
+            effective_view = "chat_voice"
 
-    display_name = getattr(member, "nick", None) or member.display_name or member.name
+        display_name = getattr(member, "nick", None) or member.display_name or member.name
 
-    png_bytes = await asyncio.to_thread(
-        _render_card_sync,
-        display_name,
-        member.name,
-        avatar_bytes,
-        effective_view,
-        stats,
-        prefs,
-        active_bg_bytes,
-        decoration_bytes,
-    )
+        async with _image_semaphore:
+            png_bytes = await asyncio.to_thread(
+                _render_card_sync,
+                display_name,
+                member.name,
+                avatar_bytes,
+                effective_view,
+                stats,
+                prefs,
+                active_bg_bytes,
+                decoration_bytes,
+                bg_color_auto,
+                avatar_color,
+            )
 
-    return True, discord.File(io.BytesIO(png_bytes), filename=f"rank_{member.id}.png")
+        return True, discord.File(io.BytesIO(png_bytes), filename=f"rank_{member.id}.png")
+    finally:
+        avatar_bytes = None
+        active_bg_bytes = None
+        decoration_bytes = None
+        png_bytes = None
+        bg_file_ref = None
 
 
 # ==============================================================================
@@ -1536,6 +2065,7 @@ class RankCardSetView(OwnedLayoutView):
         save_btn = discord.ui.Button(label="Confirm & Save", style=discord.ButtonStyle.success)
 
         async def on_exit(interaction: discord.Interaction) -> None:
+            self.draft.clear()
             self.stop()
             await interaction.response.edit_message(
                 view=v2_card("✖️ Closed rank card customization without saving.", accent=discord.Color.light_grey())
@@ -1555,11 +2085,12 @@ class RankCardSetView(OwnedLayoutView):
                     show_birthday=self.draft.get("show_birthday"),
                     show_avatar_decoration=self.draft.get("show_avatar_decoration"),
                 )
+                saved_theme = _THEME_LABELS.get(self.draft.get("theme", "auto"), "Auto (From Banner / Avatar)")
+                saved_bday = "Visible" if self.draft.get("show_birthday", True) else "Hidden"
+                saved_deco = "Visible" if self.draft.get("show_avatar_decoration", True) else "Hidden"
+                self.draft.clear()
                 self.stop()
                 if ok:
-                    saved_theme = _THEME_LABELS.get(self.draft.get("theme", "auto"), "Auto (From Banner / Avatar)")
-                    saved_bday = "Visible" if self.draft.get("show_birthday", True) else "Hidden"
-                    saved_deco = "Visible" if self.draft.get("show_avatar_decoration", True) else "Hidden"
                     summary = (
                         f"✅ **Saved your rank card settings!**\n"
                         f"Theme: **{saved_theme}** • Birthday: **{saved_bday}** • Avatar Decoration: **{saved_deco}**\n"
@@ -1580,6 +2111,10 @@ class RankCardSetView(OwnedLayoutView):
         container.add_item(discord.ui.ActionRow(exit_btn, save_btn))
 
         self.add_item(container)
+
+    async def on_timeout(self) -> None:
+        self.draft.clear()
+        await super().on_timeout()
 
 
 async def build_rankcard_set_panel(owner_id: int) -> tuple[bool, discord.ui.LayoutView | str]:
