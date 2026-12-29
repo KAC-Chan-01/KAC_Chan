@@ -940,9 +940,9 @@ async def build_level_view(member: discord.Member, view: str = "auto") -> tuple[
 
 
 _LEADERBOARD_FIELDS = {
-    "total": ("total_xp", "total_level", "🏆 Overall Leaderboard (Chat + Voice)"),
-    "chat": ("chat_xp", "chat_level", "💬 Chat XP Leaderboard"),
-    "voice": ("voice_xp", "voice_level", "🎙️ Voice XP Leaderboard"),
+    "total": ("total_xp", "total_level", "🏆 Overall Leaderboard"),
+    "chat": ("chat_xp", "chat_level", "💬 Chat Leaderboard"),
+    "voice": ("voice_xp", "voice_level", "🎙️ Voice Leaderboard"),
 }
 
 
@@ -979,21 +979,11 @@ async def _fetch_leaderboard_page(
     for idx, doc in enumerate(rows, start=skip + 1):
         uid = int(doc["user_id"])
         member = guild.get_member(uid)
-        name = f"@{discord.utils.escape_markdown(member.name)}" if member else f"User {uid}"
+        name = f"<@{uid}>"
         xp_val = int(doc.get(xp_field, 0))
         lvl_val = int(doc.get(lvl_field, level_for_xp(category, xp_val)))
         prefix = medals.get(idx, f"**#{idx}**")
-
-        if category == "total":
-            c_xp = int(doc.get("chat_xp", 0))
-            v_xp = int(doc.get("voice_xp", 0))
-            lines.append(f"{prefix} {name} • **Level {lvl_val}** (`{xp_val:,} XP` • 💬 {c_xp:,} | 🎙️ {v_xp:,})")
-        elif category == "voice":
-            v_time = _format_voice_time(int(doc.get("voice_ms", 0)))
-            lines.append(f"{prefix} {name} • **Level {lvl_val}** (`{xp_val:,} XP` • {v_time})")
-        else:
-            msgs = int(doc.get("total_messages", 0))
-            lines.append(f"{prefix} {name} • **Level {lvl_val}** (`{xp_val:,} XP` • {msgs:,} msgs)")
+        lines.append(f"{prefix} {name} • **Level {lvl_val}**")
 
     return True, {
         "title": title,
@@ -1076,7 +1066,7 @@ class LeaderboardView(OwnedLayoutView):
         container.add_item(discord.ui.TextDisplay(data["body"]))
         container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
         container.add_item(
-            discord.ui.TextDisplay(f"-# Page {page}/{max_page} • {total_users} ranked member(s)")
+            discord.ui.TextDisplay(f"-# Page {page} out of {max_page}")
         )
 
         if max_page > 1:
