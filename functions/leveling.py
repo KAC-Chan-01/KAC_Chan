@@ -1262,9 +1262,9 @@ async def admin_modify_xp(member: discord.Member, category: str, delta: int) -> 
     return (
         True,
         f"{action} **{abs(delta):,} {category.title()} XP** for {member.mention}.\n"
-        f"Now: **Chat** Lv.{updated['chat_level']} ({updated['chat_xp']:,} XP) | "
-        f"**Voice** Lv.{updated['voice_level']} ({updated['voice_xp']:,} XP) | "
-        f"**Total** Lv.{updated['total_level']} ({updated['total_xp']:,} XP)",
+        f"Now: **Chat** Level {updated['chat_level']} ({updated['chat_xp']:,} XP) | "
+        f"**Voice** Level {updated['voice_level']} ({updated['voice_xp']:,} XP) | "
+        f"**Total** Level {updated['total_level']} ({updated['total_xp']:,} XP)",
     )
 
 
@@ -1749,7 +1749,7 @@ async def sync_all_rewards(guild: discord.Guild) -> tuple[bool, str]:
         r = guild.get_role(int(entry["role_id"]))
         ok, err = _is_role_manageable(guild, r)
         if not ok:
-            warnings.append(f"• {entry['category'].title()} Lv.{entry['level']} (<@&{entry['role_id']}>): {err}")
+            warnings.append(f"• {entry['category'].title()} Level {entry['level']} (<@&{entry['role_id']}>): {err}")
 
     docs_by_uid: dict[int, dict] = {}
     async for doc in col.find({"type": "member"}):
@@ -1945,8 +1945,8 @@ class XpConfigView(OwnedLayoutView):
                 summary = (
                     f"✅ **Saved leveling configuration!**\n"
                     f"Display Mode: **{mode_lbl}**\n"
-                    f"Chat XP: **{chat['min_xp']} XP/msg** • Cooldown: **{chat['cooldown_sec']}s** • "
-                    f"Min Len: **{chat['min_length']}** • Dup Guard: **{'ON' if chat.get('duplicate_guard', True) else 'OFF'}**\n"
+                    f"Chat XP: **{chat['min_xp']} XP per message** • Cooldown: **{chat['cooldown_sec']}s** • "
+                    f"Minimum Length: **{chat['min_length']}** • Duplicate Guard: **{'ON' if chat.get('duplicate_guard', True) else 'OFF'}**\n"
                     f"Voice XP: **{voice['xp_per_interval']} XP** per **{_voice_interval_label(int(voice.get('interval_sec', 60)))}**"
                     f"{synced_note}"
                 )
@@ -1984,7 +1984,7 @@ class XpConfigView(OwnedLayoutView):
                     f"-# Controls what `/level`, `/leaderboard`, and `/rank` show to members.\n\n"
                     f"**💬 Chat XP ({'ON' if chat.get('enabled', True) else 'OFF'})**\n"
                     f"XP/msg: **{chat['min_xp']}** • Cooldown: **{chat['cooldown_sec']}s** • "
-                    f"Min length: **{chat['min_length']}** • Dup guard: **{'ON' if chat.get('duplicate_guard', True) else 'OFF'}**\n"
+                    f"Minimum length: **{chat['min_length']}** • Duplicate guard: **{'ON' if chat.get('duplicate_guard', True) else 'OFF'}**\n"
                     f"Excluded channels: {chat_excl_ch}\n"
                     f"Excluded roles: {chat_excl_rl}\n\n"
                     f"**🎙️ Voice XP ({'ON' if voice.get('enabled', True) else 'OFF'})**\n"
@@ -2052,7 +2052,7 @@ class XpConfigView(OwnedLayoutView):
                     ok, _ = _is_role_manageable(self.guild, self.guild.get_role(rid))
                     if not ok:
                         warn = " ⚠️"
-                reward_lines.append(f"**{entry['category'].title()} Lv.{entry['level']}** → <@&{rid}>{warn}")
+                reward_lines.append(f"**{entry['category'].title()} Level {entry['level']}** → <@&{rid}>{warn}")
 
             container.add_item(
                 discord.ui.TextDisplay(
@@ -2077,7 +2077,7 @@ class XpConfigView(OwnedLayoutView):
                 discord.ui.TextDisplay(
                     f"**💬 Chat XP Settings**\n"
                     f"XP/msg: **{cur_xp}** • Cooldown: **{cur_cd}s** • "
-                    f"Min length: **{cur_len}** • Dup guard: **{'ON' if cur_dup else 'OFF'}**\n"
+                    f"Minimum length: **{cur_len}** • Duplicate guard: **{'ON' if cur_dup else 'OFF'}**\n"
                     f"Excluded channels: {', '.join(f'<#{c}>' for c in cur_ch) or 'None'}\n"
                     f"Excluded roles: {', '.join(f'<@&{r}>' for r in cur_rl) or 'None'}"
                 )

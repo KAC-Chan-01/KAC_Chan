@@ -590,7 +590,7 @@ def _render_card_sync(
         draw.text((cx0, py0 + 62), tag_clean, font=f_tag, fill=muted_rgb)
 
         c = stats["chat"]
-        c_left = f"CHAT  Lv.{c['level']}  (#{c['rank']})"
+        c_left = f"CHAT  Level {c['level']}  (#{c['rank']})"
         c_right = "MAX LEVEL" if c["at_max"] else f"{c['xp_into_level']:,} / {c['xp_for_next']:,} XP  ({c['pct']:.0f}%)"
         c_left, c_right = _fit_left_right_text(draw, c_left, c_right, f_label, f_small, cw)
         draw.text((cx0, py0 + 102), c_left, font=f_label, fill=text_rgb)
@@ -598,7 +598,7 @@ def _render_card_sync(
         _draw_progress_bar(canvas, (cx0, py0 + 129, cx1, py0 + 151), c["pct"], track_rgb, accent_rgb, bar_style)
 
         v = stats["voice"]
-        v_left = f"VOICE  Lv.{v['level']}  (#{v['rank']})"
+        v_left = f"VOICE  Level {v['level']}  (#{v['rank']})"
         v_right = "MAX LEVEL" if v["at_max"] else f"{v['xp_into_level']:,} / {v['xp_for_next']:,} XP  ({v['pct']:.0f}%)"
         v_left, v_right = _fit_left_right_text(draw, v_left, v_right, f_label, f_small, cw)
         draw.text((cx0, py0 + 169), v_left, font=f_label, fill=text_rgb)
@@ -609,7 +609,7 @@ def _render_card_sync(
     else:
         primary_key = "total" if view in ("all", "total") else view
         primary = stats[primary_key]
-        rank_text = f"#{primary['rank']}   LV.{primary['level']}"
+        rank_text = f"#{primary['rank']}   Level {primary['level']}"
         rank_w = int(draw.textlength(rank_text, font=f_rank))
 
         avail_name_w = max(120, cw - rank_w - 20)
@@ -635,13 +635,13 @@ def _render_card_sync(
     # Optional bottom stat pills (strictly clipped to cx1)
     pills = []
     if prefs.get("show_messages", True):
-        pills.append(f"Msgs: {stats['messages']:,}")
+        pills.append(f"Messages: {stats['messages']:,}")
     if prefs.get("show_voice", True):
-        pills.append(f"VC: {stats['voice_time']}")
+        pills.append(f"Voice: {stats['voice_time']}")
     if prefs.get("show_joined", True) and stats.get("joined"):
         pills.append(f"Joined: {stats['joined']}")
     if prefs.get("show_birthday", True) and stats.get("birthday"):
-        pills.append(f"Bday: {stats['birthday']}")
+        pills.append(f"Birthday: {stats['birthday']}")
 
     px = cx0
     for pill_text in pills:
