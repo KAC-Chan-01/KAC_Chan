@@ -30,6 +30,11 @@ from functions.birthdays import (
     start_birthday_loop,
     sync_ntp_time,
 )
+from functions.bot_config import (
+    build_bot_config_view,
+    check_command_channel_allowed,
+    ensure_bot_config_sections,
+)
 from functions.database import check_db_on_startup, close_db, get_db
 from functions.honeypot import (
     build_honeypot_config_view,
@@ -99,9 +104,20 @@ intents.voice_states = True
 intents.message_content = True
 intents.members = True
 
+class KacCommandTree(app_commands.CommandTree):
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        return await check_command_channel_allowed(interaction)
+
+    async def on_error(self, interaction: discord.Interaction, error: app_commands.AppCommandError) -> None:
+        if isinstance(error, app_commands.CheckFailure) and interaction.response.is_done():
+            return
+        await super().on_error(interaction, error)
+
+
 client = commands.Bot(
     command_prefix="+",
     intents=intents,
+    tree_cls=KacCommandTree,
     status=discord.Status.idle,
     activity=discord.CustomActivity(name="I wasn't waiting... ♥"),
 )
@@ -134,6 +150,7 @@ async def on_ready():
     if not synced_once:
         db_ok = await check_db_on_startup(client, MONGO_URI, MONGO_DB)
         if db_ok:
+            await ensure_bot_config_sections()
             await ensure_birthday_sections()
             await ensure_persona_sections()
             await ensure_role_sections()
@@ -350,8 +367,8 @@ async def birthday_calendar(interaction: discord.Interaction, days: app_commands
         await interaction.response.send_message(view=v2_error(result), ephemeral=True)
 
 
-@bday_admin_group.command(name="set", description="Configure birthday announcement channel, role, and ping time")
-async def birthday_set(interaction: discord.Interaction):
+@bday_admin_group.command(name="config", description="Configure birthday announcement channel, role, and ping time")
+async def birthday_config(interaction: discord.Interaction):
     if not interaction.user.guild_permissions.administrator:
         return await _deny_admin(interaction)
     ok, result = await build_birthday_config_panel(interaction.user.id)
@@ -776,6 +793,27 @@ client.tree.add_command(honeypot_group)
 
 
 # 8. Utility & Admin Commands
+bot_group = app_commands.Group(
+    name="bot",
+    description="Configure bot-wide settings",
+    guild_only=True,
+    default_permissions=discord.Permissions(administrator=True),
+)
+
+
+@bot_group.command(name="config", description="Configure allowed channels for user commands and bot settings")
+async def bot_config(interaction: discord.Interaction):
+    if not isinstance(interaction.user, discord.Member) or not interaction.user.guild_permissions.administrator:
+        return await _deny_admin(interaction)
+    view = build_bot_config_view(interaction.guild, interaction.user.id)
+    await interaction.response.send_message(view=view, ephemeral=True)
+    if isinstance(view, OwnedLayoutView):
+        view.message = await interaction.original_response()
+
+
+client.tree.add_command(bot_group)
+
+
 @client.tree.command(name="ping", description="Check latency")
 async def ping(interaction: discord.Interaction):
     latency_ms = round(client.latency * 1000)
@@ -817,7 +855,7 @@ async def help_cmd(interaction: discord.Interaction):
                 f"{_row('/birthday view', '/calendar')}\n"
                 f"{_row('/birthday modify', '/birthday remove')}\n"
                 "Admin:\n"
-                f"{_row('/bday set', '/bday test')}\n"
+                f"{_row('/bday config', '/bday test')}\n"
                 f"{_row('/bday message add', '/bday message edit')}\n"
                 f"{_row('/bday message list', '/bday message remove')}"
             ),
@@ -836,7 +874,7 @@ async def help_cmd(interaction: discord.Interaction):
             (
                 "**🛠️ Utility & Admin Tools**\n"
                 f"User: {_row('/ping', '/toss', '/help')}\n"
-                f"Admin: {_row('/status', '/hello', '/getuser', '/getuserpic', '/say')}"
+                f"Admin: {_row('/bot config', '/status', '/hello', '/getuser', '/getuserpic', '/say')}"
             ),
             (
                 "**🛡️ Honeypot**\n"
@@ -844,7 +882,7 @@ async def help_cmd(interaction: discord.Interaction):
                 f"{_row('/honeypot config', '/honeypot list', '/honeypot logs')}"
             ),
         ]
-        footer = "37 total commands • 13 User | 24 Admin"
+        footer = "38 total commands • 13 User | 25 Admin"
     else:
         sections = [
             "**🎭 Auto Roles**\n*Use the posted role dropdown/buttons & remove button*",
