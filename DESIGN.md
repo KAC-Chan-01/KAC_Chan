@@ -108,3 +108,28 @@ Feature-specific emojis (such as custom emojis on Anniversary Role buttons and `
 1. **`/say`**: Intentionally sends raw plain text (`channel.send(message)`) so admins can speak naturally as KAC Chan without card chrome.
 2. **Discord Modals** (`discord.ui.Modal`): Native Discord popup form response required for free-text inputs (`/basic roles set`, `/anniversary roles set`, and the `Enter Description` modal inside `/basic roles modify` / `/anniversary roles modify`).
 3. **Rank Cards (`/rank`, `/rankcard set`, `/rankcard bg`, `/rankcard reset` in `functions/rank_card.py`)**: Intentionally left untouched per user instruction; may be migrated to Components V2 (`Container` + `MediaGallery`) in a future pass.
+
+---
+
+## 8. Hosting Prerequisites (Proxmox Linux LXC)
+
+One-time setup checklist before hosting or moving KAC Chan onto a fresh Proxmox Linux LXC:
+
+### System Packages & Fonts
+- **Rank Card Unicode fallback fonts** (required by Pillow so non-Latin names like Bengali, Hindi/Devanagari, Japanese, Chinese, Korean, Arabic, and symbols don't render as `□` boxes):
+  ```bash
+  sudo apt update && sudo apt install -y fonts-noto-core fonts-noto-cjk
+  ```
+- **Recommended baseline packages**: `python3`, `python3-venv`, `python3-pip`, `git`.
+
+### Python Environment
+- Create/activate a virtual environment and install dependencies from `requirements.txt`:
+  ```bash
+  pip install -r requirements.txt
+  ```
+- Key baseline: `discord.py >= 2.7.1` (for Components V2 `LayoutView`), `pymongo[srv]` (`AsyncMongoClient`), `Pillow` (for `/rank` PNG rendering).
+
+### Configuration & Database
+- **Environment variables (`.env`)**: Bot token, `MONGO_URI`, `MONGO_DB`, and `GUILD_ID` (required for instant guild slash-command sync and dynamic `/level`, `/leaderboard`, `/rank` mode switching).
+- **MongoDB Atlas**: Ensure the Proxmox LXC's outbound IP is allowlisted in Network Access.
+- **Startup**: Run via `run.py` (handles GitHub auto-pull and bot lifecycle). After pulling changes that alter slash command parameters, restart the bot once so Discord syncs the updated command tree.

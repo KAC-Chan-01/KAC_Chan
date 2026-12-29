@@ -505,6 +505,24 @@ async def handle_chat_xp(message: discord.Message) -> None:
 # LIVE VOICE XP TRACKER (15s TICK, 35s GAP CAP, 60s ATLAS FLUSH)
 # ==============================================================================
 
+def _count_unmuted_humans(channel: discord.abc.GuildChannel | None) -> int:
+    """Count non-bot members in a voice channel who are neither muted nor deafened."""
+    if channel is None:
+        return 0
+    members = getattr(channel, "members", None)
+    if not members:
+        return 0
+    count = 0
+    for m in members:
+        if m.bot:
+            continue
+        vs = m.voice
+        if vs is None or vs.self_mute or vs.self_deaf or vs.mute or vs.deaf:
+            continue
+        count += 1
+    return count
+
+
 def _is_voice_eligible(member: discord.Member, channel: discord.abc.GuildChannel | None) -> bool:
     if member.bot or channel is None:
         return False
@@ -520,6 +538,8 @@ def _is_voice_eligible(member: discord.Member, channel: discord.abc.GuildChannel
     if member.guild.afk_channel and channel.id == member.guild.afk_channel.id:
         return False
     if channel.id in voice_cfg.get("excluded_channels", []):
+        return False
+    if _count_unmuted_humans(channel) < 2:
         return False
 
     excluded_roles = set(voice_cfg.get("excluded_roles", []))
@@ -594,21 +614,32 @@ async def handle_voice_state_update(
         return
 
     now_ms = int(time.time() * 1000)
-    was_tracking = member.id in _voice_sessions
 
-    if was_tracking:
-        _settle_voice_member(member, now_ms)
+    # Re-evaluate the triggering member and everyone else in the affected channel(s)
+    # since crossing the 2-unmuted-humans threshold changes eligibility for all of them.
+    affected: dict[int, discord.Member] = {member.id: member}
+    for ch in (before.channel, after.channel):
+        if ch is not None:
+            for m in getattr(ch, "members", ()):
+                if not m.bot:
+                    affected[m.id] = m
 
-    if _is_voice_eligible(member, after.channel):
-        _voice_sessions[member.id] = {
-            "last_tick_ms": now_ms,
-            "guild_id": member.guild.id,
-            "channel_id": after.channel.id,
-        }
-    else:
-        _voice_sessions.pop(member.id, None)
-        if member.id in _voice_pending:
-            await _flush_voice_user(member.id)
+    for m in affected.values():
+        if m.id in _voice_sessions:
+            _settle_voice_member(m, now_ms)
+
+        ch = m.voice.channel if m.voice else None
+        if _is_voice_eligible(m, ch):
+            if m.id not in _voice_sessions or _voice_sessions[m.id]["channel_id"] != ch.id:
+                _voice_sessions[m.id] = {
+                    "last_tick_ms": now_ms,
+                    "guild_id": m.guild.id,
+                    "channel_id": ch.id,
+                }
+        else:
+            _voice_sessions.pop(m.id, None)
+            if m.id in _voice_pending:
+                await _flush_voice_user(m.id)
 
     _sync_voice_engine_state()
 
@@ -1014,7 +1045,36 @@ async def _fetch_leaderboard_page(
         xp_val = int(doc.get(xp_field, 0))
         lvl_val = int(doc.get(lvl_field, level_for_xp(category, xp_val)))
         prefix = medals.get(idx, f"**#{idx}**")
-        lines.append(f"{prefix} {name} • **Level {lvl_val}**")
+        header = f"{prefix} {name} • **Level {lvl_val}**"
+
+        if category == "voice":
+            total_mins = max(0, int(doc.get("voice_ms", 0)) // 60_000)
+            hrs, mins = divmod(total_mins, 60)
+            if hrs > 0 and mins > 0:
+                vc_str = f"{hrs:,} {'Hour' if hrs == 1 else 'Hours'} {mins} {'Minute' if mins == 1 else 'Minutes'}"
+            elif hrs > 0:
+                vc_str = f"{hrs:,} {'Hour' if hrs == 1 else 'Hours'}"
+            else:
+                vc_str = f"{mins} {'Minute' if mins == 1 else 'Minutes'}"
+            detail = f"-# {xp_val:,} Experience • {vc_str}"
+        elif category == "total":
+            msgs = int(doc.get("total_messages", 0))
+            msg_str = f"{msgs:,} {'Message' if msgs == 1 else 'Messages'}"
+            total_mins = max(0, int(doc.get("voice_ms", 0)) // 60_000)
+            hrs, mins = divmod(total_mins, 60)
+            if hrs > 0 and mins > 0:
+                vc_str = f"{hrs:,} {'Hour' if hrs == 1 else 'Hours'} {mins} {'Minute' if mins == 1 else 'Minutes'}"
+            elif hrs > 0:
+                vc_str = f"{hrs:,} {'Hour' if hrs == 1 else 'Hours'}"
+            else:
+                vc_str = f"{mins} {'Minute' if mins == 1 else 'Minutes'}"
+            detail = f"-# {xp_val:,} Experience • {msg_str} • {vc_str}"
+        else:
+            msgs = int(doc.get("total_messages", 0))
+            msg_str = f"{msgs:,} {'Message' if msgs == 1 else 'Messages'}"
+            detail = f"-# {xp_val:,} Experience • {msg_str}"
+
+        lines.append(f"{header}\n{detail}")
 
     return True, {
         "title": title,
