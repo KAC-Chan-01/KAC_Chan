@@ -1,6 +1,7 @@
 import ast
 import bisect
 import copy
+import io
 import math
 import operator
 import random
@@ -1008,6 +1009,41 @@ async def _resolve_leaderboard_name(
     return f"User {uid}"
 
 
+def _resolve_plain_name(guild: discord.Guild, uid: int, bot: discord.Client | None = None) -> str:
+    """Resolve plain display name for PNG rendering (nick -> display_name -> username -> fallback)."""
+    member = guild.get_member(uid)
+    if member is not None:
+        return member.nick or member.display_name or member.name
+    cached = _user_name_cache.get(uid)
+    if cached:
+        return cached
+    if bot is not None:
+        user = bot.get_user(uid)
+        if user is not None:
+            return user.display_name or user.name
+    return f"User {uid}"
+
+
+def _format_lb_stat_line(category: str, xp_val: int, doc: dict) -> str:
+    """Format concise mockup-style activity line for PNG rows."""
+    if category == "voice":
+        vc_ms = max(0, int(doc.get("voice_ms", 0)))
+        if vc_ms > 0 and vc_ms < 60_000:
+            vc_str = "<1m"
+        else:
+            vc_str = _format_voice_time(vc_ms)
+        return f"{xp_val:,} XP • {vc_str}"
+    if category == "total":
+        msgs = int(doc.get("total_messages", 0))
+        msg_word = "message" if msgs == 1 else "messages"
+        vc_ms = max(0, int(doc.get("voice_ms", 0)))
+        vc_str = "<1m" if 0 < vc_ms < 60_000 else _format_voice_time(vc_ms)
+        return f"{xp_val:,} XP • {msgs:,} {msg_word} • {vc_str}"
+    msgs = int(doc.get("total_messages", 0))
+    msg_word = "message" if msgs == 1 else "messages"
+    return f"{xp_val:,} XP • {msgs:,} {msg_word}"
+
+
 async def _fetch_leaderboard_page(
     guild: discord.Guild,
     category: str,
@@ -1028,23 +1064,47 @@ async def _fetch_leaderboard_page(
             "page": 1,
             "max_page": 1,
             "body": "No one has earned XP in this category yet.",
+            "entries": [],
         }
 
     max_page = max(1, math.ceil(total_users / per_page))
     page = max(1, min(page, max_page))
     skip = (page - 1) * per_page
 
-    cursor = col.find({"type": "member", xp_field: {"$gt": 0}}).sort(xp_field, -1).skip(skip).limit(per_page)
+    cursor = (
+        col.find({"type": "member", xp_field: {"$gt": 0}})
+        .sort([(xp_field, -1), ("user_id", 1)])
+        .skip(skip)
+        .limit(per_page)
+    )
     rows = [doc async for doc in cursor]
+
+    # Tie-aware competition ranking anchored to exact count of higher-XP members across all pages
+    first_xp = int(rows[0].get(xp_field, 0)) if rows else 0
+    prev_rank = (await col.count_documents({"type": "member", xp_field: {"$gt": first_xp}})) + 1 if rows else 1
+    prev_xp = first_xp
 
     medals = {1: "🥇", 2: "🥈", 3: "🥉"}
     lines = []
-    for idx, doc in enumerate(rows, start=skip + 1):
+    entries = []
+    for offset, doc in enumerate(rows):
         uid = int(doc["user_id"])
-        name = await _resolve_leaderboard_name(guild, uid, bot=bot)
         xp_val = int(doc.get(xp_field, 0))
+        if offset == 0:
+            rank_num = prev_rank
+        elif xp_val == prev_xp:
+            rank_num = prev_rank
+        else:
+            rank_num = skip + offset + 1
+        prev_rank = rank_num
+        prev_xp = xp_val
+
+        name = await _resolve_leaderboard_name(guild, uid, bot=bot)
+        plain_name = _resolve_plain_name(guild, uid, bot=bot)
+        if plain_name == f"User {uid}" and not name.startswith("<@"):
+            plain_name = name.replace("\\", "")
         lvl_val = int(doc.get(lvl_field, level_for_xp(category, xp_val)))
-        prefix = medals.get(idx, f"**#{idx}**")
+        prefix = medals.get(rank_num, f"**#{rank_num}**")
         header = f"{prefix} {name} • **Level {lvl_val}**"
 
         if category == "voice":
@@ -1075,6 +1135,15 @@ async def _fetch_leaderboard_page(
             detail = f"-# {xp_val:,} Experience • {msg_str}"
 
         lines.append(f"{header}\n{detail}")
+        entries.append(
+            {
+                "user_id": uid,
+                "rank": rank_num,
+                "name": plain_name,
+                "level": lvl_val,
+                "stat_line": _format_lb_stat_line(category, xp_val, doc),
+            }
+        )
 
     return True, {
         "title": title,
@@ -1082,11 +1151,35 @@ async def _fetch_leaderboard_page(
         "page": page,
         "max_page": max_page,
         "body": "\n".join(lines),
+        "entries": entries,
     }
 
 
+async def _render_lb_attachment(
+    guild: discord.Guild,
+    category: str,
+    page: int,
+    entries: list[dict],
+    seq: int,
+    bot: discord.Client | None = None,
+) -> tuple[discord.File | None, str | None]:
+    """Render the dark leaderboard PNG and return (discord.File, filename) or (None, None)."""
+    if not entries:
+        return None, None
+    try:
+        from functions.leaderboard_card import generate_leaderboard_png
+
+        png_bytes = await generate_leaderboard_png(guild, entries, bot=bot)
+        if not png_bytes:
+            return None, None
+        filename = f"leaderboard_{guild.id}_{category}_p{page}_{seq}.png"
+        return discord.File(io.BytesIO(png_bytes), filename=filename), filename
+    except Exception:
+        return None, None
+
+
 class LeaderboardView(OwnedLayoutView):
-    """Interactive Components V2 paginated leaderboard."""
+    """Interactive Components V2 leaderboard with dark PNG rendering and accessible text fallback."""
 
     def __init__(
         self,
@@ -1096,6 +1189,8 @@ class LeaderboardView(OwnedLayoutView):
         page_data: dict,
         owner_id: int | None = None,
         bot: discord.Client | None = None,
+        image_filename: str | None = None,
+        text_mode: bool = False,
     ):
         super().__init__(owner_id=owner_id, timeout=180)
         self.guild = guild
@@ -1103,6 +1198,9 @@ class LeaderboardView(OwnedLayoutView):
         self.per_page = per_page
         self.page_data = page_data
         self.bot = bot
+        self.image_filename = image_filename
+        self.text_mode = text_mode
+        self._render_seq = 0
         self._render()
 
     def _render(self) -> None:
@@ -1113,39 +1211,28 @@ class LeaderboardView(OwnedLayoutView):
         total_users = data["total_users"]
 
         container = discord.ui.Container(accent_color=ACCENT_GOLD)
+        # 1. Native heading
         container.add_item(discord.ui.TextDisplay(f"### {data['title']}"))
 
+        # 2. Native Chat & Voice mode buttons (blurple primary for selected, secondary for other)
         if get_display_mode() == "chat_voice":
             chat_tab = discord.ui.Button(
-                label="💬 Chat",
+                label="Chat",
+                emoji="💬",
                 style=discord.ButtonStyle.primary if self.category == "chat" else discord.ButtonStyle.secondary,
             )
             voice_tab = discord.ui.Button(
-                label="🎙️ Voice",
+                label="Voice",
+                emoji="🎙️",
                 style=discord.ButtonStyle.primary if self.category == "voice" else discord.ButtonStyle.secondary,
             )
 
             async def _switch_cat(interaction: discord.Interaction, target_cat: str) -> None:
-                if self._locked or target_cat == self.category:
+                if target_cat == self.category:
                     await interaction.response.defer()
                     return
-                self._locked = True
-                try:
-                    ok, result = await _fetch_leaderboard_page(
-                        self.guild, target_cat, 1, self.per_page, bot=self.bot
-                    )
-                    if not ok:
-                        await interaction.response.send_message(
-                            view=v2_card(f"❌ {result}", accent=discord.Color.red()),
-                            ephemeral=True,
-                        )
-                        return
-                    self.category = target_cat
-                    self.page_data = result
-                    self._render()
-                    await interaction.response.edit_message(view=self)
-                finally:
-                    self._locked = False
+                await interaction.response.defer()
+                await self._update_view(interaction, target_cat, 1, self.text_mode)
 
             async def on_chat_tab(interaction: discord.Interaction) -> None:
                 await _switch_cat(interaction, "chat")
@@ -1157,23 +1244,30 @@ class LeaderboardView(OwnedLayoutView):
             voice_tab.callback = on_voice_tab
             container.add_item(discord.ui.ActionRow(chat_tab, voice_tab))
 
-        container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
-        container.add_item(discord.ui.TextDisplay(data["body"]))
-        container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
-        container.add_item(
-            discord.ui.TextDisplay(f"-# Page {page} out of {max_page}")
-        )
+        # 3. Single dynamically rendered image (or accessible text fallback / empty state)
+        if total_users == 0:
+            container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
+            container.add_item(discord.ui.TextDisplay(data["body"]))
+        elif not self.text_mode and self.image_filename:
+            container.add_item(
+                discord.ui.MediaGallery(
+                    discord.MediaGalleryItem(media=f"attachment://{self.image_filename}")
+                )
+            )
+        else:
+            container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
+            container.add_item(discord.ui.TextDisplay(data["body"]))
 
+        # 4. Footer page indicator ("Page 1 of 1" etc.)
+        container.add_item(discord.ui.TextDisplay(f"-# Page {page} of {max_page}"))
+
+        # 5. Navigation controls (Previous / Next hidden on single page) + accessible Text View toggle
+        nav_items: list[discord.ui.Button] = []
         if max_page > 1:
             prev_btn = discord.ui.Button(
                 label="◀ Previous",
                 style=discord.ButtonStyle.secondary,
                 disabled=(page <= 1),
-            )
-            page_btn = discord.ui.Button(
-                label=f"Page {page} / {max_page}",
-                style=discord.ButtonStyle.secondary,
-                disabled=True,
             )
             next_btn = discord.ui.Button(
                 label="Next ▶",
@@ -1181,50 +1275,102 @@ class LeaderboardView(OwnedLayoutView):
                 disabled=(page >= max_page),
             )
 
-            async def _turn_page(interaction: discord.Interaction, delta: int) -> None:
-                if self._locked:
-                    await interaction.response.defer()
-                    return
-                self._locked = True
-                try:
-                    target_page = self.page_data["page"] + delta
-                    ok, result = await _fetch_leaderboard_page(
-                        self.guild, self.category, target_page, self.per_page, bot=self.bot
-                    )
-                    if not ok:
-                        await interaction.response.send_message(
-                            view=v2_card(f"❌ {result}", accent=discord.Color.red()),
-                            ephemeral=True,
-                        )
-                        return
-                    self.page_data = result
-                    self._render()
-                    await interaction.response.edit_message(view=self)
-                finally:
-                    self._locked = False
-
             async def on_prev(interaction: discord.Interaction) -> None:
-                await _turn_page(interaction, -1)
+                await interaction.response.defer()
+                await self._update_view(interaction, self.category, self.page_data["page"] - 1, self.text_mode)
 
             async def on_next(interaction: discord.Interaction) -> None:
-                await _turn_page(interaction, 1)
+                await interaction.response.defer()
+                await self._update_view(interaction, self.category, self.page_data["page"] + 1, self.text_mode)
 
             prev_btn.callback = on_prev
             next_btn.callback = on_next
-            container.add_item(discord.ui.ActionRow(prev_btn, page_btn, next_btn))
+            nav_items.extend([prev_btn, next_btn])
+
+        if total_users > 0:
+            toggle_btn = discord.ui.Button(
+                label="Text View" if not self.text_mode else "Image View",
+                emoji="📄" if not self.text_mode else "🖼️",
+                style=discord.ButtonStyle.secondary,
+            )
+
+            async def on_toggle_mode(interaction: discord.Interaction) -> None:
+                await interaction.response.defer()
+                await self._update_view(interaction, self.category, self.page_data["page"], not self.text_mode)
+
+            toggle_btn.callback = on_toggle_mode
+            nav_items.append(toggle_btn)
+
+        if nav_items:
+            container.add_item(discord.ui.ActionRow(*nav_items))
 
         self.add_item(container)
+
+    async def _update_view(
+        self,
+        interaction: discord.Interaction,
+        target_cat: str,
+        target_page: int,
+        target_text_mode: bool,
+    ) -> None:
+        self._render_seq += 1
+        my_seq = self._render_seq
+
+        ok, result = await _fetch_leaderboard_page(
+            self.guild, target_cat, target_page, self.per_page, bot=self.bot
+        )
+        if my_seq != self._render_seq:
+            return  # Newer click superseded this request
+        if not ok:
+            await interaction.followup.send(
+                view=v2_card(f"❌ {result}", accent=discord.Color.red()),
+                ephemeral=True,
+            )
+            return
+
+        new_file: discord.File | None = None
+        new_filename: str | None = None
+        if not target_text_mode and result["total_users"] > 0:
+            new_file, new_filename = await _render_lb_attachment(
+                self.guild, target_cat, result["page"], result["entries"], my_seq, bot=self.bot
+            )
+            if my_seq != self._render_seq:
+                if new_file is not None:
+                    new_file.close()
+                return  # Discard stale rendered attachment immediately
+
+        self.category = target_cat
+        self.page_data = result
+        self.text_mode = target_text_mode or (result["total_users"] > 0 and new_filename is None)
+        self.image_filename = new_filename
+        self._render()
+
+        try:
+            attachments = [new_file] if new_file is not None else []
+            await interaction.edit_original_response(
+                view=self,
+                attachments=attachments,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        finally:
+            if new_file is not None:
+                new_file.close()
+
+    async def on_timeout(self) -> None:
+        await super().on_timeout()
+        if isinstance(self.page_data, dict):
+            self.page_data.pop("entries", None)
 
 
 async def build_leaderboard_view(
     guild: discord.Guild,
     category: str = "auto",
     page: int | None = 1,
-    per_page: int = 15,
+    per_page: int = 10,
     owner_id: int | None = None,
     bot: discord.Client | None = None,
-) -> tuple[bool, discord.ui.LayoutView | str]:
-    """Build paged Components V2 /leaderboard view respecting display_mode."""
+) -> tuple[bool, discord.ui.LayoutView | str, discord.File | None]:
+    """Build paged Components V2 /leaderboard view and optional PNG attachment."""
     display_mode = get_display_mode()
     if category in ("auto", "total"):
         effective_category = "total" if display_mode == "overall" else "chat"
@@ -1234,10 +1380,28 @@ async def build_leaderboard_view(
     target_page = 1 if page is None else page
     ok, result = await _fetch_leaderboard_page(guild, effective_category, target_page, per_page, bot=bot)
     if not ok:
-        return False, result
+        return False, result, None
     if result["total_users"] == 0 and display_mode != "chat_voice":
-        return True, v2_card(result["body"], title=f"### {result['title']}", accent=ACCENT_GOLD)
-    return True, LeaderboardView(guild, effective_category, per_page, result, owner_id=owner_id, bot=bot)
+        return True, v2_card(result["body"], title=f"### {result['title']}", accent=ACCENT_GOLD), None
+
+    lb_file: discord.File | None = None
+    lb_filename: str | None = None
+    if result["total_users"] > 0:
+        lb_file, lb_filename = await _render_lb_attachment(
+            guild, effective_category, result["page"], result["entries"], 0, bot=bot
+        )
+
+    view = LeaderboardView(
+        guild,
+        effective_category,
+        per_page,
+        result,
+        owner_id=owner_id,
+        bot=bot,
+        image_filename=lb_filename,
+        text_mode=(result["total_users"] > 0 and lb_filename is None),
+    )
+    return True, view, lb_file
 
 
 # ==============================================================================

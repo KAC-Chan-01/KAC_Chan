@@ -413,22 +413,30 @@ def register_display_mode_commands(guild: discord.abc.Snowflake | None = None) -
 
         @client.tree.command(name="leaderboard", description="View the server XP leaderboard")
         @app_commands.guild_only()
-        @app_commands.describe(page="Optional page number (15 members/page; > max goes to last page)")
+        @app_commands.describe(page="Optional page number (10 members/page; > max goes to last page)")
         async def leaderboard_cmd(interaction: discord.Interaction, page: int | None = None):
-            ok, result = await build_leaderboard_view(
+            await interaction.response.defer()
+            ok, result, lb_file = await build_leaderboard_view(
                 interaction.guild,
                 "total",
                 page=1 if page is None else page,
-                per_page=15,
+                per_page=10,
                 owner_id=interaction.user.id,
                 bot=interaction.client,
             )
             if ok:
-                await interaction.response.send_message(view=result, allowed_mentions=discord.AllowedMentions.none())
-                if isinstance(result, OwnedLayoutView):
-                    result.message = await interaction.original_response()
+                try:
+                    kwargs = {"view": result, "allowed_mentions": discord.AllowedMentions.none()}
+                    if lb_file is not None:
+                        kwargs["file"] = lb_file
+                    await interaction.followup.send(**kwargs)
+                    if isinstance(result, OwnedLayoutView):
+                        result.message = await interaction.original_response()
+                finally:
+                    if lb_file is not None:
+                        lb_file.close()
             else:
-                await interaction.response.send_message(view=v2_error(result), ephemeral=True)
+                await interaction.followup.send(view=v2_error(result), ephemeral=True)
 
         @client.tree.command(name="rank", description="View your (or a member's) custom PNG rank card")
         @app_commands.guild_only()
@@ -467,24 +475,32 @@ def register_display_mode_commands(guild: discord.abc.Snowflake | None = None) -
         @app_commands.guild_only()
         @app_commands.describe(
             category="Choose Both, Chat XP, or Voice XP",
-            page="Optional page number (15 members/page; > max goes to last page)",
+            page="Optional page number (10 members/page; > max goes to last page)",
         )
         @app_commands.choices(category=_cv_choices)
         async def leaderboard_cmd(interaction: discord.Interaction, category: str = "auto", page: int | None = None):
-            ok, result = await build_leaderboard_view(
+            await interaction.response.defer()
+            ok, result, lb_file = await build_leaderboard_view(
                 interaction.guild,
                 category,
                 page=1 if page is None else page,
-                per_page=15,
+                per_page=10,
                 owner_id=interaction.user.id,
                 bot=interaction.client,
             )
             if ok:
-                await interaction.response.send_message(view=result, allowed_mentions=discord.AllowedMentions.none())
-                if isinstance(result, OwnedLayoutView):
-                    result.message = await interaction.original_response()
+                try:
+                    kwargs = {"view": result, "allowed_mentions": discord.AllowedMentions.none()}
+                    if lb_file is not None:
+                        kwargs["file"] = lb_file
+                    await interaction.followup.send(**kwargs)
+                    if isinstance(result, OwnedLayoutView):
+                        result.message = await interaction.original_response()
+                finally:
+                    if lb_file is not None:
+                        lb_file.close()
             else:
-                await interaction.response.send_message(view=v2_error(result), ephemeral=True)
+                await interaction.followup.send(view=v2_error(result), ephemeral=True)
 
         @client.tree.command(name="rank", description="View your (or a member's) custom PNG rank card")
         @app_commands.guild_only()
