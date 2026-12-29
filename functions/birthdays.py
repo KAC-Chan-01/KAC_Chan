@@ -12,7 +12,6 @@ import discord
 import ntplib
 from discord.ext import tasks
 
-from functions.birthday_card import format_ordinal_birthday, generate_birthday_card_bytes
 from functions.database import get_db
 from functions.state import ClockState, transition
 from functions.ui import (
@@ -279,6 +278,16 @@ def is_birthday_today(day: int, month: int, today_local: datetime) -> bool:
     return today_local.month == month and today_local.day == day
 
 
+def _format_ordinal_date(day: int, month: int) -> str:
+    """Format day + month as '<Ordinal Day> <Full Month>' (e.g. '4th September')."""
+    if 11 <= (day % 100) <= 13:
+        suffix = "th"
+    else:
+        suffix = {1: "st", 2: "nd", 3: "rd"}.get(day % 10, "th")
+    month_name = MONTH_NAMES[month] if 1 <= month <= 12 else ""
+    return f"{day}{suffix} {month_name}".strip()
+
+
 def _normalize_wish_input(raw: str) -> str:
     """Normalize user-submitted wish text, supporting literal \n for intentional line breaks."""
     text = raw.replace("\r\n", "\n").replace("\r", "\n").replace("\\n", "\n")
@@ -319,7 +328,7 @@ def render_birthday_wish(
     """Render a personalised birthday wish for the Birthday Wish Card (no raw Discord mentions)."""
     age_str = str(current_year - birth_year) if (birth_year is not None and current_year is not None) else ""
     birthyear_str = str(birth_year) if birth_year is not None else ""
-    date_str = format_ordinal_birthday(day, month) if (day and month and 1 <= month <= 12) else ""
+    date_str = _format_ordinal_date(day, month) if (day and month and 1 <= month <= 12) else ""
     nick = nickname or username or "friend"
     uname = username or nick
     srv = server_name or "the server"
@@ -349,7 +358,7 @@ def format_birthday_message(
 ) -> str:
     age_str = str(current_year - birth_year) if birth_year is not None else ""
     birthyear_str = str(birth_year) if birth_year is not None else ""
-    date_str = format_ordinal_birthday(day, month) if (day and month and 1 <= month <= 12) else ""
+    date_str = _format_ordinal_date(day, month) if (day and month and 1 <= month <= 12) else ""
     nick = nickname or username or user_mention
     normalized = _normalize_wish_input(template)
     text = (
@@ -1344,6 +1353,8 @@ async def build_test_birthday_card(
     )
 
     try:
+        from functions.birthday_card import generate_birthday_card_bytes
+
         png_bytes = await generate_birthday_card_bytes(
             user,
             day=day,
@@ -1483,6 +1494,8 @@ async def birthday_check_loop(client: discord.Client):
                     day=int(data["day"]),
                     month=int(data["month"]),
                 )
+                from functions.birthday_card import generate_birthday_card_bytes
+
                 png_bytes = await generate_birthday_card_bytes(
                     member,
                     day=int(data["day"]),
