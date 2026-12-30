@@ -295,7 +295,7 @@
         <span class="tile {{ 'tone2' if ev.is_live else 'tone4' }}"><svg class="icon" width="18" height="18"><use href="/static/img/icons.svg#zap"/></svg></span>
         <div class="grow">
           <strong>{{ ev.name }} · {{ ev.multiplier }}</strong>
-          <small>{{ ev.window }} · {{ ev.tracks }}{% if ev.recurrence %} · {{ ev.recurrence|capitalize }}{% endif %}</small>
+          <small>{{ ev.window }} · {{ ev.tracks }}{% if ev.recurrence %} · {{ ev.recurrence|capitalize }}{% endif %}{% if ev.role_override_count %} · {{ ev.role_override_count }} role {{ 'override' if ev.role_override_count == 1 else 'overrides' }}{% endif %}</small>
         </div>
         <span class="badge {{ 'mint' if ev.is_live else 'muted' }}">{{ ev.badge }}</span>
       </a>

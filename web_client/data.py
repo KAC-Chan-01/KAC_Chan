@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import copy
 import hashlib
+import json
 import os
 import re
 import time
@@ -524,6 +525,7 @@ def get_upcoming_events(events: list[dict[str, Any]], limit: int = 4) -> list[di
                 "is_live": is_live,
                 "badge": badge,
                 "window": window,
+                "role_override_count": len(ev.get("role_overrides") or {}) if isinstance(ev.get("role_overrides"), dict) else 0,
             },
         ))
 
@@ -720,6 +722,29 @@ async def save_event_multiplier(payload: dict[str, Any], remove: bool = False) -
     else:
         track = str(payload.get("track", "both"))
         categories = ["chat", "voice"] if track == "both" else [track]
+        raw_overrides = payload.get("role_overrides", "")
+        parsed_overrides: dict[str, float] = {}
+        if isinstance(raw_overrides, str) and raw_overrides.strip():
+            try:
+                loaded = json.loads(raw_overrides)
+                if isinstance(loaded, list):
+                    for item in loaded:
+                        if not isinstance(item, dict):
+                            continue
+                        rid = str(item.get("role_id", "")).strip()
+                        if not rid.isdigit():
+                            continue
+                        val = max(0.0, min(100.0, float(item.get("multiplier", 1.0))))
+                        parsed_overrides[rid] = val
+                elif isinstance(loaded, dict):
+                    for rid, val in loaded.items():
+                        rid_s = str(rid).strip()
+                        if not rid_s.isdigit():
+                            continue
+                        parsed_overrides[rid_s] = max(0.0, min(100.0, float(val)))
+            except (ValueError, TypeError):
+                pass
+
         new_entry = {
             "name": name,
             "multiplier": max(0.1, min(100.0, float(payload.get("multiplier", 2.0)))),
@@ -727,6 +752,7 @@ async def save_event_multiplier(payload: dict[str, Any], remove: bool = False) -
             "start": str(payload.get("start", "")).replace("T", " "),
             "end": str(payload.get("end", "")).replace("T", " "),
             "recurrence": str(payload.get("recurrence", "none")),
+            "role_overrides": parsed_overrides,
         }
         match_keys = {name.lower()}
         if original_name:

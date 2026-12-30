@@ -437,26 +437,49 @@ def compute_multiplier(role_ids: list[int], kind: str, now_ist: datetime) -> tup
     """Return (total_multiplier, list_of_active_labels) for 'chat' or 'voice'."""
     mul_cfg = _multipliers_cache
     roles_map = mul_cfg.get("roles", {})
+    event_stacking = mul_cfg.get("event_stacking", "highest")
     role_vals: list[float] = []
+    event_vals: list[float] = []
     labels: list[str] = []
 
+    # Collect active events and any per-role multiplier overrides they define
+    active_role_overrides: dict[str, list[tuple[float, str]]] = {}
+    for ev in mul_cfg.get("events", []):
+        if kind in ev.get("categories", ["chat", "voice"]) and _is_event_active(ev, now_ist):
+            ev_name = str(ev.get("name", "Event"))
+            val = float(ev.get("multiplier", 1.0))
+            if val != 1.0:
+                event_vals.append(val)
+                labels.append(f"{ev_name} ({val:g}x)")
+            overrides = ev.get("role_overrides") or {}
+            if isinstance(overrides, dict):
+                for rid_key, ov_val in overrides.items():
+                    try:
+                        ov_float = float(ov_val)
+                    except (TypeError, ValueError):
+                        continue
+                    active_role_overrides.setdefault(str(rid_key), []).append((ov_float, ev_name))
+
     for rid in role_ids:
-        entry = roles_map.get(str(rid))
+        rid_str = str(rid)
+        if rid_str in active_role_overrides:
+            ov_entries = active_role_overrides[rid_str]
+            val = _combine_multipliers([v for v, _ in ov_entries], event_stacking)
+            if val != 1.0:
+                role_vals.append(val)
+                ev_names = ", ".join(dict.fromkeys(name for _, name in ov_entries))
+                labels.append(f"<@&{rid}> ({val:g}x via {ev_names})")
+            continue
+
+        entry = roles_map.get(rid_str)
         if entry and entry.get("enabled", True):
             val = float(entry.get(kind, 1.0))
             if val != 1.0:
                 role_vals.append(val)
                 labels.append(f"<@&{rid}> ({val:g}x)")
 
-    event_vals: list[float] = []
-    for ev in mul_cfg.get("events", []):
-        if kind in ev.get("categories", ["chat", "voice"]) and _is_event_active(ev, now_ist):
-            val = float(ev.get("multiplier", 1.0))
-            event_vals.append(val)
-            labels.append(f"{ev.get('name', 'Event')} ({val:g}x)")
-
     role_mult = _combine_multipliers(role_vals, mul_cfg.get("role_stacking", "highest"))
-    event_mult = _combine_multipliers(event_vals, mul_cfg.get("event_stacking", "highest"))
+    event_mult = _combine_multipliers(event_vals, event_stacking)
     total = min(MAX_MULTIPLIER, max(0.0, role_mult * event_mult))
     return total, labels
 
@@ -2327,9 +2350,14 @@ class XpConfigView(OwnedLayoutView):
             event_lines = []
             for ev in self.mul.get("events", []):
                 active = "🟢 ACTIVE" if _is_event_active(ev, self.now_ist) else "⚪ Scheduled"
+                ov = ev.get("role_overrides") or {}
+                ov_text = ""
+                if isinstance(ov, dict) and ov:
+                    ov_parts = [f"<@&{rid}> `{float(v):g}x`" for rid, v in ov.items()]
+                    ov_text = f" • Roles: {', '.join(ov_parts)}"
                 event_lines.append(
                     f"{active} **{ev['name']}** — `{ev['multiplier']:g}x` ({', '.join(ev.get('categories', []))}) "
-                    f"`{ev['start']}` → `{ev['end']}` IST ({ev.get('recurrence', 'none')})"
+                    f"`{ev['start']}` → `{ev['end']}` IST ({ev.get('recurrence', 'none')}){ov_text}"
                 )
             reward_lines = []
             for entry in self.rew.get("roles", []):

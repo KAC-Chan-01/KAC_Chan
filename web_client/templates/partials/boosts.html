@@ -86,6 +86,8 @@
 
   <section class="panel" x-data="{
     defaultTrack: '{{ event_track_options[0][0] }}',
+    defaultRole: '{{ dir.roles[0].id if dir.roles else '' }}',
+    roleNames: {{ role_map|tojson|forceescape }},
     originalName: '',
     name: '',
     multiplier: 2,
@@ -93,6 +95,23 @@
     start: '',
     end: '',
     recurrence: 'none',
+    roleOverrides: [],
+    pickRole: '{{ dir.roles[0].id if dir.roles else '' }}',
+    pickMult: 2,
+    addRoleOverride() {
+      const rid = String(this.pickRole || '').trim();
+      const m = parseFloat(this.pickMult);
+      if (!rid || Number.isNaN(m) || m < 0 || m > 100) return;
+      const existing = this.roleOverrides.find(r => r.role_id === rid);
+      if (existing) {
+        existing.multiplier = m;
+      } else {
+        this.roleOverrides.push({ role_id: rid, multiplier: m });
+      }
+    },
+    removeRoleOverride(rid) {
+      this.roleOverrides = this.roleOverrides.filter(r => r.role_id !== rid);
+    },
     editEvent(ev) {
       const cats = (ev.categories || []).map(c => String(c).toLowerCase());
       const toDt = (s) => String(s || '').trim().replace(' ', 'T').slice(0, 16);
@@ -103,6 +122,11 @@
       this.start = toDt(ev.start);
       this.end = toDt(ev.end);
       this.recurrence = ev.recurrence || 'none';
+      const ov = ev.role_overrides || {};
+      this.roleOverrides = Object.entries(ov).map(([rid, val]) => ({
+        role_id: String(rid),
+        multiplier: parseFloat(val)
+      })).filter(x => !Number.isNaN(x.multiplier));
       this.$nextTick(() => this.$refs.eventForm?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }));
     },
     resetForm() {
@@ -113,6 +137,9 @@
       this.start = '';
       this.end = '';
       this.recurrence = 'none';
+      this.roleOverrides = [];
+      this.pickRole = this.defaultRole;
+      this.pickMult = 2;
     }
   }">
     <div class="heading">
@@ -127,6 +154,11 @@
       <div class="grow">
         <strong>{{ ev.name }} · {{ ev.multiplier }}×</strong>
         <small>{{ ev.start }} to {{ ev.end }} IST · {{ ev.recurrence }} · {{ (ev.categories or [])|join(', ') }}</small>
+        {% if ev.role_overrides %}
+        <small style="color:#a8f2e5;margin-top:3px;">
+          Role overrides: {% for rid, val in ev.role_overrides.items() %}@{{ role_map.get(rid|string, rid) }} {{ val }}×{{ ', ' if not loop.last else '' }}{% endfor %}
+        </small>
+        {% endif %}
       </div>
       <button type="button" class="ghost" aria-label="Edit event" title="Edit event"
               @click="editEvent({{ ev|tojson|forceescape }})">
@@ -144,11 +176,12 @@
 
     <form x-ref="eventForm" hx-post="/actions/boosts/event" hx-target="#page-content">
       <input type="hidden" name="original_name" x-model="originalName">
+      <input type="hidden" name="role_overrides" :value="JSON.stringify(roleOverrides)">
       <label class="field">Event name
         <input name="name" type="text" maxlength="100" x-model="name" required>
       </label>
       <div class="pair">
-        <label class="field">Multiplier
+        <label class="field">Base multiplier
           <input name="multiplier" type="number" step="any" min="0.1" max="100" x-model="multiplier" required>
         </label>
         <label class="field">Applies to
@@ -159,6 +192,7 @@
           </select>
         </label>
       </div>
+      <p class="hint">Set base multiplier to <code>1</code> if you only want the role overrides below to boost XP during this event.</p>
       <label class="field">Start (IST)
         <input name="start" type="datetime-local" x-model="start" required>
       </label>
@@ -172,8 +206,47 @@
           <option value="yearly">Yearly</option>
         </select>
       </label>
+
+      <div style="margin-top:12px;">
+        <label class="field" style="margin-bottom:6px;">Role multiplier overrides (during event)</label>
+        <template x-if="roleOverrides.length">
+          <div style="margin-bottom:8px;">
+            <template x-for="item in roleOverrides" :key="item.role_id">
+              <div class="row" style="padding:8px 10px;">
+                <div class="grow">
+                  <strong x-text="'@' + (roleNames[item.role_id] || item.role_id)"></strong>
+                  <small x-text="item.multiplier + '× during event'"></small>
+                </div>
+                <button type="button" class="ghost dangerText" aria-label="Remove role override"
+                        @click="removeRoleOverride(item.role_id)">
+                  <svg class="icon" width="15" height="15"><use href="/static/img/icons.svg#x"/></svg>
+                </button>
+              </div>
+            </template>
+          </div>
+        </template>
+        <div class="pair">
+          <label class="field">Role
+            <select x-model="pickRole">
+              {% for r in dir.roles %}
+              <option value="{{ r.id }}">{{ r.name }}</option>
+              {% endfor %}
+            </select>
+          </label>
+          <label class="field">Event role multiplier
+            <input type="number" step="any" min="0" max="100" x-model="pickMult">
+          </label>
+        </div>
+        <div class="actions" style="margin-top:6px;">
+          <button type="button" class="soft" @click="addRoleOverride()">
+            Add role override
+          </button>
+        </div>
+        <p class="hint">Replaces each selected role’s normal multiplier for the duration of this event (e.g. 1.5× normally → 2× during event).</p>
+      </div>
+
       <p class="hint" x-show="originalName" x-cloak>
-        Editing <strong x-text="originalName"></strong>. You can update any field—including its name—without deleting it.
+        Editing <strong x-text="originalName"></strong>. You can update any field—including its name or role overrides—without deleting it.
       </p>
       <p class="hint" x-show="!originalName">
         Click the pencil icon on any event above to edit it in place.
