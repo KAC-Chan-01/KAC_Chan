@@ -23,6 +23,7 @@ from bot_functions.leveling import (
     _user_doc_id,
     _voice_pending,
     get_display_mode,
+    get_leaderboard_rank,
     get_progress,
 )
 from bot_functions.ui import ACCENT_PRIMARY, OwnedLayoutView, v2_card
@@ -1360,6 +1361,111 @@ def _draw_pill_bar(
         track.close()
 
 
+_RANK_PILL_TOP3: dict[int, tuple[tuple[int, int, int, int], tuple[int, int, int, int]]] = {
+    1: ((232, 184, 78, 255), (33, 26, 10, 255)),   # #1 Champagne Gold (#E8B84E / #211A0A)
+    2: ((190, 200, 214, 255), (25, 29, 36, 255)),  # #2 Platinum Silver (#BEC8D6 / #191D24)
+    3: ((216, 139, 86, 255), (40, 22, 14, 255)),   # #3 Copper Bronze (#D88B56 / #28160E)
+}
+_RANK_PILL_UNRANKED_BG = (96, 104, 120, 155)
+_RANK_PILL_UNRANKED_FG = (228, 232, 240, 255)
+
+
+def _rank_pill_colors(
+    rank: int | None,
+    accent_rgb: tuple[int, int, int],
+) -> tuple[tuple[int, int, int, int], tuple[int, int, int, int]]:
+    """Return matte (bg_rgba, text_rgba) for a Rank pill, independent of card background alpha."""
+    if rank is None or rank <= 0:
+        return _RANK_PILL_UNRANKED_BG, _RANK_PILL_UNRANKED_FG
+    if rank in _RANK_PILL_TOP3:
+        return _RANK_PILL_TOP3[rank]
+    ar, ag, ab = int(accent_rgb[0]), int(accent_rgb[1]), int(accent_rgb[2])
+    bg = (ar, ag, ab, 155)
+    lum = 0.299 * ar + 0.587 * ag + 0.114 * ab
+    fg = (20, 24, 32, 255) if lum >= 170 else (255, 255, 255, 255)
+    return bg, fg
+
+
+def _draw_rank_pill(
+    target: Image.Image,
+    heading_end_x: int,
+    level_start_x: int,
+    cy: int,
+    s: int,
+    rank: int | None,
+    accent_rgb: tuple[int, int, int],
+) -> None:
+    """Draw a compact matte rounded Rank pill beside the panel heading without overlapping the level number."""
+    label = f"#{rank:,}" if (rank is not None and rank > 0) else "Unranked"
+    bg_rgba, fg_rgba = _rank_pill_colors(rank, accent_rgb)
+
+    probe = ImageDraw.Draw(target)
+    gap_left = int(round(14 * s))
+    gap_right = int(round(14 * s))
+    avail_w = level_start_x - heading_end_x - gap_left - gap_right
+
+    if avail_w < int(round(44 * s)):
+        gap_left = int(round(8 * s))
+        gap_right = int(round(8 * s))
+        avail_w = level_start_x - heading_end_x - gap_left - gap_right
+    if avail_w <= 0:
+        return
+
+    # 70-75% of 30px panel heading -> default 22px (73.3%), semibold (weight 600), adaptive down to 13px
+    chosen_font = _load_font(22 * s, weight="semibold")
+    chosen_pad_x = int(round(12 * s))
+    chosen_h = int(round(34 * s))
+    chosen_tw = probe.textlength(label, font=chosen_font)
+
+    if chosen_tw + chosen_pad_x * 2 > avail_w:
+        fitted = False
+        for pt in (22, 21, 20, 19, 18, 17, 16, 15, 14, 13):
+            f_try = _load_font(pt * s, weight="semibold")
+            tw_try = probe.textlength(label, font=f_try)
+            h_try = max(int(round(24 * s)), int(round(pt * 1.55 * s)))
+            for px in (12, 10, 8, 6):
+                pad_try = int(round(px * s))
+                if tw_try + pad_try * 2 <= avail_w:
+                    chosen_font = f_try
+                    chosen_pad_x = pad_try
+                    chosen_h = h_try
+                    chosen_tw = tw_try
+                    fitted = True
+                    break
+            if fitted:
+                break
+        if not fitted:
+            chosen_font = _load_font(13 * s, weight="semibold")
+            chosen_pad_x = int(round(6 * s))
+            chosen_h = int(round(24 * s))
+            chosen_tw = probe.textlength(label, font=chosen_font)
+
+    pill_w = max(int(round(chosen_tw + chosen_pad_x * 2)), chosen_h)
+    pill_h = chosen_h
+    pill_r = pill_h // 2
+
+    x0 = heading_end_x + gap_left
+    max_x0 = level_start_x - gap_right - pill_w
+    if x0 > max_x0:
+        x0 = max(heading_end_x + int(round(6 * s)), max_x0)
+    y0 = int(round(cy - pill_h / 2))
+
+    # Measure text bounding box using actual glyphs + standard cap/descender reference for crisp centering
+    tbb = probe.textbbox((0, 0), label, font=chosen_font)
+    th = tbb[3] - tbb[1]
+    tx = int(round((pill_w - chosen_tw) / 2))
+    ty = int(round((pill_h - th) / 2 - tbb[1]))
+
+    overlay = Image.new("RGBA", (pill_w, pill_h), (0, 0, 0, 0))
+    try:
+        od = ImageDraw.Draw(overlay)
+        od.rounded_rectangle((0, 0, pill_w - 1, pill_h - 1), radius=pill_r, fill=bg_rgba)
+        od.text((tx, ty), label, font=chosen_font, fill=fg_rgba)
+        target.alpha_composite(overlay, (x0, y0))
+    finally:
+        overlay.close()
+
+
 def _draw_stat_panel(
     canvas: Image.Image,
     x0: int,
@@ -1381,6 +1487,8 @@ def _draw_stat_panel(
     is_light: bool,
     bar_rgb: tuple[int, int, int] | tuple[int, int, int, int] | None = None,
     numbers_rgb: tuple[int, int, int] | None = None,
+    rank: int | None = None,
+    show_rank_pill: bool = False,
 ) -> None:
     rad = PANEL_RADIUS * s
     pad_x = PANEL_PAD_X * s
@@ -1453,7 +1561,7 @@ def _draw_stat_panel(
             bb = fdraw.textbbox((0, 0), txt, font=font)
             return int(round(yc - (bb[3] - bb[1]) / 2 - bb[1]))
 
-        # Row 1: Icon + Heading (left) | Level Number (right, always white)
+        # Row 1: Icon + Heading + optional Rank pill (left) | Level Number (right)
         icon_size = 34 * s
         if icon_rgba[3] > 0:
             if icon_type == "chat":
@@ -1461,11 +1569,25 @@ def _draw_stat_panel(
             else:
                 _draw_mic_icon(fdraw, ix0, r1_yc - icon_size // 2, icon_size, icon_rgba)
 
+        head_x = ix0 + icon_size + 14 * s
         if head_rgba[3] > 0:
-            fdraw.text((ix0 + icon_size + 14 * s, _vy(r1_yc, title, f_head)), title, font=f_head, fill=head_rgba)
+            fdraw.text((head_x, _vy(r1_yc, title, f_head)), title, font=f_head, fill=head_rgba)
         lvl_str = f"{level:,}"
         lw = int(round(fdraw.textlength(lvl_str, font=f_lvl)))
-        fdraw.text((ix1 - lw, _vy(r1_yc, lvl_str, f_lvl)), lvl_str, font=f_lvl, fill=numbers_rgba)
+        lvl_x = ix1 - lw
+        fdraw.text((lvl_x, _vy(r1_yc, lvl_str, f_lvl)), lvl_str, font=f_lvl, fill=numbers_rgba)
+
+        if show_rank_pill:
+            heading_w = int(round(fdraw.textlength(title, font=f_head)))
+            _draw_rank_pill(
+                fg,
+                heading_end_x=head_x + heading_w,
+                level_start_x=lvl_x,
+                cy=r1_yc,
+                s=s,
+                rank=rank,
+                accent_rgb=fill_bar_rgba[:3],
+            )
 
         fdraw.line([(ix0, sep1_y), (ix1, sep1_y)], fill=sep_rgba, width=sep_w)
 
@@ -1845,6 +1967,8 @@ def _render_card_sync(
                 is_light=is_light,
                 bar_rgb=chat_bar_rgb,
                 numbers_rgb=panel_numbers_rgb,
+                rank=stats.get("chat_rank"),
+                show_rank_pill=True,
             )
         elif view == "voice":
             single_w = (PANEL_W * 2 + PANEL_GAP) * s
@@ -1864,6 +1988,8 @@ def _render_card_sync(
                 is_light=is_light,
                 bar_rgb=voice_bar_rgb,
                 numbers_rgb=panel_numbers_rgb,
+                rank=stats.get("voice_rank"),
+                show_rank_pill=True,
             )
         else:
             _draw_stat_panel(
@@ -1882,6 +2008,8 @@ def _render_card_sync(
                 is_light=is_light,
                 bar_rgb=chat_bar_rgb,
                 numbers_rgb=panel_numbers_rgb,
+                rank=stats.get("chat_rank"),
+                show_rank_pill=True,
             )
             _draw_stat_panel(
                 canvas, DUAL_RIGHT_X0 * s, PANEL_Y0 * s, PANEL_W * s, PANEL_H * s, s,
@@ -1899,6 +2027,8 @@ def _render_card_sync(
                 is_light=is_light,
                 bar_rgb=voice_bar_rgb,
                 numbers_rgb=panel_numbers_rgb,
+                rank=stats.get("voice_rank"),
+                show_rank_pill=True,
             )
 
         # 6. Downsample 2x -> 1400x1120 crisp transparent PNG
@@ -2031,10 +2161,24 @@ async def generate_rank_card_file(
                 yr = entry.get("year")
                 bday_str = f"{dy}{suffix} {MONTH_FULL[mo]}" + (f" {int(yr)}" if yr else "")
 
+    chat_rank: int | None = None
+    voice_rank: int | None = None
+    if view == "chat":
+        chat_rank = await get_leaderboard_rank("chat", chat_xp)
+    elif view == "voice":
+        voice_rank = await get_leaderboard_rank("voice", voice_xp)
+    elif view != "total":
+        chat_rank, voice_rank = await asyncio.gather(
+            get_leaderboard_rank("chat", chat_xp),
+            get_leaderboard_rank("voice", voice_xp),
+        )
+
     stats = {
         "total": t_prog,
         "chat": c_prog,
         "voice": v_prog,
+        "chat_rank": chat_rank,
+        "voice_rank": voice_rank,
         "messages": total_msgs,
         "voice_time": _format_voice_time(voice_ms),
         "birthday": bday_str,

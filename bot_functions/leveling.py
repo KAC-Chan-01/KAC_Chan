@@ -952,6 +952,22 @@ async def _get_rank(field: str, xp: int) -> int:
     return higher + 1
 
 
+async def get_leaderboard_rank(category: str, xp: int) -> int | None:
+    """Return exact 1-based tie-aware leaderboard rank for a category, or None if unranked (xp <= 0).
+
+    Matches `_fetch_leaderboard_page` eligibility (`xp > 0`), sorting, and competition tie-breaking
+    using the compound `(type, <xp_field>)` MongoDB index without loading the leaderboard into memory.
+    """
+    if xp <= 0:
+        return None
+    col = _col()
+    if col is None:
+        return None
+    xp_field = _LEADERBOARD_FIELDS.get(category, _LEADERBOARD_FIELDS["total"])[0]
+    higher = await col.count_documents({"type": "member", xp_field: {"$gt": xp}})
+    return higher + 1
+
+
 async def build_level_view(member: discord.Member, view: str = "auto") -> tuple[bool, discord.ui.LayoutView | str]:
     """Build /level Components V2 LayoutView respecting the server's XP display_mode."""
     col = _col()
