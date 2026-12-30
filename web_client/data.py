@@ -395,7 +395,12 @@ async def get_xp_bundle() -> dict[str, Any]:
             for r in (rew.get("roles") or [])
         ],
     }
-    norm_rew["roles"].sort(key=lambda r: (r["category"], r["level"]))
+    track_order = (
+        {"total": 0, "chat": 1, "voice": 2}
+        if norm_cfg["display_mode"] == "overall"
+        else {"chat": 0, "voice": 1, "total": 2}
+    )
+    norm_rew["roles"].sort(key=lambda r: (track_order.get(r["category"], 9), r["level"]))
 
     return {
         "config": norm_cfg,
@@ -403,6 +408,127 @@ async def get_xp_bundle() -> dict[str, Any]:
         "multipliers": norm_mul,
         "rewards": norm_rew,
     }
+
+
+def ordered_xp_tracks(display_mode: str, include_all: bool = False) -> list[tuple[str, str]]:
+    """Return XP tracks ordered dynamically based on server display_mode."""
+    if display_mode == "overall":
+        tracks = [("total", "Overall"), ("chat", "Chat"), ("voice", "Voice")]
+    else:
+        tracks = [("chat", "Chat"), ("voice", "Voice"), ("total", "Overall")]
+    if include_all:
+        tracks.append(("all", "All tracks"))
+    return tracks
+
+
+def _parse_event_ist(raw: Any) -> datetime | None:
+    text = str(raw or "").strip().replace("T", " ")
+    if not text:
+        return None
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%d"):
+        try:
+            return datetime.strptime(text, fmt).replace(tzinfo=IST)
+        except ValueError:
+            continue
+    return None
+
+
+def _safe_replace_year(dt: datetime, year: int) -> datetime:
+    try:
+        return dt.replace(year=year)
+    except ValueError:
+        return dt.replace(year=year, day=28)
+
+
+def get_upcoming_events(events: list[dict[str, Any]], limit: int = 4) -> list[dict[str, Any]]:
+    """Return active and upcoming scheduled XP multiplier events in brief for the dashboard."""
+    now = datetime.now(IST)
+    items: list[tuple[int, float, dict[str, Any]]] = []
+
+    for ev in events or []:
+        if not isinstance(ev, dict):
+            continue
+        start_dt = _parse_event_ist(ev.get("start"))
+        end_dt = _parse_event_ist(ev.get("end"))
+        if start_dt is None or end_dt is None or end_dt <= start_dt:
+            continue
+
+        recurrence = str(ev.get("recurrence") or "none").lower()
+        duration = end_dt - start_dt
+
+        if recurrence == "weekly":
+            if end_dt <= now:
+                delta_days = (now - end_dt).days
+                weeks_ahead = (delta_days // 7) + 1
+                start_dt = start_dt + timedelta(weeks=weeks_ahead)
+                end_dt = start_dt + duration
+                while end_dt <= now:
+                    start_dt += timedelta(weeks=1)
+                    end_dt = start_dt + duration
+        elif recurrence == "yearly":
+            if end_dt <= now:
+                year_shift = max(0, now.year - end_dt.year)
+                cand_start = _safe_replace_year(start_dt, start_dt.year + year_shift)
+                cand_end = cand_start + duration
+                if cand_end <= now:
+                    cand_start = _safe_replace_year(start_dt, cand_start.year + 1)
+                    cand_end = cand_start + duration
+                start_dt, end_dt = cand_start, cand_end
+        else:
+            if end_dt <= now:
+                continue
+
+        is_live = start_dt <= now < end_dt
+        if is_live:
+            badge = "Live now"
+            sort_group = 0
+            sort_ts = end_dt.timestamp()
+        else:
+            days_until = (start_dt.date() - now.date()).days
+            if days_until <= 0:
+                hours_until = max(1, int((start_dt - now).total_seconds() // 3600))
+                badge = f"In {hours_until}h" if (start_dt - now).total_seconds() >= 3600 else "Soon"
+            elif days_until == 1:
+                badge = "Tomorrow"
+            else:
+                badge = f"In {days_until} days"
+            sort_group = 1
+            sort_ts = start_dt.timestamp()
+
+        raw_cats = [str(c).lower() for c in (ev.get("categories") or [])]
+        if "chat" in raw_cats and "voice" in raw_cats:
+            tracks_label = "Chat & Voice"
+        elif "chat" in raw_cats:
+            tracks_label = "Chat"
+        elif "voice" in raw_cats:
+            tracks_label = "Voice"
+        else:
+            tracks_label = "All XP"
+
+        mult_val = float(ev.get("multiplier", 1.0))
+        mult_str = f"{mult_val:g}×"
+
+        if start_dt.date() == end_dt.date():
+            window = f"{start_dt.strftime('%d %b, %I:%M %p')} – {end_dt.strftime('%I:%M %p')} IST"
+        else:
+            window = f"{start_dt.strftime('%d %b, %I:%M %p')} – {end_dt.strftime('%d %b, %I:%M %p')} IST"
+
+        items.append((
+            sort_group,
+            sort_ts,
+            {
+                "name": str(ev.get("name") or "XP Event"),
+                "multiplier": mult_str,
+                "tracks": tracks_label,
+                "recurrence": recurrence if recurrence != "none" else "",
+                "is_live": is_live,
+                "badge": badge,
+                "window": window,
+            },
+        ))
+
+    items.sort(key=lambda pair: (pair[0], pair[1]))
+    return [item for _, _, item in items[:limit]]
 
 
 async def get_leaderboard_stats(people: dict[str, dict[str, str]], track: str = "total") -> list[dict[str, Any]]:

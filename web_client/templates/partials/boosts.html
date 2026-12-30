@@ -118,9 +118,9 @@
         </label>
         <label class="field">Applies to
           <select name="track" required>
-            <option value="both">Both</option>
-            <option value="chat">Chat</option>
-            <option value="voice">Voice</option>
+            {% for t_key, t_label in event_track_options %}
+            <option value="{{ t_key }}">{{ t_label }}</option>
+            {% endfor %}
           </select>
         </label>
       </div>

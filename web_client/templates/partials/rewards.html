@@ -82,9 +82,9 @@
       <div class="pair">
         <label class="field">Track
           <select name="track" required>
-            <option value="total">Overall</option>
-            <option value="chat">Chat</option>
-            <option value="voice">Voice</option>
+            {% for t_key, t_label in track_options %}
+            <option value="{{ t_key }}">{{ t_label }}</option>
+            {% endfor %}
           </select>
         </label>
         <label class="field">Level

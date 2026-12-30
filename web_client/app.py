@@ -181,15 +181,24 @@ async def _dashboard_context() -> dict[str, Any]:
         total_voice_display = "0h"
     total_xp = sum(r["total_xp"] for r in stats)
 
+    display_mode = xp["config"]["display_mode"]
+    top_chat_leaderboard = sorted(stats, key=lambda r: r["chat_xp"], reverse=True)[:5]
+    top_voice_leaderboard = sorted(stats, key=lambda r: r["voice_xp"], reverse=True)[:5]
+    upcoming_events = data.get_upcoming_events(xp["multipliers"]["events"], limit=4)
+
     return {
         "xp": xp,
+        "display_mode": display_mode,
         "stats_count": len(stats),
         "top_leaderboard": stats[:5],
+        "top_chat_leaderboard": top_chat_leaderboard,
+        "top_voice_leaderboard": top_voice_leaderboard,
         "total_messages": total_messages,
         "total_voice_hours": total_voice_hours,
         "total_voice_display": total_voice_display,
         "total_xp": total_xp,
         "upcoming_birthdays": bdays["calendar"][:2],
+        "upcoming_events": upcoming_events,
         "history": history,
     }
 
@@ -249,24 +258,26 @@ async def action_save_levels(request: Request):
 # 3. LEVEL CURVES
 # ==============================================================================
 
-async def _curves_context(track: str = "total") -> dict[str, Any]:
-    if track not in ("total", "chat", "voice", "all"):
-        track = "total"
+async def _curves_context(track: str = "") -> dict[str, Any]:
     xp = await data.get_xp_bundle()
-    active_curve = xp["curves"].get(track) or xp["curves"]["total"]
-    return {"xp": xp, "track": track, "curve": active_curve}
+    display_mode = xp["config"]["display_mode"]
+    track_options = data.ordered_xp_tracks(display_mode, include_all=True)
+    if track not in ("total", "chat", "voice", "all"):
+        track = track_options[0][0]
+    active_curve = xp["curves"].get(track) or xp["curves"][track_options[0][0]]
+    return {"xp": xp, "track": track, "curve": active_curve, "track_options": track_options}
 
 
 @app.get("/curves", response_class=HTMLResponse)
-async def page_curves(request: Request, track: str = "total"):
+async def page_curves(request: Request, track: str = ""):
     return await _render_page(request, "curves", "partials/curves.html", await _curves_context(track))
 
 
 @app.post("/actions/curves/save", response_class=HTMLResponse)
 async def action_save_curve(request: Request):
     form = await request.form()
-    track = str(form.get("track", "total"))
-    ok, msg = await data.save_curve(track, dict(form))
+    track = str(form.get("track", ""))
+    ok, msg = await data.save_curve(track or "total", dict(form))
     return await _render_page(request, "curves", "partials/curves.html", await _curves_context(track), toast=(msg, not ok))
 
 
@@ -277,7 +288,19 @@ async def action_save_curve(request: Request):
 async def _boosts_context() -> dict[str, Any]:
     directory = await data.get_guild_directory()
     role_map = {r["id"]: r["name"] for r in directory["roles"]}
-    return {"xp": await data.get_xp_bundle(), "dir": directory, "role_map": role_map}
+    xp = await data.get_xp_bundle()
+    display_mode = xp["config"]["display_mode"]
+    event_track_options = (
+        [("both", "Both"), ("chat", "Chat"), ("voice", "Voice")]
+        if display_mode == "overall"
+        else [("chat", "Chat"), ("voice", "Voice"), ("both", "Both")]
+    )
+    return {
+        "xp": xp,
+        "dir": directory,
+        "role_map": role_map,
+        "event_track_options": event_track_options,
+    }
 
 
 @app.get("/boosts", response_class=HTMLResponse)
@@ -317,7 +340,9 @@ async def action_save_boost_event(request: Request):
 async def _rewards_context() -> dict[str, Any]:
     directory = await data.get_guild_directory()
     role_map = {r["id"]: r["name"] for r in directory["roles"]}
-    return {"xp": await data.get_xp_bundle(), "dir": directory, "role_map": role_map}
+    xp = await data.get_xp_bundle()
+    track_options = data.ordered_xp_tracks(xp["config"]["display_mode"], include_all=False)
+    return {"xp": xp, "dir": directory, "role_map": role_map, "track_options": track_options}
 
 
 @app.get("/rewards", response_class=HTMLResponse)
@@ -357,9 +382,11 @@ async def action_sync_rewards(request: Request):
 # ==============================================================================
 
 @app.get("/leaderboard", response_class=HTMLResponse)
-async def page_leaderboard(request: Request, track: str = "total", p: int = 1):
+async def page_leaderboard(request: Request, track: str = "", p: int = 1):
+    xp = await data.get_xp_bundle()
+    track_options = data.ordered_xp_tracks(xp["config"]["display_mode"], include_all=False)
     if track not in ("total", "chat", "voice"):
-        track = "total"
+        track = track_options[0][0]
     directory = await data.get_guild_directory()
     rows = await data.get_leaderboard_stats(directory["people"], track)
     per_page = 15
@@ -372,6 +399,7 @@ async def page_leaderboard(request: Request, track: str = "total", p: int = 1):
         "partials/leaderboard.html",
         {
             "track": track,
+            "track_options": track_options,
             "rows": rows[start : start + per_page],
             "offset": start,
             "page_num": page_num,

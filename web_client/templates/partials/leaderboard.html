@@ -12,7 +12,7 @@
   </div>
 
   <div class="tabs">
-    {% for t_key, t_label in [('total', 'Overall'), ('chat', 'Chat'), ('voice', 'Voice')] %}
+    {% for t_key, t_label in track_options %}
     <a href="/leaderboard?track={{ t_key }}" hx-get="/leaderboard?track={{ t_key }}" hx-target="#page-content" hx-push-url="true"
        class="{{ 'selected' if track == t_key else '' }}">{{ t_label }}</a>
     {% endfor %}

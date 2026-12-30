@@ -78,9 +78,15 @@
         Member XP
       </h2>
     </div>
+    {% if display_mode == 'overall' %}
     <div class="row"><div class="grow"><strong>Overall level {{ detail.xp.total_level }}</strong><small>{{ detail.xp.total_xp|num }} XP</small></div></div>
     <div class="row"><div class="grow"><strong>Chat level {{ detail.xp.chat_level }}</strong><small>{{ detail.xp.chat_xp|num }} XP</small></div></div>
     <div class="row"><div class="grow"><strong>Voice level {{ detail.xp.voice_level }}</strong><small>{{ detail.xp.voice_xp|num }} XP</small></div></div>
+    {% else %}
+    <div class="row"><div class="grow"><strong>Chat level {{ detail.xp.chat_level }}</strong><small>{{ detail.xp.chat_xp|num }} XP</small></div></div>
+    <div class="row"><div class="grow"><strong>Voice level {{ detail.xp.voice_level }}</strong><small>{{ detail.xp.voice_xp|num }} XP</small></div></div>
+    <div class="row"><div class="grow"><strong>Overall level {{ detail.xp.total_level }}</strong><small>{{ detail.xp.total_xp|num }} XP</small></div></div>
+    {% endif %}
 
     <form hx-post="/actions/members/xp" hx-target="#page-content" hx-include="#member-search-input"
           hx-confirm="Change this member’s XP and sync reward roles? A reset clears the selected activity statistics.">

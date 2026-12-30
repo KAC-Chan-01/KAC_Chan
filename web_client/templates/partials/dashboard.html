@@ -72,152 +72,238 @@
   </a>
 </div>
 
-<div class="duo">
-  <div class="stack">
-    <section class="panel">
-      <div class="heading">
-        <h2>
-          <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#sliders-horizontal"/></svg>
-          XP settings
-        </h2>
-        <a class="link" href="/levels" hx-get="/levels" hx-target="#page-content" hx-push-url="true">
-          Configure <svg class="icon" width="15" height="15"><use href="/static/img/icons.svg#arrow-right"/></svg>
-        </a>
-      </div>
-      <div id="quick">
-        <div class="row">
-          <span class="tile tone0"><svg class="icon" width="19" height="19"><use href="/static/img/icons.svg#message-circle"/></svg></span>
-          <div class="grow">
-            <strong>Chat XP</strong>
-            <small>
-              {% if xp.config.chat.min_xp == xp.config.chat.max_xp %}
-                {{ xp.config.chat.min_xp }}
-              {% else %}
-                {{ xp.config.chat.min_xp }} to {{ xp.config.chat.max_xp }}
-              {% endif %}
-              XP per message · {{ xp.config.chat.cooldown_sec }}s cooldown
-            </small>
-          </div>
-          <form hx-post="/actions/xp/toggle" hx-target="#page-content" hx-trigger="change">
-            <input type="hidden" name="track" value="chat">
-            <label class="switch">
-              <input type="checkbox" name="enabled" value="1" role="switch" aria-label="Chat XP" {{ 'checked' if xp.config.chat.enabled else '' }}>
-              <span></span>
-            </label>
-          </form>
-        </div>
-
-        <div class="row">
-          <span class="tile tone2"><svg class="icon" width="19" height="19"><use href="/static/img/icons.svg#mic"/></svg></span>
-          <div class="grow">
-            <strong>Voice XP</strong>
-            <small>{{ xp.config.voice.xp_per_interval }} XP every {{ xp.config.voice.interval_sec or 15 }} seconds</small>
-          </div>
-          <form hx-post="/actions/xp/toggle" hx-target="#page-content" hx-trigger="change">
-            <input type="hidden" name="track" value="voice">
-            <label class="switch">
-              <input type="checkbox" name="enabled" value="1" role="switch" aria-label="Voice XP" {{ 'checked' if xp.config.voice.enabled else '' }}>
-              <span></span>
-            </label>
-          </form>
-        </div>
-      </div>
-    </section>
-
-    <section class="panel">
-      <div class="heading">
-        <h2>
-          <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#trophy"/></svg>
-          Leaderboard
-        </h2>
-        <a class="link" href="/leaderboard" hx-get="/leaderboard" hx-target="#page-content" hx-push-url="true">
-          View all <svg class="icon" width="15" height="15"><use href="/static/img/icons.svg#arrow-right"/></svg>
-        </a>
-      </div>
-      {% if top_leaderboard %}
-        {% for row in top_leaderboard %}
-        <a class="row rank" href="/members?id={{ row.user_id }}" hx-get="/members?id={{ row.user_id }}" hx-target="#page-content" hx-push-url="true">
-          <span class="place {{ 'p' ~ loop.index0 if loop.index0 < 3 else '' }}">{{ loop.index }}</span>
-          {% if row.avatar %}
-            <img class="face" src="{{ row.avatar }}" alt="">
-          {% else %}
-            <span class="face tone{{ row.tone }}">{{ row.name[:1]|upper }}</span>
-          {% endif %}
-          <strong class="grow">{{ row.name }}</strong>
-          <span class="badge muted">Lv {{ row.total_level }}</span>
-          <b>{{ row.total_xp|num }} XP</b>
-        </a>
-        {% endfor %}
-      {% else %}
-        <div class="empty">No XP recorded yet.</div>
-      {% endif %}
-    </section>
-  </div>
-
-  <div class="stack">
-    <section class="panel">
-      <div class="heading">
-        <h2>
-          <svg class="icon pink-icon" width="20" height="20"><use href="/static/img/icons.svg#cake"/></svg>
-          Upcoming birthdays
-        </h2>
-        <a class="link" href="/birthdays" hx-get="/birthdays" hx-target="#page-content" hx-push-url="true">
-          Manage <svg class="icon" width="15" height="15"><use href="/static/img/icons.svg#arrow-right"/></svg>
-        </a>
-      </div>
-      {% if upcoming_birthdays %}
-        {% for b in upcoming_birthdays %}
-        <a class="row birthday" href="/members?id={{ b.id }}" hx-get="/members?id={{ b.id }}" hx-target="#page-content" hx-push-url="true">
-          {% if b.avatar %}
-            <img class="face" src="{{ b.avatar }}" alt="">
-          {% else %}
-            <span class="face tone{{ b.tone }}">{{ b.name[:1]|upper }}</span>
-          {% endif %}
-          <strong class="grow">{{ b.name }}</strong>
-          <small>{{ b.month_short }} {{ b.day }}</small>
-          <span class="badge {{ 'pink' if b.days <= 1 else 'muted' }}">
-            {% if b.days == 0 %}Today{% elif b.days == 1 %}Tomorrow{% else %}In {{ b.days }} days{% endif %}
-          </span>
-        </a>
-        {% endfor %}
-      {% else %}
-        <div class="empty">No visible birthdays yet.</div>
-      {% endif %}
-    </section>
-
-    <section class="panel">
-      <div class="heading">
-        <h2>
-          <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#activity"/></svg>
-          System status
-        </h2>
-        <a class="link" href="/status" hx-get="/status" hx-target="#page-content" hx-push-url="true">
-          Details <svg class="icon" width="15" height="15"><use href="/static/img/icons.svg#arrow-right"/></svg>
-        </a>
-      </div>
-      {% set subsystems = [
-        ('bot', 'Discord', 'bot'),
-        ('db', 'MongoDB', 'database'),
-        ('clock', 'Clock', 'clock-3'),
-        ('voice', 'Voice engine', 'mic'),
-        ('persona', 'Presence', 'radio')
-      ] %}
-      {% for key, label, icon in subsystems %}
-      {% set st = shell.status.get(key, {'state': 'stopped', 'detail': 'Unavailable'}) %}
-      {% set is_warn = st.state in ['system_fallback', 'down', 'degraded', 'unconfigured', 'stopped'] or (key == 'bot' and not shell.connected) %}
+<div class="two">
+  <section class="panel">
+    <div class="heading">
+      <h2>
+        <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#sliders-horizontal"/></svg>
+        XP settings
+      </h2>
+      <a class="link" href="/levels" hx-get="/levels" hx-target="#page-content" hx-push-url="true">
+        Configure <svg class="icon" width="15" height="15"><use href="/static/img/icons.svg#arrow-right"/></svg>
+      </a>
+    </div>
+    <div id="quick">
       <div class="row">
-        <svg class="icon" width="17" height="17"><use href="/static/img/icons.svg#{{ icon }}"/></svg>
+        <span class="tile tone0"><svg class="icon" width="19" height="19"><use href="/static/img/icons.svg#message-circle"/></svg></span>
         <div class="grow">
-          <strong>{{ label }}</strong>
-          <small>{{ st.detail }}</small>
+          <strong>Chat XP</strong>
+          <small>
+            {% if xp.config.chat.min_xp == xp.config.chat.max_xp %}
+              {{ xp.config.chat.min_xp }}
+            {% else %}
+              {{ xp.config.chat.min_xp }} to {{ xp.config.chat.max_xp }}
+            {% endif %}
+            XP per message · {{ xp.config.chat.cooldown_sec }}s cooldown
+          </small>
         </div>
-        <span class="badge {{ 'gold' if is_warn else 'mint' }}">
-          {{ 'Offline' if (key == 'bot' and not shell.connected) else (st.state|state_label) }}
-        </span>
+        <form hx-post="/actions/xp/toggle" hx-target="#page-content" hx-trigger="change">
+          <input type="hidden" name="track" value="chat">
+          <label class="switch">
+            <input type="checkbox" name="enabled" value="1" role="switch" aria-label="Chat XP" {{ 'checked' if xp.config.chat.enabled else '' }}>
+            <span></span>
+          </label>
+        </form>
       </div>
+
+      <div class="row">
+        <span class="tile tone2"><svg class="icon" width="19" height="19"><use href="/static/img/icons.svg#mic"/></svg></span>
+        <div class="grow">
+          <strong>Voice XP</strong>
+          <small>{{ xp.config.voice.xp_per_interval }} XP every {{ xp.config.voice.interval_sec or 15 }} seconds</small>
+        </div>
+        <form hx-post="/actions/xp/toggle" hx-target="#page-content" hx-trigger="change">
+          <input type="hidden" name="track" value="voice">
+          <label class="switch">
+            <input type="checkbox" name="enabled" value="1" role="switch" aria-label="Voice XP" {{ 'checked' if xp.config.voice.enabled else '' }}>
+            <span></span>
+          </label>
+        </form>
+      </div>
+    </div>
+  </section>
+
+  <section class="panel">
+    <div class="heading">
+      <h2>
+        <svg class="icon pink-icon" width="20" height="20"><use href="/static/img/icons.svg#cake"/></svg>
+        Upcoming birthdays
+      </h2>
+      <a class="link" href="/birthdays" hx-get="/birthdays" hx-target="#page-content" hx-push-url="true">
+        Manage <svg class="icon" width="15" height="15"><use href="/static/img/icons.svg#arrow-right"/></svg>
+      </a>
+    </div>
+    {% if upcoming_birthdays %}
+      {% for b in upcoming_birthdays %}
+      <a class="row birthday" href="/members?id={{ b.id }}" hx-get="/members?id={{ b.id }}" hx-target="#page-content" hx-push-url="true">
+        {% if b.avatar %}
+          <img class="face" src="{{ b.avatar }}" alt="">
+        {% else %}
+          <span class="face tone{{ b.tone }}">{{ b.name[:1]|upper }}</span>
+        {% endif %}
+        <strong class="grow">{{ b.name }}</strong>
+        <small>{{ b.month_short }} {{ b.day }}</small>
+        <span class="badge {{ 'pink' if b.days <= 1 else 'muted' }}">
+          {% if b.days == 0 %}Today{% elif b.days == 1 %}Tomorrow{% else %}In {{ b.days }} days{% endif %}
+        </span>
+      </a>
       {% endfor %}
-    </section>
+    {% else %}
+      <div class="empty">No visible birthdays yet.</div>
+    {% endif %}
+  </section>
+</div>
+
+{% if display_mode == 'chat_voice' %}
+<div class="two">
+  <section class="panel">
+    <div class="heading">
+      <h2>
+        <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#trophy"/></svg>
+        Chat leaderboard
+      </h2>
+      <a class="link" href="/leaderboard?track=chat" hx-get="/leaderboard?track=chat" hx-target="#page-content" hx-push-url="true">
+        View all <svg class="icon" width="15" height="15"><use href="/static/img/icons.svg#arrow-right"/></svg>
+      </a>
+    </div>
+    {% if top_chat_leaderboard %}
+      {% for row in top_chat_leaderboard %}
+      <a class="row rank" href="/members?id={{ row.user_id }}" hx-get="/members?id={{ row.user_id }}" hx-target="#page-content" hx-push-url="true">
+        <span class="place {{ 'p' ~ loop.index0 if loop.index0 < 3 else '' }}">{{ loop.index }}</span>
+        {% if row.avatar %}
+          <img class="face" src="{{ row.avatar }}" alt="">
+        {% else %}
+          <span class="face tone{{ row.tone }}">{{ row.name[:1]|upper }}</span>
+        {% endif %}
+        <strong class="grow">{{ row.name }}</strong>
+        <span class="badge muted">Lv {{ row.chat_level }}</span>
+        <b>{{ row.chat_xp|num }} XP</b>
+      </a>
+      {% endfor %}
+    {% else %}
+      <div class="empty">No chat XP recorded yet.</div>
+    {% endif %}
+  </section>
+
+  <section class="panel">
+    <div class="heading">
+      <h2>
+        <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#trophy"/></svg>
+        Voice leaderboard
+      </h2>
+      <a class="link" href="/leaderboard?track=voice" hx-get="/leaderboard?track=voice" hx-target="#page-content" hx-push-url="true">
+        View all <svg class="icon" width="15" height="15"><use href="/static/img/icons.svg#arrow-right"/></svg>
+      </a>
+    </div>
+    {% if top_voice_leaderboard %}
+      {% for row in top_voice_leaderboard %}
+      <a class="row rank" href="/members?id={{ row.user_id }}" hx-get="/members?id={{ row.user_id }}" hx-target="#page-content" hx-push-url="true">
+        <span class="place {{ 'p' ~ loop.index0 if loop.index0 < 3 else '' }}">{{ loop.index }}</span>
+        {% if row.avatar %}
+          <img class="face" src="{{ row.avatar }}" alt="">
+        {% else %}
+          <span class="face tone{{ row.tone }}">{{ row.name[:1]|upper }}</span>
+        {% endif %}
+        <strong class="grow">{{ row.name }}</strong>
+        <span class="badge muted">Lv {{ row.voice_level }}</span>
+        <b>{{ row.voice_xp|num }} XP</b>
+      </a>
+      {% endfor %}
+    {% else %}
+      <div class="empty">No voice XP recorded yet.</div>
+    {% endif %}
+  </section>
+</div>
+{% else %}
+<section class="panel">
+  <div class="heading">
+    <h2>
+      <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#trophy"/></svg>
+      Leaderboard
+    </h2>
+    <a class="link" href="/leaderboard?track=total" hx-get="/leaderboard?track=total" hx-target="#page-content" hx-push-url="true">
+      View all <svg class="icon" width="15" height="15"><use href="/static/img/icons.svg#arrow-right"/></svg>
+    </a>
   </div>
+  {% if top_leaderboard %}
+    {% for row in top_leaderboard %}
+    <a class="row rank" href="/members?id={{ row.user_id }}" hx-get="/members?id={{ row.user_id }}" hx-target="#page-content" hx-push-url="true">
+      <span class="place {{ 'p' ~ loop.index0 if loop.index0 < 3 else '' }}">{{ loop.index }}</span>
+      {% if row.avatar %}
+        <img class="face" src="{{ row.avatar }}" alt="">
+      {% else %}
+        <span class="face tone{{ row.tone }}">{{ row.name[:1]|upper }}</span>
+      {% endif %}
+      <strong class="grow">{{ row.name }}</strong>
+      <span class="badge muted">Lv {{ row.total_level }}</span>
+      <b>{{ row.total_xp|num }} XP</b>
+    </a>
+    {% endfor %}
+  {% else %}
+    <div class="empty">No XP recorded yet.</div>
+  {% endif %}
+</section>
+{% endif %}
+
+<div class="two">
+  <section class="panel">
+    <div class="heading">
+      <h2>
+        <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#activity"/></svg>
+        System status
+      </h2>
+      <a class="link" href="/status" hx-get="/status" hx-target="#page-content" hx-push-url="true">
+        Details <svg class="icon" width="15" height="15"><use href="/static/img/icons.svg#arrow-right"/></svg>
+      </a>
+    </div>
+    {% set subsystems = [
+      ('bot', 'Discord', 'bot'),
+      ('db', 'MongoDB', 'database'),
+      ('clock', 'Clock', 'clock-3'),
+      ('voice', 'Voice engine', 'mic'),
+      ('persona', 'Presence', 'radio')
+    ] %}
+    {% for key, label, icon in subsystems %}
+    {% set st = shell.status.get(key, {'state': 'stopped', 'detail': 'Unavailable'}) %}
+    {% set is_warn = st.state in ['system_fallback', 'down', 'degraded', 'unconfigured', 'stopped'] or (key == 'bot' and not shell.connected) %}
+    <div class="row">
+      <svg class="icon" width="17" height="17"><use href="/static/img/icons.svg#{{ icon }}"/></svg>
+      <div class="grow">
+        <strong>{{ label }}</strong>
+        <small>{{ st.detail }}</small>
+      </div>
+      <span class="badge {{ 'gold' if is_warn else 'mint' }}">
+        {{ 'Offline' if (key == 'bot' and not shell.connected) else (st.state|state_label) }}
+      </span>
+    </div>
+    {% endfor %}
+  </section>
+
+  <section class="panel">
+    <div class="heading">
+      <h2>
+        <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#calendar-clock"/></svg>
+        Upcoming events
+      </h2>
+      <a class="link" href="/boosts" hx-get="/boosts" hx-target="#page-content" hx-push-url="true">
+        Manage <svg class="icon" width="15" height="15"><use href="/static/img/icons.svg#arrow-right"/></svg>
+      </a>
+    </div>
+    {% if upcoming_events %}
+      {% for ev in upcoming_events %}
+      <a class="row" href="/boosts" hx-get="/boosts" hx-target="#page-content" hx-push-url="true">
+        <span class="tile {{ 'tone2' if ev.is_live else 'tone4' }}"><svg class="icon" width="18" height="18"><use href="/static/img/icons.svg#zap"/></svg></span>
+        <div class="grow">
+          <strong>{{ ev.name }} · {{ ev.multiplier }}</strong>
+          <small>{{ ev.window }} · {{ ev.tracks }}{% if ev.recurrence %} · {{ ev.recurrence|capitalize }}{% endif %}</small>
+        </div>
+        <span class="badge {{ 'mint' if ev.is_live else 'muted' }}">{{ ev.badge }}</span>
+      </a>
+      {% endfor %}
+    {% else %}
+      <div class="empty">No upcoming XP events scheduled.</div>
+    {% endif %}
+  </section>
 </div>
 
 <details class="panel history">
