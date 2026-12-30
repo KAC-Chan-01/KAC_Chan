@@ -1,18 +1,20 @@
 # KAC Chan
 
-A modular, MongoDB-backed Discord bot and upcoming admin web dashboard built with **discord.py 2.7+ (Components V2)**, **Pillow**, and **FastAPI + Uvicorn + HTMX + Tailwind CSS**, hosted on a lightweight Proxmox Linux LXC behind **Cloudflare Tunnel + Zero Trust**.
+A modular, MongoDB-backed Discord bot and dark glassmorphic admin web dashboard built with **discord.py 2.7+ (Components V2)**, **Pillow**, and **FastAPI + Uvicorn + HTMX + Alpine.js + Tailwind CSS + SSE**, hosted on a lightweight Proxmox Linux LXC behind **Cloudflare Tunnel + Zero Trust**.
 
 ---
 
 ## Highlights
 
-- **Leveling, XP & Leaderboards** — Separate Chat & Voice XP tracking (or combined Overall mode), custom mathematical XP curves, multipliers, automated level role rewards, and supersampled dark PNG leaderboards with metallic top-three gradients.
+- **Admin Web Dashboard (17 Pages)** — Dark glassmorphic control panel served on `127.0.0.1:8080` with HTMX partial navigation, Alpine.js reactivity, real-time SSE bot telemetry (uptime, latency, active voice sessions), live PNG Rank & Birthday card previews, and MongoDB-only fallback when the bot service is offline.
+- **Localhost Bot↔Web Bridge (`127.0.0.1:8765`)** — Lightweight internal `aiohttp` bridge inside `kac_chan_bot.py` that lets the Web UI trigger immediate cache reloads, re-sync slash commands on display-mode changes, publish role menus, rotate bot presence, adjust XP, and render live PNG card previews.
+- **Leveling, XP & Leaderboards** — Separate Chat & Voice XP tracking (or combined Overall mode), custom mathematical XP curves, role & scheduled event multipliers (`highest`, `additive`, or `multiplicative` stacking), automated level role rewards, and supersampled dark PNG leaderboards with metallic top-three gradients.
 - **Custom Rank Cards** — Per-user customizable transparent PNG Rank Cards with `#RRGGBBAA` accent colors, `Overlay` and `Fade` background blend modes, custom backgrounds, Discord profile banner fallback, and Avatar Decoration support.
 - **Birthday Wish Cards** — Automated IST-timed birthday announcements with custom transparent PNG Wish Cards that inherit each member's Rank Card styling, plus per-server wish pools and calendar views.
 - **Honeypot Anti-Spam System** — Multi-category inconspicuous trap channels with an embedded custom PNG Warning Card, daily automatic channel name rotation, escalating softban / timed-ban enforcement (1st offence = instant softban with 7-day message purge; Nth offence = `N - 1` day timed ban with auto-unban), and paginated text event logs.
 - **Auto Roles** — Persistent self-assignable role menus for Basic Roles and Anniversary Roles using Components V2 dropdowns and buttons.
-- **Bot-Wide Channel Restrictions** — Restrict normal users to designated bot-command channels via `/bot config` while letting administrators run commands anywhere.
-- **3-Service Process Isolation & Selective Auto-Deploy** — Runs the Discord bot (`kac-chan-bot`), web client (`kac-chan-web`), and 60-second GitHub updater (`kac-chan-updater`) as separate `systemd` services so a crash or update in one never takes down the other.
+- **Bot-Wide Channel Restrictions** — Restrict normal users to designated bot-command channels via `/bot config` (or the Web UI) while letting administrators run commands anywhere.
+- **3-Service Process Isolation & Selective Auto-Deploy** — Runs the Discord bot (`kac-chan-bot`), web dashboard (`kac-chan-web`), and 60-second GitHub updater (`kac-chan-updater`) as separate `systemd` services so a crash or update in one never takes down the other.
 - **Private Web Access** — Exposed exclusively through `cloudflared` (`127.0.0.1:8080`, zero open inbound ports on Proxmox) and locked behind Cloudflare Zero Trust (Email OTP + 6-hour session, with in-app TOTP 2FA planned as Layer 2).
 
 ---
@@ -109,6 +111,9 @@ MONGO_DB=kac_chan
 | `GUILD_ID` | Recommended | Your server ID for instant guild slash-command sync. Leave blank to sync globally (up to 1 hour propagation). |
 | `MONGO_URI` | Yes | MongoDB Atlas (or self-hosted) connection URI. |
 | `MONGO_DB` | No | Database name in MongoDB (defaults to `kac_chan`). |
+| `WEB_HOST` / `WEB_PORT` | No | Bind host and port for `kac_chan_web.py` (defaults to `127.0.0.1` and `8080`). |
+| `BRIDGE_HOST` / `BRIDGE_PORT` | No | Internal localhost bot↔web bridge address (defaults to `127.0.0.1` and `8765`). |
+| `WEB_OPERATOR` | No | Fallback operator display name when `Cf-Access-Authenticated-User-Email` header is absent (defaults to `Admin`). |
 
 Install Python dependencies:
 
@@ -244,7 +249,7 @@ This exposes the web client privately on a subdomain of your Hostinger domain wi
    - **Include → Emails:** add your allowed admin email address(es)
 4. Save and test in a new **Incognito window** — you should be prompted for your email + 6-digit OTP before reaching the LXC.
 
-> **Layer 2 (In-App TOTP 2FA):** Once the FastAPI dashboard is built inside `web_client/`, it will add a second 6-hour TOTP authenticator app gate (Google Authenticator / Authy / Bitwarden) right after Cloudflare's Email OTP.
+> **Layer 2 (In-App TOTP 2FA — Planned):** The FastAPI dashboard currently serves directly on `127.0.0.1:8080` behind Cloudflare Zero Trust (Layer 1). An in-app 6-hour TOTP authenticator app gate (Google Authenticator / Authy / Bitwarden) is planned as Layer 2 once dashboard testing is complete.
 
 ---
 
@@ -257,6 +262,29 @@ Once `kac-chan-bot` is online and slash commands are synced, run these admin com
 3. `/bday config` — Set the birthday announcement channel, birthday role, and daily ping time (IST). Add wishes with `/bday message add`.
 4. `/honeypot config` — Select one or more categories to deploy inconspicuous honeypot channels with the Warning Card PNG.
 5. `/basic roles set` → `/basic roles post` and `/anniversary roles set` → `/anniversary roles post` — Configure and publish your auto-role menus.
+
+---
+
+## Admin Web Dashboard
+
+Served by `kac-chan-web.service` (`kac_chan_web.py`) on `127.0.0.1:8080` using **FastAPI + Uvicorn + Jinja2 + HTMX + Alpine.js + Tailwind CSS + SSE**, with zero Node.js or frontend build step.
+
+### Pages & Capabilities
+
+| Section | Pages | What You Can Manage |
+| --- | --- | --- |
+| **Overview** | Dashboard (`/`), Changelog (`/changelog`) | Live bot status, uptime & latency via SSE, quick Chat/Voice XP toggles, server stats (members, messages, voice time, total XP, role rewards), top-5 leaderboard, upcoming birthdays, subsystem health, and recent dashboard activity. |
+| **Leveling** | Leveling (`/levels`), Curves (`/curves`), Multipliers (`/boosts`), Role Rewards (`/rewards`), Leaderboard (`/leaderboard`) | Chat/Voice XP rates, cooldowns, excluded channels/roles, display mode (`chat_voice` / `overall`), polynomial/linear/exponential/custom curves with instant recalculation, role & scheduled event multipliers (`highest` / `additive` / `multiplicative` stacking), level reward milestones + bulk sync, and searchable/paginated leaderboards. |
+| **Community** | Members (`/members`), Auto Roles (`/roles`), Birthdays (`/birthdays`), Rank Cards (`/cards`), Honeypot (`/honey`) | Searchable member picker, add/remove/reset member XP, edit/remove birthdays, configure & publish Basic/Anniversary role menus, manage birthday channels/role/timer & wish pool, edit Rank Card themes/colors/backgrounds with live PNG rank & birthday previews, and manage honeypot channels, name pool, and moderation logs. |
+| **System** | Bot Presence (`/persona`), Slash Commands (`/commands`), Send Message (`/say`), System Status (`/status`), Activity Log (`/history`) | Edit rotating `online`/`idle`/`dnd`/`streaming` status pools & rotation interval (with instant rotate button), configure `/bot config` allowed command channels, send messages as the bot, inspect live subsystem states, and review the last 40 dashboard audit actions. |
+
+### Bot↔Web Bridge (`shared_functions/bridge.py`)
+
+`kac_chan_bot.py` runs an internal `aiohttp` server bound strictly to `127.0.0.1:8765` (never exposed publicly):
+- **Live Reads:** Fetches guild channels, roles, members, latency, uptime, voice tracking counts, and subsystem states.
+- **Instant Sync:** After saving changes to MongoDB, the Web UI notifies the bridge to reload in-memory caches (`leveling`, `bot_config`, `honeypot`, `persona` interval, and per-user `rank_card` background cache) and re-sync slash commands when `display_mode` changes.
+- **Live Actions & Previews:** Executes Discord actions (`say`, presence rotation, role menu publish, reward sync, XP adjustment, honeypot creation) and streams rendered PNG Rank & Birthday cards directly to the browser.
+- **Graceful Offline Fallback:** If `kac-chan-bot.service` is stopped, the dashboard stays online in MongoDB-direct mode so settings can still be inspected and saved.
 
 ---
 
@@ -343,8 +371,9 @@ KAC_Chan_v2/
 ├── .env / token.env        # Secrets & runtime configuration (gitignored)
 ├── shared_functions/       # Modules shared between the bot and web client
 │   ├── __init__.py
+│   ├── bridge.py           # Localhost aiohttp bot↔web bridge (127.0.0.1:8765) & httpx client
 │   ├── database.py         # Async MongoDB connection & startup alerts
-│   └── state.py            # Runtime state tracking for /status
+│   └── state.py            # Runtime state tracking for /status & Web UI
 ├── bot_functions/          # Bot-only modules
 │   ├── __init__.py
 │   ├── auto_roles.py       # Basic & Anniversary role menus
@@ -355,11 +384,15 @@ KAC_Chan_v2/
 │   ├── honeypot_card.py    # 1800x900 PNG Honeypot Warning Card renderer (embedded WebP icon)
 │   ├── leaderboard_card.py # Supersampled PNG Leaderboard renderer
 │   ├── leveling.py         # Chat/Voice XP engine, curves, multipliers, rewards, /xp config
-│   ├── persona.py          # Hourly rotating bot presence/status from MongoDB
+│   ├── persona.py          # Rotating bot presence/status & live interval reload from MongoDB
 │   ├── rank_card.py        # Transparent PNG Rank Card renderer & user prefs
 │   └── ui.py               # Shared Discord Components V2 helpers & palette
-└── web_client/             # FastAPI + HTMX + Alpine.js + Tailwind web client files
-    └── __init__.py
+└── web_client/             # FastAPI + HTMX + Alpine.js + Tailwind + SSE web dashboard
+    ├── __init__.py
+    ├── app.py              # FastAPI routes, HTMX actions, SSE /events, PNG preview proxy
+    ├── data.py             # MongoDB + bridge data layer for all 17 dashboard pages
+    ├── static/             # Dark glassmorphic CSS, Outfit font, Lucide SVG sprite, WebP art
+    └── templates/          # Jinja2 base shell & 21 HTMX partials
 ```
 
 ### Selective Auto-Restart Rules (`run.py`)
@@ -378,11 +411,12 @@ When `run.py` pulls a new commit from GitHub, it checks `git diff --name-only` a
 | --- | --- |
 | `bot_config` | Bot-wide settings (per-guild allowed command channels). |
 | `birthday` | Birthday config, user birthdays, per-guild wish pools, and sent logs. |
-| `persona` | Rotating `online`, `idle`, `dnd`, and `streaming` status lists. |
+| `persona` | Rotation interval (`config`) and rotating `online`, `idle`, `dnd`, and `streaming` status lists. |
 | `basic_roles` / `anniv_roles` | Auto-role menu configs and role definitions. |
 | `leveling` | XP config, curves, multipliers, role rewards, user XP (`user:<id>`), and Rank Card prefs (`card:<id>`). |
 | `honeypot` | Honeypot name pool, active channel registry, user offence counters, and scheduled timed unbans. |
-| `honeypot_logs` | Indexed per-event log entries for `/honeypot logs`. |
+| `honeypot_logs` | Indexed per-event log entries for `/honeypot logs` and the Web UI. |
+| `web_activity` | Dashboard admin audit log (last 40 actions shown on Dashboard & Activity Log). |
 
 ---
 
@@ -423,7 +457,7 @@ HONEYPOT_CHANNEL_NAMES=general-lounge,chill-chat,random-thoughts,daily-chat,serv
 
 ### Rotating Bot Persona Statuses
 
-The bot rotates its Discord status/activity every hour using the `persona` collection in MongoDB. Populate the `list` array in any of the `online`, `idle`, or `dnd` documents to customize what KAC Chan displays.
+The bot rotates its Discord status/activity using the `persona` collection in MongoDB (default 60 minutes). You can edit the `online`, `idle`, `dnd`, and `streaming` pools, change the rotation interval, or trigger an immediate rotation directly from the **Bot presence** (`/persona`) page in the Web Dashboard.
 
 ### Local Development & Testing
 
