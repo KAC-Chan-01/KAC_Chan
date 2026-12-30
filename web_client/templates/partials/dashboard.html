@@ -4,7 +4,7 @@
       <i :class="connected ? '' : 'off'"></i>
       <span x-text="connected ? 'Bot online' : 'Bot offline'">{{ 'Bot online' if shell.connected else 'Bot offline' }}</span>
     </div>
-    <h2>Welcome, {{ shell.operator }}!</h2>
+    <h2>Welcome to Dashboard</h2>
     <div class="time">
       <svg class="icon" aria-hidden="true" width="14" height="14"><use href="/static/img/icons.svg#clock-3"/></svg>
       Uptime <b x-text="formatUptime()">00:00:00</b>
