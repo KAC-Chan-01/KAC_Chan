@@ -944,19 +944,31 @@ def _format_voice_time(ms: int) -> str:
     return f"{mins}m"
 
 
-async def _get_rank(field: str, xp: int) -> int:
+def _in_server_query(guild: discord.Guild | None) -> dict:
+    """Return a MongoDB filter matching only non-bot members currently in the server."""
+    query: dict = {"type": "member", "left_at": None}
+    if guild is not None and guild.members:
+        query["user_id"] = {"$in": [m.id for m in guild.members if not m.bot]}
+    return query
+
+
+async def _get_rank(field: str, xp: int, guild: discord.Guild | None = None) -> int:
     col = _col()
     if col is None:
         return 1
-    higher = await col.count_documents({"type": "member", field: {"$gt": xp}})
+    higher = await col.count_documents({**_in_server_query(guild), field: {"$gt": xp}})
     return higher + 1
 
 
-async def get_leaderboard_rank(category: str, xp: int) -> int | None:
+async def get_leaderboard_rank(
+    category: str,
+    xp: int,
+    guild: discord.Guild | None = None,
+) -> int | None:
     """Return exact 1-based tie-aware leaderboard rank for a category, or None if unranked (xp <= 0).
 
-    Matches `_fetch_leaderboard_page` eligibility (`xp > 0`), sorting, and competition tie-breaking
-    using the compound `(type, <xp_field>)` MongoDB index without loading the leaderboard into memory.
+    Matches `_fetch_leaderboard_page` eligibility (current server member with `xp > 0`), sorting,
+    and competition tie-breaking without loading the leaderboard into memory.
     """
     if xp <= 0:
         return None
@@ -964,7 +976,7 @@ async def get_leaderboard_rank(category: str, xp: int) -> int | None:
     if col is None:
         return None
     xp_field = _LEADERBOARD_FIELDS.get(category, _LEADERBOARD_FIELDS["total"])[0]
-    higher = await col.count_documents({"type": "member", xp_field: {"$gt": xp}})
+    higher = await col.count_documents({**_in_server_query(guild), xp_field: {"$gt": xp}})
     return higher + 1
 
 
@@ -1013,7 +1025,7 @@ async def build_level_view(member: discord.Member, view: str = "auto") -> tuple[
     container = discord.ui.Container(accent_color=ACCENT_PRIMARY)
 
     if effective_view in ("total", "overall"):
-        rank = await _get_rank("total_xp", total_xp)
+        rank = await _get_rank("total_xp", total_xp, guild=member.guild)
         header_text = (
             f"### {EMOJI_LEVELING} {member.display_name}'s Level\n"
             f"**🏆 Overall Level**\n"
@@ -1030,7 +1042,7 @@ async def build_level_view(member: discord.Member, view: str = "auto") -> tuple[
             )
         )
     elif effective_view == "chat":
-        rank = await _get_rank("chat_xp", chat_xp)
+        rank = await _get_rank("chat_xp", chat_xp, guild=member.guild)
         header_text = (
             f"### {EMOJI_LEVELING} {member.display_name}'s Level\n"
             f"**💬 Chat Level**\n"
@@ -1043,7 +1055,7 @@ async def build_level_view(member: discord.Member, view: str = "auto") -> tuple[
             )
         )
     elif effective_view == "voice":
-        rank = await _get_rank("voice_xp", voice_xp)
+        rank = await _get_rank("voice_xp", voice_xp, guild=member.guild)
         header_text = (
             f"### {EMOJI_LEVELING} {member.display_name}'s Level\n"
             f"**🎙️ Voice Level**\n"
@@ -1056,8 +1068,8 @@ async def build_level_view(member: discord.Member, view: str = "auto") -> tuple[
             )
         )
     else:
-        c_rank = await _get_rank("chat_xp", chat_xp)
-        v_rank = await _get_rank("voice_xp", voice_xp)
+        c_rank = await _get_rank("chat_xp", chat_xp, guild=member.guild)
+        v_rank = await _get_rank("voice_xp", voice_xp, guild=member.guild)
         container.add_item(
             discord.ui.Section(
                 discord.ui.TextDisplay(
@@ -1175,7 +1187,8 @@ async def _fetch_leaderboard_page(
         return False, "MongoDB is not connected right now."
 
     xp_field, lvl_field, title = _LEADERBOARD_FIELDS.get(category, _LEADERBOARD_FIELDS["total"])
-    total_users = await col.count_documents({"type": "member", xp_field: {"$gt": 0}})
+    member_filter = _in_server_query(guild)
+    total_users = await col.count_documents({**member_filter, xp_field: {"$gt": 0}})
     if total_users == 0:
         return True, {
             "title": title,
@@ -1191,16 +1204,16 @@ async def _fetch_leaderboard_page(
     skip = (page - 1) * per_page
 
     cursor = (
-        col.find({"type": "member", xp_field: {"$gt": 0}})
+        col.find({**member_filter, xp_field: {"$gt": 0}})
         .sort([(xp_field, -1), ("user_id", 1)])
         .skip(skip)
         .limit(per_page)
     )
     rows = [doc async for doc in cursor]
 
-    # Tie-aware competition ranking anchored to exact count of higher-XP members across all pages
+    # Tie-aware competition ranking anchored to exact count of higher-XP active members across all pages
     first_xp = int(rows[0].get(xp_field, 0)) if rows else 0
-    prev_rank = (await col.count_documents({"type": "member", xp_field: {"$gt": first_xp}})) + 1 if rows else 1
+    prev_rank = (await col.count_documents({**member_filter, xp_field: {"$gt": first_xp}})) + 1 if rows else 1
     prev_xp = first_xp
 
     medals = {1: "🥇", 2: "🥈", 3: "🥉"}

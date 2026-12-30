@@ -166,7 +166,7 @@ async def sse_events(request: Request):
 async def _dashboard_context() -> dict[str, Any]:
     directory = await data.get_guild_directory()
     xp = await data.get_xp_bundle()
-    stats = await data.get_leaderboard_stats(directory["people"], "total")
+    stats = await data.get_leaderboard_stats(directory["people"], "total", member_ids=directory["member_ids"])
     bdays = await data.get_birthdays_bundle(directory["people"], os.getenv("GUILD_ID", ""))
     history = await data.get_recent_activity(40)
 
@@ -398,7 +398,7 @@ async def page_leaderboard(request: Request, track: str = "", p: int = 1):
     if track not in ("total", "chat", "voice"):
         track = track_options[0][0]
     directory = await data.get_guild_directory()
-    rows = await data.get_leaderboard_stats(directory["people"], track)
+    rows = await data.get_leaderboard_stats(directory["people"], track, member_ids=directory["member_ids"])
     per_page = 15
     total_pages = max(1, math.ceil(len(rows) / per_page))
     page_num = max(1, min(total_pages, p))

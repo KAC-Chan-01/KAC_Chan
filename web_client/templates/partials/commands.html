@@ -2,15 +2,19 @@
   <div class="heading">
     <h2>
       <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#hash"/></svg>
-      Allowed command channels
+      Public command channels
     </h2>
   </div>
-  <p class="hint">Restrict normal users to specific text channels for bot commands. Leave empty to allow commands in every channel. Administrators always bypass this restriction.</p>
+  <p class="hint">
+    Choose the text channels where normal users receive <strong>public</strong> slash-command replies.
+    Outside these channels, normal users can still run slash commands in any channel they can view, and the bot will always reply privately (ephemeral) — or redirect them privately to the selected channel(s) if an ephemeral reply isn't possible.
+    Leave empty to allow public replies in every channel. Administrators always receive normal visibility everywhere.
+  </p>
   <form hx-post="/actions/commands/channels" hx-target="#page-content"
-        hx-confirm="Update allowed command channels for normal users?">
+        hx-confirm="Update public command channels? Outside these channels, normal user command replies will be private (ephemeral).">
     <details class="multi">
       <summary>
-        Allowed text channels <b>{{ allowed_channels|length }}</b>
+        Public text channels <b>{{ allowed_channels|length }}</b>
         <svg class="icon" width="15" height="15"><use href="/static/img/icons.svg#chevron-down"/></svg>
       </summary>
       <div>
@@ -29,7 +33,7 @@
     <div class="actions">
       <button type="submit" class="primary">
         <svg class="icon" width="16" height="16"><use href="/static/img/icons.svg#check"/></svg>
-        Save channel restrictions
+        Save command channels
       </button>
     </div>
   </form>

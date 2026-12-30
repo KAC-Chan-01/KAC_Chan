@@ -1,4 +1,5 @@
 import discord
+from discord import app_commands
 
 from shared_functions.database import get_db
 from bot_functions.ui import (
@@ -15,6 +16,14 @@ COLLECTION = "bot_config"
 
 # In-memory cache: {guild_id: [allowed_channel_id, ...]}
 _allowed_channels_cache: dict[int, list[int]] = {}
+
+# Qualified slash command names whose replies cannot be sent ephemerally and
+# should immediately redirect non-admin users to the configured bot channels.
+NON_EPHEMERAL_COMMANDS: set[str] = set()
+
+
+class EphemeralRedirected(app_commands.AppCommandError):
+    """Raised when a forced-ephemeral reply fails and the user was redirected ephemerally."""
 
 
 async def ensure_bot_config_sections() -> bool:
@@ -89,21 +98,137 @@ async def set_allowed_command_channels(
             mentions.append(ch.mention if ch is not None else f"<#{cid}>")
         return True, (
             "Updated allowed command channels for normal users.\n"
-            f"- **Allowed Channels:** {', '.join(mentions)}\n"
-            "- **Note:** Administrators can still use commands in any channel."
+            f"- **Public Command Channels:** {', '.join(mentions)}\n"
+            "- **Other Channels:** Normal users can still run slash commands in any channel they can see, "
+            "and replies will be sent privately (ephemeral) or redirect them to the allowed channel(s) if an ephemeral reply isn't possible.\n"
+            "- **Note:** Administrators bypass this restriction everywhere."
         )
 
     _allowed_channels_cache.pop(guild.id, None)
-    return True, "Command channel restrictions cleared — normal users can now use bot commands in **all channels**."
+    return True, "Command channel restrictions cleared — normal users can now receive normal public replies in **all channels**."
+
+
+def should_force_ephemeral(interaction: discord.Interaction) -> bool:
+    """Return True when this interaction must reply with ephemeral=True."""
+    return bool(interaction.extras.get("force_ephemeral"))
+
+
+def _resolve_allowed_mentions(interaction: discord.Interaction) -> str:
+    mentions = interaction.extras.get("allowed_channel_mentions")
+    if isinstance(mentions, str) and mentions:
+        return mentions
+    if interaction.guild is None:
+        return ""
+    allowed_ids = _allowed_channels_cache.get(interaction.guild.id, [])
+    live_channels = [
+        ch for cid in allowed_ids
+        if (ch := interaction.guild.get_channel(cid)) is not None
+    ]
+    return ", ".join(ch.mention for ch in live_channels)
+
+
+async def redirect_to_allowed_channels(
+    interaction: discord.Interaction,
+    *,
+    reason: str | None = None,
+) -> bool:
+    """Send an ephemeral redirect card pointing the user to the configured command channel(s)."""
+    mentions = _resolve_allowed_mentions(interaction)
+    if not mentions:
+        return False
+
+    body = reason or (
+        "This command's reply can't be sent privately in this channel.\n\n"
+        f"Please use bot commands in: {mentions}"
+    )
+    warning_view = v2_warning(body, title="Use Bot Commands Channel")
+    try:
+        if not interaction.response.is_done():
+            await interaction.response.send_message(view=warning_view, ephemeral=True)
+        else:
+            await interaction.followup.send(view=warning_view, ephemeral=True)
+        return True
+    except discord.HTTPException:
+        return False
+
+
+async def send_command_response(interaction: discord.Interaction, *args, **kwargs):
+    """Send an interaction response, forcing ephemeral=True outside allowed channels with redirect fallback."""
+    if should_force_ephemeral(interaction):
+        kwargs["ephemeral"] = True
+        kwargs.pop("delete_after", None)
+        try:
+            return await interaction.response.send_message(*args, **kwargs)
+        except discord.HTTPException:
+            if await redirect_to_allowed_channels(interaction):
+                raise EphemeralRedirected()
+            raise
+    return await interaction.response.send_message(*args, **kwargs)
+
+
+async def defer_command_response(
+    interaction: discord.Interaction,
+    *,
+    ephemeral: bool = False,
+    thinking: bool = False,
+):
+    """Defer an interaction response, forcing ephemeral=True outside allowed channels with redirect fallback."""
+    if should_force_ephemeral(interaction):
+        try:
+            return await interaction.response.defer(ephemeral=True, thinking=thinking)
+        except discord.HTTPException:
+            if await redirect_to_allowed_channels(interaction):
+                raise EphemeralRedirected()
+            raise
+    return await interaction.response.defer(ephemeral=ephemeral, thinking=thinking)
+
+
+async def send_command_followup(interaction: discord.Interaction, *args, **kwargs):
+    """Send an interaction followup, forcing ephemeral=True outside allowed channels with redirect fallback."""
+    if should_force_ephemeral(interaction):
+        kwargs["ephemeral"] = True
+        kwargs.pop("delete_after", None)
+        try:
+            return await interaction.followup.send(*args, **kwargs)
+        except discord.HTTPException:
+            if await redirect_to_allowed_channels(interaction):
+                raise EphemeralRedirected()
+            raise
+    return await interaction.followup.send(*args, **kwargs)
 
 
 async def check_command_channel_allowed(interaction: discord.Interaction) -> bool:
-    """Global slash-command check enforcing allowed command channels for non-administrators."""
+    """Global slash-command check.
+
+    Normal users may invoke slash commands in any channel they can view:
+    - Inside configured allowed command channels (or when none are set, or for Administrators): normal visibility.
+    - Outside configured allowed command channels: replies are forced to ephemeral=True,
+      or redirected ephemerally to the allowed channel(s) if an ephemeral reply isn't possible.
+    """
     if interaction.guild is None:
         return True
 
     if isinstance(interaction.user, discord.Member) and interaction.user.guild_permissions.administrator:
         return True
+
+    if (
+        isinstance(interaction.user, discord.Member)
+        and interaction.channel is not None
+        and hasattr(interaction.channel, "permissions_for")
+        and not interaction.channel.permissions_for(interaction.user).view_channel
+    ):
+        warning_view = v2_warning(
+            "You don't have permission to view this channel.",
+            title="Command Not Allowed Here",
+        )
+        try:
+            if not interaction.response.is_done():
+                await interaction.response.send_message(view=warning_view, ephemeral=True)
+            else:
+                await interaction.followup.send(view=warning_view, ephemeral=True)
+        except discord.HTTPException:
+            pass
+        return False
 
     allowed_ids = _allowed_channels_cache.get(interaction.guild.id)
     if not allowed_ids:
@@ -121,18 +246,16 @@ async def check_command_channel_allowed(interaction: discord.Interaction) -> boo
         return True
 
     mentions = ", ".join(ch.mention for ch in live_channels)
-    warning_view = v2_warning(
-        f"This channel isn't allowed for bot commands.\n\nPlease use bot commands in: {mentions}",
-        title="Command Not Allowed Here",
-    )
-    try:
-        if not interaction.response.is_done():
-            await interaction.response.send_message(view=warning_view, ephemeral=True)
-        else:
-            await interaction.followup.send(view=warning_view, ephemeral=True)
-    except discord.HTTPException:
-        pass
-    return False
+    interaction.extras["allowed_channel_mentions"] = mentions
+
+    cmd = interaction.command
+    cmd_name = getattr(cmd, "qualified_name", "") if cmd is not None else ""
+    if cmd_name in NON_EPHEMERAL_COMMANDS or getattr(cmd, "_requires_public_channel", False):
+        await redirect_to_allowed_channels(interaction)
+        return False
+
+    interaction.extras["force_ephemeral"] = True
+    return True
 
 
 def build_bot_config_view(guild: discord.Guild, admin_user_id: int) -> discord.ui.LayoutView:
@@ -152,9 +275,11 @@ def build_bot_config_view(guild: discord.Guild, admin_user_id: int) -> discord.u
     container.add_item(
         discord.ui.TextDisplay(
             "## ⚙️ Bot Configuration\n"
-            "Select the text channel(s) where normal users are allowed to use bot commands. "
-            "Leave empty (clear all) to allow commands in every channel.\n\n"
-            f"**Currently Allowed:** {current_summary}"
+            "Select the text channel(s) where normal users receive public command replies. "
+            "Outside these channels, normal users can still run slash commands in any channel they can view, "
+            "but replies are always sent privately (ephemeral) — or redirected here if an ephemeral reply isn't possible. "
+            "Leave empty (clear all) to allow public replies in every channel.\n\n"
+            f"**Public Command Channels:** {current_summary}"
         )
     )
     container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))

@@ -2215,13 +2215,13 @@ async def generate_rank_card_file(
     chat_rank: int | None = None
     voice_rank: int | None = None
     if view == "chat":
-        chat_rank = await get_leaderboard_rank("chat", chat_xp)
+        chat_rank = await get_leaderboard_rank("chat", chat_xp, guild=member.guild)
     elif view == "voice":
-        voice_rank = await get_leaderboard_rank("voice", voice_xp)
+        voice_rank = await get_leaderboard_rank("voice", voice_xp, guild=member.guild)
     elif view != "total":
         chat_rank, voice_rank = await asyncio.gather(
-            get_leaderboard_rank("chat", chat_xp),
-            get_leaderboard_rank("voice", voice_xp),
+            get_leaderboard_rank("chat", chat_xp, guild=member.guild),
+            get_leaderboard_rank("voice", voice_xp, guild=member.guild),
         )
 
     stats = {
@@ -2661,6 +2661,18 @@ class RankCardSetView(OwnedLayoutView):
             color_btn.callback = on_colors
             panel_color_btn.callback = on_panel_colors
             container.add_item(discord.ui.ActionRow(color_btn, panel_color_btn))
+            container.add_item(
+                discord.ui.Section(
+                    discord.ui.TextDisplay(
+                        "-# Want to design and preview your rank card first? Try **Kagura Studio** before pasting hex values here."
+                    ),
+                    accessory=discord.ui.Button(
+                        label="Preview in Kagura Studio",
+                        style=discord.ButtonStyle.link,
+                        url="https://antyesti.github.io/Kagura.Studio/",
+                    ),
+                )
+            )
 
         # 6. Footer actions: Exit (Red left) & Confirm & Save (Green right)
         exit_btn = discord.ui.Button(label="Exit", style=discord.ButtonStyle.danger)

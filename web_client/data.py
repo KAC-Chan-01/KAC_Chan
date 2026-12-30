@@ -150,7 +150,7 @@ DEFAULT_COMMANDS_CATALOG = {
     "honeypot config": "Configure honeypot channels across categories",
     "honeypot list": "List all active registered honeypot channels",
     "honeypot logs": "View paginated honeypot moderation logs",
-    "bot config": "Configure allowed channels for normal user commands",
+    "bot config": "Configure public command channels (private ephemeral replies elsewhere)",
     "status": "View live health and state of all KAC Chan subsystems",
     "say": "Send a message as the bot",
     "ping": "Check latency",
@@ -188,7 +188,7 @@ OP_LABELS = {
     "createHoney": "Honeypot created",
     "untrack": "Monitoring stopped",
     "say": "Message sent",
-    "botConfig": "Allowed command channels",
+    "botConfig": "Public command channels",
 }
 
 HEX_RE = re.compile(r"^#?([0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
@@ -308,6 +308,7 @@ async def get_guild_directory() -> dict[str, Any]:
     channels = list(live.get("channels", [])) if live else []
     roles = list(live.get("roles", [])) if live else []
     people: dict[str, dict[str, str]] = dict(live.get("people", {})) if live else {}
+    live_member_ids: set[str] | None = set(people.keys()) if live and people else None
 
     # Backfill any user IDs that exist in MongoDB leveling/birthdays even if offline or departed
     db = get_db()
@@ -333,6 +334,7 @@ async def get_guild_directory() -> dict[str, Any]:
         "roles": roles,
         "assignable_roles": [r for r in roles if r.get("can")],
         "people": people,
+        "member_ids": live_member_ids,
     }
 
 
@@ -537,16 +539,23 @@ def get_upcoming_events(events: list[dict[str, Any]], limit: int = 4) -> list[di
     return [item for _, _, item in items[:limit]]
 
 
-async def get_leaderboard_stats(people: dict[str, dict[str, str]], track: str = "total") -> list[dict[str, Any]]:
+async def get_leaderboard_stats(
+    people: dict[str, dict[str, str]],
+    track: str = "total",
+    *,
+    member_ids: set[str] | None = None,
+) -> list[dict[str, Any]]:
     db = get_db()
     if db is None:
         return []
     sort_field = {"total": "total_xp", "chat": "chat_xp", "voice": "voice_xp"}.get(track, "total_xp")
     lvl_field = {"total": "total_level", "chat": "chat_level", "voice": "voice_level"}.get(track, "total_level")
     rows = []
-    async for doc in db["leveling"].find({"type": "member"}).sort(sort_field, -1):
+    async for doc in db["leveling"].find({"type": "member", "left_at": None}).sort(sort_field, -1):
         uid = str(doc.get("user_id") or "")
         if not uid:
+            continue
+        if member_ids is not None and uid not in member_ids:
             continue
         p = _person_for(people, uid)
         rows.append({
@@ -1426,5 +1435,7 @@ async def save_allowed_channels_config(guild_id: str, channel_ids: list[str]) ->
         upsert=True,
     )
     await notify_bot_reload("bot_config")
-    await record_activity("botConfig", f"Updated allowed command channels ({len(clean)} selected)")
-    return True, "Allowed command channels saved."
+    await record_activity("botConfig", f"Updated public command channels ({len(clean)} selected)")
+    if clean:
+        return True, "Public command channels saved — replies outside these channels will be private (ephemeral)."
+    return True, "Public command channel list cleared — public replies are now allowed in all channels."

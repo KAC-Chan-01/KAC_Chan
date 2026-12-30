@@ -31,9 +31,13 @@ from bot_functions.birthdays import (
     sync_ntp_time,
 )
 from bot_functions.bot_config import (
+    EphemeralRedirected,
     build_bot_config_view,
     check_command_channel_allowed,
+    defer_command_response,
     ensure_bot_config_sections,
+    send_command_followup,
+    send_command_response,
 )
 from shared_functions.database import check_db_on_startup, close_db, get_db
 from bot_functions.honeypot import (
@@ -113,6 +117,11 @@ class KacCommandTree(app_commands.CommandTree):
 
     async def on_error(self, interaction: discord.Interaction, error: app_commands.AppCommandError) -> None:
         if isinstance(error, app_commands.CheckFailure) and interaction.response.is_done():
+            return
+        if isinstance(error, EphemeralRedirected) or (
+            isinstance(error, app_commands.CommandInvokeError)
+            and isinstance(error.original, EphemeralRedirected)
+        ):
             return
         await super().on_error(interaction, error)
 
@@ -380,7 +389,7 @@ client.tree.add_command(birthday_group)
 async def birthday_calendar(interaction: discord.Interaction, days: app_commands.Range[int, 1, 365] = 30):
     ok, result = await build_birthday_calendar(interaction.guild, days)
     if ok:
-        await interaction.response.send_message(view=result)
+        await send_command_response(interaction, view=result)
     else:
         await interaction.response.send_message(view=v2_error(result), ephemeral=True)
 
@@ -480,7 +489,7 @@ def register_display_mode_commands(guild: discord.abc.Snowflake | None = None) -
             target = user or interaction.user
             ok, result = await build_level_view(target, "overall")
             if ok:
-                await interaction.response.send_message(view=result)
+                await send_command_response(interaction, view=result)
             else:
                 await interaction.response.send_message(view=v2_error(result), ephemeral=True)
 
@@ -497,7 +506,7 @@ def register_display_mode_commands(guild: discord.abc.Snowflake | None = None) -
         )
         @app_commands.choices(style=_lb_style_choices)
         async def leaderboard_cmd(interaction: discord.Interaction, page: int | None = None, style: str = "image"):
-            await interaction.response.defer()
+            await defer_command_response(interaction)
             ok, result, lb_file = await build_leaderboard_view(
                 interaction.guild,
                 "total",
@@ -512,7 +521,7 @@ def register_display_mode_commands(guild: discord.abc.Snowflake | None = None) -
                     kwargs = {"view": result, "allowed_mentions": discord.AllowedMentions.none()}
                     if lb_file is not None:
                         kwargs["file"] = lb_file
-                    await interaction.followup.send(**kwargs)
+                    await send_command_followup(interaction, **kwargs)
                     if isinstance(result, OwnedLayoutView):
                         result.message = await interaction.original_response()
                 finally:
@@ -525,12 +534,12 @@ def register_display_mode_commands(guild: discord.abc.Snowflake | None = None) -
         @app_commands.guild_only()
         @app_commands.describe(user="Member to check (defaults to yourself)")
         async def rank_cmd(interaction: discord.Interaction, user: discord.Member | None = None):
-            await interaction.response.defer()
+            await defer_command_response(interaction)
             target = user or interaction.user
             ok, result = await generate_rank_card_file(target, "total", bot=interaction.client)
             if ok:
                 try:
-                    await interaction.followup.send(file=result)
+                    await send_command_followup(interaction, file=result)
                 finally:
                     result.close()
             else:
@@ -554,7 +563,7 @@ def register_display_mode_commands(guild: discord.abc.Snowflake | None = None) -
             target = user or interaction.user
             ok, result = await build_level_view(target, view)
             if ok:
-                await interaction.response.send_message(view=result)
+                await send_command_response(interaction, view=result)
             else:
                 await interaction.response.send_message(view=v2_error(result), ephemeral=True)
 
@@ -572,7 +581,7 @@ def register_display_mode_commands(guild: discord.abc.Snowflake | None = None) -
             page: int | None = None,
             style: str = "image",
         ):
-            await interaction.response.defer()
+            await defer_command_response(interaction)
             ok, result, lb_file = await build_leaderboard_view(
                 interaction.guild,
                 category,
@@ -587,7 +596,7 @@ def register_display_mode_commands(guild: discord.abc.Snowflake | None = None) -
                     kwargs = {"view": result, "allowed_mentions": discord.AllowedMentions.none()}
                     if lb_file is not None:
                         kwargs["file"] = lb_file
-                    await interaction.followup.send(**kwargs)
+                    await send_command_followup(interaction, **kwargs)
                     if isinstance(result, OwnedLayoutView):
                         result.message = await interaction.original_response()
                 finally:
@@ -601,12 +610,12 @@ def register_display_mode_commands(guild: discord.abc.Snowflake | None = None) -
         @app_commands.describe(user="Member to check (defaults to yourself)", view="Choose Both, Chat XP, or Voice XP")
         @app_commands.choices(view=_cv_choices)
         async def rank_cmd(interaction: discord.Interaction, user: discord.Member | None = None, view: str = "auto"):
-            await interaction.response.defer()
+            await defer_command_response(interaction)
             target = user or interaction.user
             ok, result = await generate_rank_card_file(target, view, bot=interaction.client)
             if ok:
                 try:
-                    await interaction.followup.send(file=result)
+                    await send_command_followup(interaction, file=result)
                 finally:
                     result.close()
             else:
@@ -841,7 +850,7 @@ async def ping(interaction: discord.Interaction):
 @client.tree.command(name="toss", description="Toss a coin")
 async def toss(interaction: discord.Interaction):
     result = random.choice(["Heads", "Tails"])
-    await interaction.response.send_message(view=v2_info(f"🪙 **{result}**"), delete_after=180)
+    await send_command_response(interaction, view=v2_info(f"🪙 **{result}**"), delete_after=180)
 
 
 @client.tree.command(name="help", description="View available bot commands grouped by feature")
