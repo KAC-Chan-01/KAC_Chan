@@ -510,6 +510,10 @@ async def handle_chat_xp(message: discord.Message) -> None:
     if (now_ts - last_award) < cooldown:
         return
     _chat_cooldowns[user_id] = now_ts
+    if len(_chat_cooldowns) > 2_000:
+        cutoff = now_ts - max(cooldown, 300)
+        for k in [uid for uid, ts in _chat_cooldowns.items() if ts < cutoff]:
+            _chat_cooldowns.pop(k, None)
 
     min_xp = max(1, int(chat_cfg.get("min_xp", 15)))
     max_xp = max(min_xp, int(chat_cfg.get("max_xp", 25)))
@@ -1077,6 +1081,8 @@ async def _resolve_leaderboard_name(
                 user = None
         if user is not None:
             resolved = discord.utils.escape_markdown(user.display_name or user.name)
+            if len(_user_name_cache) >= 2_000:
+                _user_name_cache.pop(next(iter(_user_name_cache)), None)
             _user_name_cache[uid] = resolved
             return resolved
 

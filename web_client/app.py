@@ -20,7 +20,7 @@ from fastapi.responses import HTMLResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
-from shared_functions.bridge import call_bot_action, fetch_card_preview
+from shared_functions.bridge import call_bot_action, close_bridge_client, fetch_card_preview
 from shared_functions.database import close_db, connect_db
 from web_client import data
 
@@ -64,6 +64,7 @@ NAV_GROUPS = [
 async def lifespan(_app: FastAPI):
     await connect_db(MONGO_URI, MONGO_DB)
     yield
+    await close_bridge_client()
     await close_db()
 
 

@@ -270,6 +270,7 @@ async def start_bot_bridge(client) -> None:
             return web.Response(status=503, text="Guild unavailable")
         uid = int(request.match_info["user_id"])
         view_mode = request.query.get("view", "all")
+        result = None
         try:
             member = guild.get_member(uid) or await guild.fetch_member(uid)
             ok, result = await generate_rank_card_file(member, view=view_mode, bot=client)
@@ -279,12 +280,16 @@ async def start_bot_bridge(client) -> None:
             return web.Response(body=raw, content_type="image/png")
         except Exception as e:
             return web.Response(status=500, text=f"Rank preview failed: {e}")
+        finally:
+            if hasattr(result, "close"):
+                result.close()
 
     async def handle_preview_birthday(request: web.Request) -> web.Response:
         guild = _pick_primary_guild(client)
         if guild is None:
             return web.Response(status=503, text="Guild unavailable")
         uid = int(request.match_info["user_id"])
+        card_file = None
         try:
             member = guild.get_member(uid) or await guild.fetch_member(uid)
             ok, card_file, msg = await build_test_birthday_card(member, bot=client)
@@ -294,6 +299,9 @@ async def start_bot_bridge(client) -> None:
             return web.Response(body=raw, content_type="image/png")
         except Exception as e:
             return web.Response(status=500, text=f"Birthday preview failed: {e}")
+        finally:
+            if hasattr(card_file, "close"):
+                card_file.close()
 
     app = web.Application()
     app.router.add_get("/internal/health", handle_health)
@@ -321,26 +329,51 @@ async def stop_bot_bridge() -> None:
 
 
 # ==============================================================================
-# WEB-SIDE ASYNC CLIENT HELPERS
+# WEB-SIDE ASYNC CLIENT HELPERS (SHARED PERSISTENT POOL)
 # ==============================================================================
 
+_http_client: httpx.AsyncClient | None = None
+_health_cache: tuple[float, dict[str, Any] | None] = (0.0, None)
+_HEALTH_CACHE_TTL = 3.0
+
+
+def _get_http_client() -> httpx.AsyncClient:
+    global _http_client
+    if _http_client is None or _http_client.is_closed:
+        _http_client = httpx.AsyncClient(
+            base_url=BRIDGE_BASE_URL,
+            limits=httpx.Limits(max_connections=10, max_keepalive_connections=4),
+        )
+    return _http_client
+
+
+async def close_bridge_client() -> None:
+    """Close the shared web-side httpx AsyncClient on FastAPI shutdown."""
+    global _http_client
+    if _http_client is not None and not _http_client.is_closed:
+        await _http_client.aclose()
+    _http_client = None
+
+
 async def fetch_bot_health() -> dict[str, Any] | None:
+    global _health_cache
+    now = time.monotonic()
+    if (now - _health_cache[0]) < _HEALTH_CACHE_TTL:
+        return _health_cache[1]
     try:
-        async with httpx.AsyncClient(timeout=2.0) as http:
-            resp = await http.get(f"{BRIDGE_BASE_URL}/internal/health")
-            if resp.status_code == 200:
-                return resp.json()
+        resp = await _get_http_client().get("/internal/health", timeout=2.0)
+        data = resp.json() if resp.status_code == 200 else None
     except Exception:
-        return None
-    return None
+        data = None
+    _health_cache = (now, data)
+    return data
 
 
 async def fetch_bot_guild() -> dict[str, Any] | None:
     try:
-        async with httpx.AsyncClient(timeout=3.0) as http:
-            resp = await http.get(f"{BRIDGE_BASE_URL}/internal/guild")
-            if resp.status_code == 200:
-                return resp.json()
+        resp = await _get_http_client().get("/internal/guild", timeout=3.0)
+        if resp.status_code == 200:
+            return resp.json()
     except Exception:
         return None
     return None
@@ -348,25 +381,25 @@ async def fetch_bot_guild() -> dict[str, Any] | None:
 
 async def notify_bot_reload(section: str = "all", user_id: str = "", sync_commands: bool = False) -> bool:
     try:
-        async with httpx.AsyncClient(timeout=5.0) as http:
-            resp = await http.post(
-                f"{BRIDGE_BASE_URL}/internal/reload",
-                json={"section": section, "user_id": user_id, "sync_commands": sync_commands},
-            )
-            return resp.status_code == 200
+        resp = await _get_http_client().post(
+            "/internal/reload",
+            json={"section": section, "user_id": user_id, "sync_commands": sync_commands},
+            timeout=5.0,
+        )
+        return resp.status_code == 200
     except Exception:
         return False
 
 
 async def call_bot_action(action: str, payload: dict[str, Any] | None = None) -> tuple[bool, str]:
     try:
-        async with httpx.AsyncClient(timeout=25.0) as http:
-            resp = await http.post(
-                f"{BRIDGE_BASE_URL}/internal/action",
-                json={"action": action, "payload": payload or {}},
-            )
-            data = resp.json()
-            return bool(data.get("ok")), str(data.get("message", "Done."))
+        resp = await _get_http_client().post(
+            "/internal/action",
+            json={"action": action, "payload": payload or {}},
+            timeout=25.0,
+        )
+        data = resp.json()
+        return bool(data.get("ok")), str(data.get("message", "Done."))
     except httpx.ConnectError:
         return False, "Bot service is offline — cannot run live Discord action right now."
     except Exception as e:
@@ -374,14 +407,13 @@ async def call_bot_action(action: str, payload: dict[str, Any] | None = None) ->
 
 
 async def fetch_card_preview(kind: str, user_id: str, view_mode: str = "all") -> tuple[bytes | None, str | None]:
-    endpoint = f"{BRIDGE_BASE_URL}/internal/preview/{kind}/{user_id}"
+    endpoint = f"/internal/preview/{kind}/{user_id}"
     params = {"view": view_mode} if kind == "rank" else {}
     try:
-        async with httpx.AsyncClient(timeout=25.0) as http:
-            resp = await http.get(endpoint, params=params)
-            if resp.status_code == 200:
-                return resp.content, None
-            return None, resp.text or f"Preview failed ({resp.status_code})"
+        resp = await _get_http_client().get(endpoint, params=params, timeout=25.0)
+        if resp.status_code == 200:
+            return resp.content, None
+        return None, resp.text or f"Preview failed ({resp.status_code})"
     except httpx.ConnectError:
         return None, "Bot service is offline — start kac_chan_bot.py to render live PNG card previews."
     except Exception as e:

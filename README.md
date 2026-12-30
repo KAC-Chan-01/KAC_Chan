@@ -166,6 +166,7 @@ ExecStart=/usr/bin/python3 -u /root/KAC_Chan/kac_chan_web.py
 Restart=always
 RestartSec=5
 Environment=PYTHONUNBUFFERED=1
+Environment=MALLOC_ARENA_MAX=2
 
 [Install]
 WantedBy=multi-user.target
