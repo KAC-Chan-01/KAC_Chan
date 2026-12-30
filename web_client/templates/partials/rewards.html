@@ -52,7 +52,33 @@
     </section>
   </div>
 
-  <section class="panel">
+  <section class="panel" x-data="{
+    defaultTrack: '{{ track_options[0][0] }}',
+    defaultRole: '{{ dir.assignable_roles[0].id if dir.assignable_roles else '' }}',
+    originalTrack: '',
+    originalLevel: '',
+    editingLabel: '',
+    track: '{{ track_options[0][0] }}',
+    level: 5,
+    role: '{{ dir.assignable_roles[0].id if dir.assignable_roles else '' }}',
+    editMilestone(item, roleName) {
+      this.originalTrack = item.category || this.defaultTrack;
+      this.originalLevel = String(item.level || '');
+      this.editingLabel = roleName + ' (Lv ' + item.level + ')';
+      this.track = item.category || this.defaultTrack;
+      this.level = item.level || 5;
+      this.role = String(item.role_id || this.defaultRole);
+      this.$nextTick(() => this.$refs.milestoneForm?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }));
+    },
+    resetForm() {
+      this.originalTrack = '';
+      this.originalLevel = '';
+      this.editingLabel = '';
+      this.track = this.defaultTrack;
+      this.level = 5;
+      this.role = this.defaultRole;
+    }
+  }">
     <div class="heading">
       <h2>
         <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#medal"/></svg>
@@ -61,48 +87,63 @@
     </div>
 
     {% for item in xp.rewards.roles %}
+    {% set rname = role_map.get(item.role_id, item.role_id) %}
     <div class="row">
       <div class="grow">
-        <strong>{{ role_map.get(item.role_id, item.role_id) }}</strong>
+        <strong>{{ rname }}</strong>
         <small>{{ item.category|state_label }} · Level {{ item.level }}</small>
       </div>
+      <button type="button" class="ghost" aria-label="Edit milestone" title="Edit milestone"
+              @click="editMilestone({{ item|tojson|forceescape }}, {{ rname|tojson|forceescape }})">
+        <svg class="icon" width="16" height="16"><use href="/static/img/icons.svg#pencil"/></svg>
+      </button>
       <form hx-post="/actions/rewards/milestone" hx-target="#page-content" hx-confirm="Remove this reward rule?">
         <input type="hidden" name="track" value="{{ item.category }}">
         <input type="hidden" name="level" value="{{ item.level }}">
         <input type="hidden" name="remove" value="1">
-        <button type="submit" class="ghost dangerText" aria-label="Remove">
+        <button type="submit" class="ghost dangerText" aria-label="Remove" title="Remove milestone">
           <svg class="icon" width="16" height="16"><use href="/static/img/icons.svg#trash-2"/></svg>
         </button>
       </form>
     </div>
     {% endfor %}
 
-    <form hx-post="/actions/rewards/milestone" hx-target="#page-content"
+    <form x-ref="milestoneForm" hx-post="/actions/rewards/milestone" hx-target="#page-content"
           hx-confirm="Save this milestone and replace any matching rule?">
+      <input type="hidden" name="original_track" x-model="originalTrack">
+      <input type="hidden" name="original_level" x-model="originalLevel">
       <div class="pair">
         <label class="field">Track
-          <select name="track" required>
+          <select name="track" x-model="track" required>
             {% for t_key, t_label in track_options %}
             <option value="{{ t_key }}">{{ t_label }}</option>
             {% endfor %}
           </select>
         </label>
         <label class="field">Level
-          <input name="level" type="number" min="1" max="100000" value="5" required>
+          <input name="level" type="number" min="1" max="100000" x-model="level" required>
         </label>
       </div>
       <label class="field">Assign role
-        <select name="role" required>
+        <select name="role" x-model="role" required>
           {% for r in dir.assignable_roles %}
           <option value="{{ r.id }}">{{ r.name }}</option>
           {% endfor %}
         </select>
       </label>
-      <p class="hint">A matching level or role on this track replaces its previous rule.</p>
+      <p class="hint" x-show="originalTrack" x-cloak>
+        Editing <strong x-text="editingLabel"></strong>. You can change its track, level, or role in place.
+      </p>
+      <p class="hint" x-show="!originalTrack">
+        Click the pencil icon on any milestone above to edit it in place. A matching level or role on this track replaces its previous rule.
+      </p>
       <div class="actions">
         <button type="submit" class="primary">
           <svg class="icon" width="16" height="16"><use href="/static/img/icons.svg#check"/></svg>
-          Save milestone
+          <span x-text="originalTrack ? 'Update milestone' : 'Save milestone'">Save milestone</span>
+        </button>
+        <button type="button" class="soft" x-show="originalTrack" x-cloak @click="resetForm()">
+          Cancel
         </button>
       </div>
     </form>

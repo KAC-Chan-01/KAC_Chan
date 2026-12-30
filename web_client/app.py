@@ -364,8 +364,18 @@ async def action_save_milestone(
     level: int = Form(...),
     role: str = Form(default=""),
     remove: str = Form(default=""),
+    original_track: str = Form(default=""),
+    original_level: str = Form(default=""),
 ):
-    ok, msg = await data.save_milestone(track, level, role, remove=bool(remove))
+    orig_lvl = int(original_level) if str(original_level).isdigit() else None
+    ok, msg = await data.save_milestone(
+        track,
+        level,
+        role,
+        remove=bool(remove),
+        original_track=original_track.strip(),
+        original_level=orig_lvl,
+    )
     return await _render_page(request, "rewards", "partials/rewards.html", await _rewards_context(), toast=(msg, not ok))
 
 

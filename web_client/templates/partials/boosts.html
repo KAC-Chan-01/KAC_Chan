@@ -84,7 +84,37 @@
     </form>
   </section>
 
-  <section class="panel">
+  <section class="panel" x-data="{
+    defaultTrack: '{{ event_track_options[0][0] }}',
+    originalName: '',
+    name: '',
+    multiplier: 2,
+    track: '{{ event_track_options[0][0] }}',
+    start: '',
+    end: '',
+    recurrence: 'none',
+    editEvent(ev) {
+      const cats = (ev.categories || []).map(c => String(c).toLowerCase());
+      const toDt = (s) => String(s || '').trim().replace(' ', 'T').slice(0, 16);
+      this.originalName = ev.name || '';
+      this.name = ev.name || '';
+      this.multiplier = ev.multiplier ?? 2;
+      this.track = (cats.includes('chat') && cats.includes('voice')) ? 'both' : (cats.includes('voice') ? 'voice' : 'chat');
+      this.start = toDt(ev.start);
+      this.end = toDt(ev.end);
+      this.recurrence = ev.recurrence || 'none';
+      this.$nextTick(() => this.$refs.eventForm?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }));
+    },
+    resetForm() {
+      this.originalName = '';
+      this.name = '';
+      this.multiplier = 2;
+      this.track = this.defaultTrack;
+      this.start = '';
+      this.end = '';
+      this.recurrence = 'none';
+    }
+  }">
     <div class="heading">
       <h2>
         <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#calendar-clock"/></svg>
@@ -98,26 +128,31 @@
         <strong>{{ ev.name }} · {{ ev.multiplier }}×</strong>
         <small>{{ ev.start }} to {{ ev.end }} IST · {{ ev.recurrence }} · {{ (ev.categories or [])|join(', ') }}</small>
       </div>
+      <button type="button" class="ghost" aria-label="Edit event" title="Edit event"
+              @click="editEvent({{ ev|tojson|forceescape }})">
+        <svg class="icon" width="16" height="16"><use href="/static/img/icons.svg#pencil"/></svg>
+      </button>
       <form hx-post="/actions/boosts/event" hx-target="#page-content" hx-confirm="Remove this event?">
         <input type="hidden" name="name" value="{{ ev.name }}">
         <input type="hidden" name="remove" value="1">
-        <button type="submit" class="ghost dangerText" aria-label="Remove">
+        <button type="submit" class="ghost dangerText" aria-label="Remove" title="Remove event">
           <svg class="icon" width="16" height="16"><use href="/static/img/icons.svg#trash-2"/></svg>
         </button>
       </form>
     </div>
     {% endfor %}
 
-    <form hx-post="/actions/boosts/event" hx-target="#page-content">
+    <form x-ref="eventForm" hx-post="/actions/boosts/event" hx-target="#page-content">
+      <input type="hidden" name="original_name" x-model="originalName">
       <label class="field">Event name
-        <input name="name" type="text" maxlength="100" required>
+        <input name="name" type="text" maxlength="100" x-model="name" required>
       </label>
       <div class="pair">
         <label class="field">Multiplier
-          <input name="multiplier" type="number" step="any" min="0.1" max="100" value="2" required>
+          <input name="multiplier" type="number" step="any" min="0.1" max="100" x-model="multiplier" required>
         </label>
         <label class="field">Applies to
-          <select name="track" required>
+          <select name="track" x-model="track" required>
             {% for t_key, t_label in event_track_options %}
             <option value="{{ t_key }}">{{ t_label }}</option>
             {% endfor %}
@@ -125,23 +160,31 @@
         </label>
       </div>
       <label class="field">Start (IST)
-        <input name="start" type="datetime-local" required>
+        <input name="start" type="datetime-local" x-model="start" required>
       </label>
       <label class="field">End (IST)
-        <input name="end" type="datetime-local" required>
+        <input name="end" type="datetime-local" x-model="end" required>
       </label>
       <label class="field">Repeat
-        <select name="recurrence" required>
+        <select name="recurrence" x-model="recurrence" required>
           <option value="none">None</option>
           <option value="weekly">Weekly</option>
           <option value="yearly">Yearly</option>
         </select>
       </label>
-      <p class="hint">Reuse a name to replace that event.</p>
+      <p class="hint" x-show="originalName" x-cloak>
+        Editing <strong x-text="originalName"></strong>. You can update any field—including its name—without deleting it.
+      </p>
+      <p class="hint" x-show="!originalName">
+        Click the pencil icon on any event above to edit it in place.
+      </p>
       <div class="actions">
         <button type="submit" class="primary">
           <svg class="icon" width="16" height="16"><use href="/static/img/icons.svg#check"/></svg>
-          Save event
+          <span x-text="originalName ? 'Update event' : 'Save event'">Save event</span>
+        </button>
+        <button type="button" class="soft" x-show="originalName" x-cloak @click="resetForm()">
+          Cancel
         </button>
       </div>
     </form>

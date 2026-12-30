@@ -711,22 +711,39 @@ async def save_event_multiplier(payload: dict[str, Any], remove: bool = False) -
     name = str(payload.get("name", "")).strip()[:100]
     if not name:
         return False, "Event name is required."
+    original_name = str(payload.get("original_name", "")).strip()[:100]
     doc = await db["leveling"].find_one({"_id": "multipliers"}) or copy.deepcopy(DEFAULT_XP_MULTIPLIERS)
-    events = [e for e in (doc.get("events") or []) if str(e.get("name", "")).lower() != name.lower()]
+    existing_events = list(doc.get("events") or [])
     if remove:
+        events = [e for e in existing_events if str(e.get("name", "")).lower() != name.lower()]
         msg = f"Removed event '{name}'."
     else:
         track = str(payload.get("track", "both"))
         categories = ["chat", "voice"] if track == "both" else [track]
-        events.append({
+        new_entry = {
             "name": name,
             "multiplier": max(0.1, min(100.0, float(payload.get("multiplier", 2.0)))),
             "categories": categories,
             "start": str(payload.get("start", "")).replace("T", " "),
             "end": str(payload.get("end", "")).replace("T", " "),
             "recurrence": str(payload.get("recurrence", "none")),
-        })
-        msg = f"Saved event '{name}'."
+        }
+        match_keys = {name.lower()}
+        if original_name:
+            match_keys.add(original_name.lower())
+
+        events: list[dict[str, Any]] = []
+        replaced = False
+        for e in existing_events:
+            if str(e.get("name", "")).lower() in match_keys:
+                if not replaced:
+                    events.append(new_entry)
+                    replaced = True
+            else:
+                events.append(e)
+        if not replaced:
+            events.append(new_entry)
+        msg = f"Updated event '{name}'." if (replaced or original_name) else f"Saved event '{name}'."
     await db["leveling"].update_one({"_id": "multipliers"}, {"$set": {"events": events}}, upsert=True)
     await notify_bot_reload("leveling")
     await record_activity("event", msg)
@@ -745,7 +762,14 @@ async def save_rewards_settings(enabled: bool, mode: str) -> tuple[bool, str]:
     return True, "Reward settings saved."
 
 
-async def save_milestone(track: str, level: int, role_id: str = "", remove: bool = False) -> tuple[bool, str]:
+async def save_milestone(
+    track: str,
+    level: int,
+    role_id: str = "",
+    remove: bool = False,
+    original_track: str = "",
+    original_level: int | None = None,
+) -> tuple[bool, str]:
     db = get_db()
     if db is None:
         return False, "MongoDB is not connected."
@@ -758,15 +782,19 @@ async def save_milestone(track: str, level: int, role_id: str = "", remove: bool
         if not str(role_id).isdigit():
             return False, "Select a valid assignable role."
         rid_int = int(role_id)
+        is_edit = bool(original_track and original_level is not None)
         roles_list = [
             r for r in roles_list
             if not (
-                str(r.get("category")) == track
-                and (int(r.get("level", 0)) == level or int(r.get("role_id", 0)) == rid_int)
+                (is_edit and str(r.get("category")) == original_track and int(r.get("level", 0)) == original_level)
+                or (
+                    str(r.get("category")) == track
+                    and (int(r.get("level", 0)) == level or int(r.get("role_id", 0)) == rid_int)
+                )
             )
         ]
         roles_list.append({"category": track, "level": max(1, level), "role_id": rid_int})
-        msg = f"Saved {track} Lv {level} reward."
+        msg = f"Updated {track} Lv {level} reward." if is_edit else f"Saved {track} Lv {level} reward."
     await db["leveling"].update_one({"_id": "rewards"}, {"$set": {"roles": roles_list}}, upsert=True)
     await notify_bot_reload("leveling")
     await record_activity("milestone", msg)
