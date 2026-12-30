@@ -480,7 +480,7 @@ async def action_save_wish(
 # 9 & 10. MEMBERS & RANK CARDS
 # ==============================================================================
 
-async def _member_page_context(member_id: str = "") -> dict[str, Any]:
+async def _member_page_context(member_id: str = "", query: str = "") -> dict[str, Any]:
     directory = await data.get_guild_directory()
     people_list = sorted(directory["people"].values(), key=lambda p: p["name"].lower())
     selected_id = member_id if member_id in directory["people"] else (people_list[0]["id"] if people_list else "")
@@ -490,6 +490,7 @@ async def _member_page_context(member_id: str = "") -> dict[str, Any]:
     return {
         "people_list": people_list,
         "selected_id": selected_id,
+        "member_query": query,
         "person": selected_person,
         "detail": detail,
         "zones": data.DEFAULT_TIMEZONES,
@@ -498,8 +499,8 @@ async def _member_page_context(member_id: str = "") -> dict[str, Any]:
 
 
 @app.get("/members", response_class=HTMLResponse)
-async def page_members(request: Request, id: str = ""):
-    return await _render_page(request, "members", "partials/members.html", await _member_page_context(id))
+async def page_members(request: Request, id: str = "", q: str = ""):
+    return await _render_page(request, "members", "partials/members.html", await _member_page_context(id, q))
 
 
 @app.post("/actions/members/xp", response_class=HTMLResponse)
@@ -509,17 +510,19 @@ async def action_adjust_member_xp(
     mode: str = Form("add"),
     track: str = Form("chat"),
     amount: int = Form(100),
+    q: str = Form(default=""),
 ):
     ok, msg = await call_bot_action("adjust_xp", {"user_id": member, "mode": mode, "track": track, "amount": amount})
     if ok:
         await data.record_activity("adjust", f"{mode} {amount} XP ({track}) for {member}")
-    return await _render_page(request, "members", "partials/members.html", await _member_page_context(member), toast=(msg, not ok))
+    return await _render_page(request, "members", "partials/members.html", await _member_page_context(member, q), toast=(msg, not ok))
 
 
 @app.post("/actions/members/birthday", response_class=HTMLResponse)
 async def action_save_member_birthday(request: Request):
     form = await request.form()
     member = str(form.get("member", ""))
+    q = str(form.get("q", ""))
     remove = bool(form.get("remove"))
     day = int(form.get("day")) if str(form.get("day", "")).isdigit() else None
     month = int(form.get("month")) if str(form.get("month", "")).isdigit() else None
@@ -533,18 +536,19 @@ async def action_save_member_birthday(request: Request):
         privacy=form.get("privacy") is not None,
         remove=remove,
     )
-    return await _render_page(request, "members", "partials/members.html", await _member_page_context(member), toast=(msg, not ok))
+    return await _render_page(request, "members", "partials/members.html", await _member_page_context(member, q), toast=(msg, not ok))
 
 
 @app.get("/cards", response_class=HTMLResponse)
-async def page_cards(request: Request, id: str = ""):
-    return await _render_page(request, "cards", "partials/cards.html", await _member_page_context(id))
+async def page_cards(request: Request, id: str = "", q: str = ""):
+    return await _render_page(request, "cards", "partials/cards.html", await _member_page_context(id, q))
 
 
 @app.post("/actions/cards/save", response_class=HTMLResponse)
 async def action_save_card(request: Request):
     form = await request.form()
     member = str(form.get("member", ""))
+    q = str(form.get("q", ""))
     reset = bool(form.get("reset"))
     payload = {
         "theme": form.get("theme", "auto"),
@@ -558,20 +562,20 @@ async def action_save_card(request: Request):
         "show_avatar_decoration": form.get("show_avatar_decoration") is not None,
     }
     ok, msg = await data.save_member_card_prefs(member, payload, reset=reset)
-    return await _render_page(request, "cards", "partials/cards.html", await _member_page_context(member), toast=(msg, not ok))
+    return await _render_page(request, "cards", "partials/cards.html", await _member_page_context(member, q), toast=(msg, not ok))
 
 
 @app.post("/actions/cards/upload", response_class=HTMLResponse)
-async def action_upload_card_bg(request: Request, member: str = Form(...), image: UploadFile = File(...)):
+async def action_upload_card_bg(request: Request, member: str = Form(...), image: UploadFile = File(...), q: str = Form(default="")):
     raw = await image.read()
     ok, msg = await data.upload_member_card_bg(member, raw, image.content_type or "")
-    return await _render_page(request, "cards", "partials/cards.html", await _member_page_context(member), toast=(msg, not ok))
+    return await _render_page(request, "cards", "partials/cards.html", await _member_page_context(member, q), toast=(msg, not ok))
 
 
 @app.post("/actions/cards/clear-bg", response_class=HTMLResponse)
-async def action_clear_card_bg(request: Request, member: str = Form(...)):
+async def action_clear_card_bg(request: Request, member: str = Form(...), q: str = Form(default="")):
     ok, msg = await data.clear_member_card_bg(member)
-    return await _render_page(request, "cards", "partials/cards.html", await _member_page_context(member), toast=(msg, not ok))
+    return await _render_page(request, "cards", "partials/cards.html", await _member_page_context(member, q), toast=(msg, not ok))
 
 
 @app.get("/api/preview/{kind}/{user_id}")

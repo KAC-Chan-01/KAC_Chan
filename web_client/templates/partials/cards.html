@@ -1,7 +1,28 @@
 {% if not person %}
   <div class="panel empty">No members available yet. Start the Discord bot service to sync guild members.</div>
 {% else %}
-<section class="panel" x-data="{ query: '', selected: '{{ selected_id }}', people: {{ people_list|tojson|forceescape }}, get filtered() { const q = this.query.trim().toLowerCase(); if (!q) return this.people; return this.people.filter(p => (p.name + ' ' + p.username + ' ' + p.id).toLowerCase().includes(q)); } }">
+<section class="panel" x-data="{
+  query: {{ member_query|tojson|forceescape }},
+  currentId: '{{ selected_id }}',
+  selected: '{{ selected_id }}',
+  people: {{ people_list|tojson|forceescape }},
+  get filtered() {
+    const q = this.query.trim().toLowerCase();
+    if (!q) return this.people;
+    return this.people.filter(p => (p.name + ' ' + p.username + ' ' + p.id).toLowerCase().includes(q));
+  },
+  get hasCurrent() {
+    return this.filtered.some(p => p.id === this.currentId);
+  },
+  loadMember(id) {
+    if (!id || id === this.currentId) return;
+    const params = new URLSearchParams({ id });
+    if (this.query.trim()) params.set('q', this.query.trim());
+    const url = '/cards?' + params.toString();
+    htmx.ajax('GET', url, { target: '#page-content', swap: 'innerHTML' });
+    history.pushState({}, '', url);
+  }
+}" x-effect="selected = hasCurrent ? currentId : ''">
   <div class="heading">
     <h2>
       <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#users"/></svg>
@@ -10,10 +31,17 @@
   </div>
   <div class="pair">
     <label class="field">Search by name or ID
-      <input type="search" x-model="query" placeholder="Find member…">
+      <input id="member-search-input" name="q" type="search" x-model="query" placeholder="Find member… (Enter picks 1st match)"
+             @keydown.enter.prevent="if (filtered.length) loadMember(filtered[0].id)">
     </label>
     <label class="field">Selected member
-      <select name="id" x-model="selected" hx-get="/cards" hx-target="#page-content" hx-push-url="true">
+      <select name="id" x-model="selected" @change="loadMember($event.target.value)">
+        <template x-if="filtered.length && !hasCurrent">
+          <option value="" disabled x-text="'Choose from ' + filtered.length + ' match' + (filtered.length === 1 ? '' : 'es') + '…'"></option>
+        </template>
+        <template x-if="!filtered.length">
+          <option value="" disabled>No matching members</option>
+        </template>
         <template x-for="p in filtered" :key="p.id">
           <option :value="p.id" :selected="p.id === selected" x-text="p.name + ' · @' + p.username"></option>
         </template>
@@ -44,7 +72,7 @@
         Rank card
       </h2>
     </div>
-    <form hx-post="/actions/cards/save" hx-target="#page-content" hx-confirm="Update this member’s rank card?">
+    <form hx-post="/actions/cards/save" hx-target="#page-content" hx-include="#member-search-input" hx-confirm="Update this member’s rank card?">
       <input type="hidden" name="member" value="{{ person.id }}">
       <label class="field">Theme
         <select name="theme" x-model="theme" required>
@@ -95,7 +123,7 @@
       </div>
     </form>
 
-    <form hx-post="/actions/cards/save" hx-target="#page-content"
+    <form hx-post="/actions/cards/save" hx-target="#page-content" hx-include="#member-search-input"
           hx-confirm="Reset all preferences and remove the custom background?">
       <input type="hidden" name="member" value="{{ person.id }}">
       <input type="hidden" name="reset" value="1">
@@ -154,7 +182,7 @@
           Using Discord banner or avatar colour.
         {% endif %}
       </p>
-      <form hx-post="/actions/cards/upload" hx-target="#page-content" hx-encoding="multipart/form-data"
+      <form hx-post="/actions/cards/upload" hx-target="#page-content" hx-include="#member-search-input" hx-encoding="multipart/form-data"
             hx-confirm="Replace this member’s background?">
         <input type="hidden" name="member" value="{{ person.id }}">
         <label class="field">PNG, JPG or WebP · Up to 5 MB
@@ -167,7 +195,7 @@
           </button>
         </div>
       </form>
-      <form hx-post="/actions/cards/clear-bg" hx-target="#page-content" hx-confirm="Remove the saved background?">
+      <form hx-post="/actions/cards/clear-bg" hx-target="#page-content" hx-include="#member-search-input" hx-confirm="Remove the saved background?">
         <input type="hidden" name="member" value="{{ person.id }}">
         <div class="actions">
           <button type="submit" class="danger">
