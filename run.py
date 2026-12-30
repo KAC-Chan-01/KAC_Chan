@@ -1,27 +1,32 @@
-import os
+"""Lightweight 60-second GitHub auto-updater for KAC Chan systemd services.
+
+Runs under kac-chan-updater.service. Watches the Git upstream branch, pulls
+fast-forward updates, installs updated Python dependencies if requirements.txt
+changed, and selectively restarts only the affected systemd service(s):
+  - kac-chan-bot.service     (kac_chan_bot.py, bot_functions/, shared_functions/, requirements.txt)
+  - kac-chan-web.service     (kac_chan_web.py, web_client/, shared_functions/, requirements.txt)
+  - kac-chan-updater.service (run.py)
+"""
+
 import subprocess
 import sys
 import time
 from pathlib import Path
 
+REPO_DIR = Path(__file__).resolve().parent
+CHECK_INTERVAL = 60  # seconds
+
+BOT_SERVICE = "kac-chan-bot.service"
+WEB_SERVICE = "kac-chan-web.service"
+UPDATER_SERVICE = "kac-chan-updater.service"
+
 PIP_FLAGS = ["--break-system-packages"] if sys.platform != "win32" and sys.prefix == sys.base_prefix else []
 
-try:
-    import psutil
-except ImportError:
-    print("[INIT] 'psutil' not found. Installing...")
-    subprocess.check_call([sys.executable, "-m", "pip", "install", *PIP_FLAGS, "psutil"])
-    import psutil
 
-REPO_DIR = Path(__file__).resolve().parent
-TARGET_SCRIPT = "kac_chan_pc.py"
-CHECK_INTERVAL = 60  # seconds (60/hour, 1,440/day)
-
-
-def run_git(*args: str) -> tuple[int, str]:
+def run_cmd(*args: str, cwd: Path | None = None) -> tuple[int, str]:
     result = subprocess.run(
-        ["git", *args],
-        cwd=REPO_DIR,
+        list(args),
+        cwd=cwd or REPO_DIR,
         capture_output=True,
         text=True,
     )
@@ -30,126 +35,102 @@ def run_git(*args: str) -> tuple[int, str]:
 
 
 def get_commit(ref: str) -> str | None:
-    code, output = run_git("rev-parse", ref)
+    code, output = run_cmd("git", "rev-parse", ref)
     return output if code == 0 and output else None
 
 
 def check_for_remote_update() -> tuple[str | None, str | None]:
-    code, output = run_git("fetch", "--quiet")
+    code, output = run_cmd("git", "fetch", "--quiet")
     if code != 0:
-        print(f"[WARN] git fetch failed: {output}")
+        print(f"[UPDATER] git fetch failed: {output}")
         return None, None
 
     local_commit = get_commit("HEAD")
     remote_commit = get_commit("@{u}")
     if not local_commit or not remote_commit:
-        print("[WARN] Could not determine local or upstream Git commit. Make sure an upstream branch is set.")
+        print("[UPDATER] Could not determine local or upstream Git commit. Ensure an upstream branch is set.")
         return None, None
 
     return local_commit, remote_commit
 
 
-def pull_latest(old_commit: str, new_commit: str) -> bool:
-    code, output = run_git("pull", "--ff-only")
-    if code != 0:
-        print(f"[ERROR] git pull failed:\n{output}")
-        return False
-
-    print(f"[UPDATE] Pulled latest changes:\n{output}")
-
-    # Reinstall packages only if requirements.txt changed in this update
-    diff_code, changed_files = run_git("diff", "--name-only", old_commit, new_commit)
-    if diff_code == 0 and "requirements.txt" in changed_files.splitlines():
-        print("[UPDATE] requirements.txt changed. Installing updated dependencies...")
-        subprocess.run(
-            [sys.executable, "-m", "pip", "install", *PIP_FLAGS, "-r", str(REPO_DIR / "requirements.txt")],
-            cwd=REPO_DIR,
-        )
-    return True
+def restart_service(service_name: str) -> None:
+    if sys.platform == "win32":
+        print(f"[UPDATER] (Windows dev) Skipping systemctl restart {service_name}")
+        return
+    code, output = run_cmd("systemctl", "restart", service_name)
+    if code == 0:
+        print(f"[UPDATER] Restarted {service_name}")
+    else:
+        print(f"[UPDATER] Failed to restart {service_name}: {output}")
 
 
-def kill_bot_processes(process: subprocess.Popen | None = None):
-    targets: list[psutil.Process] = []
-    my_pid = os.getpid()
+def determine_affected_services(changed_files: list[str]) -> tuple[bool, bool, bool]:
+    """Return (restart_bot, restart_web, restart_updater) based on changed repo paths."""
+    restart_bot = False
+    restart_web = False
+    restart_updater = False
 
-    # 1. Include the tracked process and any child processes
-    if process is not None and process.poll() is None:
-        try:
-            parent = psutil.Process(process.pid)
-            targets.extend(parent.children(recursive=True))
-            targets.append(parent)
-        except psutil.NoSuchProcess:
-            pass
-
-    # 2. Catch any stray processes running TARGET_SCRIPT
-    seen_pids = {p.pid for p in targets}
-    for proc in psutil.process_iter(["pid", "cmdline"]):
-        try:
-            if proc.pid == my_pid or proc.pid in seen_pids:
-                continue
-            cmdline = proc.info.get("cmdline") or []
-            if any(TARGET_SCRIPT in arg for arg in cmdline):
-                targets.append(proc)
-                seen_pids.add(proc.pid)
-        except (psutil.NoSuchProcess, psutil.AccessDenied):
+    for path in changed_files:
+        norm = path.strip().replace("\\", "/")
+        if not norm:
             continue
+        if norm == "requirements.txt" or norm.startswith("shared_functions/"):
+            restart_bot = True
+            restart_web = True
+        elif norm == "kac_chan_bot.py" or norm.startswith("bot_functions/"):
+            restart_bot = True
+        elif norm == "kac_chan_web.py" or norm.startswith("web_client/"):
+            restart_web = True
+        elif norm == "run.py":
+            restart_updater = True
 
-    if not targets:
+    return restart_bot, restart_web, restart_updater
+
+
+def apply_update(old_commit: str, new_commit: str) -> None:
+    code, output = run_cmd("git", "pull", "--ff-only")
+    if code != 0:
+        print(f"[UPDATER] git pull --ff-only failed:\n{output}")
         return
 
-    # Ask politely first, then force-kill anything still alive after 5 seconds
-    for proc in targets:
-        try:
-            proc.terminate()
-        except psutil.NoSuchProcess:
-            pass
+    print(f"[UPDATER] Pulled {old_commit[:7]} -> {new_commit[:7]}:\n{output}")
 
-    _, alive = psutil.wait_procs(targets, timeout=5)
-    for proc in alive:
-        try:
-            proc.kill()
-        except psutil.NoSuchProcess:
-            pass
+    diff_code, diff_out = run_cmd("git", "diff", "--name-only", old_commit, new_commit)
+    changed_files = diff_out.splitlines() if diff_code == 0 else []
 
+    if "requirements.txt" in changed_files:
+        print("[UPDATER] requirements.txt changed. Installing dependencies...")
+        pip_code, pip_out = run_cmd(
+            sys.executable, "-m", "pip", "install", *PIP_FLAGS, "-r", str(REPO_DIR / "requirements.txt")
+        )
+        if pip_code != 0:
+            print(f"[UPDATER] pip install warning/error:\n{pip_out}")
 
-def start_bot() -> subprocess.Popen:
-    print(f"[START] Launching {TARGET_SCRIPT}...")
-    env = os.environ.copy()
-    if sys.platform != "win32":
-        env.setdefault("MALLOC_ARENA_MAX", "2")
-    return subprocess.Popen([sys.executable, str(REPO_DIR / TARGET_SCRIPT)], cwd=REPO_DIR, env=env)
+    restart_bot, restart_web, restart_updater = determine_affected_services(changed_files)
+
+    if restart_bot:
+        restart_service(BOT_SERVICE)
+    if restart_web:
+        restart_service(WEB_SERVICE)
+    if not (restart_bot or restart_web or restart_updater):
+        print("[UPDATER] Only docs/non-runtime files changed — no service restart needed.")
+    if restart_updater:
+        print("[UPDATER] run.py changed — restarting updater service...")
+        restart_service(UPDATER_SERVICE)
 
 
 def main():
-    kill_bot_processes()  # Clean up any leftover instance before starting
-    process = start_bot()
-    print(f"[INIT] Watching GitHub repo every {CHECK_INTERVAL}s...")
-
+    print(f"[UPDATER] Watching GitHub repo every {CHECK_INTERVAL}s (selective systemd restarts)...")
     try:
         while True:
             time.sleep(CHECK_INTERVAL)
-
             local_commit, remote_commit = check_for_remote_update()
             if local_commit and remote_commit and local_commit != remote_commit:
-                print(f"[UPDATE] New commit detected: {local_commit[:7]} -> {remote_commit[:7]}")
-                print("[UPDATE] Stopping bot processes...")
-                kill_bot_processes(process)
-
-                if pull_latest(local_commit, remote_commit):
-                    process = start_bot()
-                else:
-                    print("[WARN] Restarting previous version after failed pull...")
-                    process = start_bot()
-                continue
-
-            # Auto-restart if the bot crashed unexpectedly
-            if process.poll() is not None:
-                print(f"[WARN] {TARGET_SCRIPT} exited with code {process.returncode}. Restarting...")
-                process = start_bot()
-
+                print(f"[UPDATER] New commit detected: {local_commit[:7]} -> {remote_commit[:7]}")
+                apply_update(local_commit, remote_commit)
     except KeyboardInterrupt:
-        print("\n[EXIT] Shutting down launcher and stopping bot...")
-        kill_bot_processes(process)
+        print("\n[UPDATER] Shutting down updater.")
 
 
 if __name__ == "__main__":

@@ -3,8 +3,8 @@ import random
 import discord
 from discord.ext import tasks
 
-from functions.database import get_db
-from functions.state import PersonaState, transition
+from shared_functions.database import get_db
+from shared_functions.state import PersonaState, transition
 
 # How often KAC Chan changes her activity and status dot
 CHANGE_INTERVAL_HOURS = 1

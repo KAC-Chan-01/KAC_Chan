@@ -8,9 +8,9 @@ from datetime import datetime, timedelta, timezone
 import discord
 from discord.ext import tasks
 
-from functions.birthdays import get_ist_now
-from functions.database import get_db
-from functions.ui import (
+from bot_functions.birthdays import get_ist_now
+from shared_functions.database import get_db
+from bot_functions.ui import (
     ACCENT_DANGER,
     ACCENT_MUTED,
     ACCENT_PRIMARY,
@@ -887,7 +887,7 @@ async def handle_honeypot_message(message: discord.Message) -> bool:
 
 async def _post_honeypot_warning(channel: discord.TextChannel) -> tuple[bool, str]:
     """Post the Honeypot Warning Card PNG inside the channel, falling back to text on error."""
-    from functions.honeypot_card import FALLBACK_WARNING_TEXT, get_honeypot_warning_card_file
+    from bot_functions.honeypot_card import FALLBACK_WARNING_TEXT, get_honeypot_warning_card_file
 
     try:
         card_file = await get_honeypot_warning_card_file()

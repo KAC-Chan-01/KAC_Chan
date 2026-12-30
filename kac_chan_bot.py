@@ -7,14 +7,14 @@ from discord import app_commands
 from discord.ext import commands
 from dotenv import load_dotenv
 
-from functions.auto_roles import (
+from bot_functions.auto_roles import (
     build_role_modify_panel,
     build_role_setup_modal,
     ensure_role_sections,
     register_role_views,
     send_role_post_preview,
 )
-from functions.birthdays import (
+from bot_functions.birthdays import (
     add_birthday_message,
     build_birthday_calendar,
     build_birthday_config_panel,
@@ -30,13 +30,13 @@ from functions.birthdays import (
     start_birthday_loop,
     sync_ntp_time,
 )
-from functions.bot_config import (
+from bot_functions.bot_config import (
     build_bot_config_view,
     check_command_channel_allowed,
     ensure_bot_config_sections,
 )
-from functions.database import check_db_on_startup, close_db, get_db
-from functions.honeypot import (
+from shared_functions.database import check_db_on_startup, close_db, get_db
+from bot_functions.honeypot import (
     build_honeypot_config_view,
     build_honeypot_logs_view,
     ensure_honeypot_sections,
@@ -46,7 +46,7 @@ from functions.honeypot import (
     list_honeypot_channels,
     start_honeypot_loop,
 )
-from functions.leveling import (
+from bot_functions.leveling import (
     build_config_view,
     build_leaderboard_view,
     build_level_view,
@@ -62,16 +62,16 @@ from functions.leveling import (
     set_display_mode_callback,
     start_voice_xp_loop,
 )
-from functions.persona import ensure_persona_sections, start_persona_loop
-from functions.rank_card import (
+from bot_functions.persona import ensure_persona_sections, start_persona_loop
+from bot_functions.rank_card import (
     build_rankcard_set_panel,
     generate_rank_card_file,
     reset_card_prefs,
     save_card_background,
     save_card_prefs,
 )
-from functions.state import BotState, derive_role_menu_state, get_system_snapshot, transition
-from functions.ui import (
+from shared_functions.state import BotState, derive_role_menu_state, get_system_snapshot, transition
+from bot_functions.ui import (
     ACCENT_BIRTHDAY,
     ACCENT_PRIMARY,
     ACCENT_TEAL,

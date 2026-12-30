@@ -8,7 +8,7 @@ from pathlib import Path
 import discord
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont
 
-from functions.rank_card import (
+from bot_functions.rank_card import (
     _apply_fine_grain_inplace,
     _image_semaphore,
     _load_font,

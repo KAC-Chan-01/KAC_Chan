@@ -12,9 +12,9 @@ import discord
 import ntplib
 from discord.ext import tasks
 
-from functions.database import get_db
-from functions.state import ClockState, transition
-from functions.ui import (
+from shared_functions.database import get_db
+from shared_functions.state import ClockState, transition
+from bot_functions.ui import (
     ACCENT_BIRTHDAY,
     ACCENT_DANGER,
     ACCENT_MUTED,
@@ -1353,7 +1353,7 @@ async def build_test_birthday_card(
     )
 
     try:
-        from functions.birthday_card import generate_birthday_card_bytes
+        from bot_functions.birthday_card import generate_birthday_card_bytes
 
         png_bytes = await generate_birthday_card_bytes(
             user,
@@ -1494,7 +1494,7 @@ async def birthday_check_loop(client: discord.Client):
                     day=int(data["day"]),
                     month=int(data["month"]),
                 )
-                from functions.birthday_card import generate_birthday_card_bytes
+                from bot_functions.birthday_card import generate_birthday_card_bytes
 
                 png_bytes = await generate_birthday_card_bytes(
                     member,

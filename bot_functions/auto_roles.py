@@ -3,8 +3,8 @@ import re
 
 import discord
 
-from functions.database import get_db
-from functions.ui import (
+from shared_functions.database import get_db
+from bot_functions.ui import (
     ACCENT_DANGER,
     ACCENT_MUTED,
     ACCENT_PRIMARY,

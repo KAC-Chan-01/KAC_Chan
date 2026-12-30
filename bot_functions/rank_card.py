@@ -15,8 +15,8 @@ from pathlib import Path
 import discord
 from PIL import Image, ImageChops, ImageDraw, ImageFilter, ImageFont, ImageOps
 
-from functions.database import get_db
-from functions.leveling import (
+from shared_functions.database import get_db
+from bot_functions.leveling import (
     COLLECTION_NAME,
     _flush_voice_user,
     _format_voice_time,
@@ -25,7 +25,7 @@ from functions.leveling import (
     get_display_mode,
     get_progress,
 )
-from functions.ui import ACCENT_PRIMARY, OwnedLayoutView, v2_card
+from bot_functions.ui import ACCENT_PRIMARY, OwnedLayoutView, v2_card
 
 # ==============================================================================
 # CANVAS & DESIGN CONSTANTS (1400 x 1120px, 5:4 aspect ratio, 2x supersampled)

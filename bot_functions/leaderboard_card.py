@@ -1,7 +1,7 @@
 """Dark pill-style leaderboard PNG renderer with genuine alpha transparency.
 
 Reuses fonts, Unicode fallback helpers, asset caching, and the single-worker
-render executor from ``functions.rank_card`` without altering the Rank Card design.
+render executor from ``bot_functions.rank_card`` without altering the Rank Card design.
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ import aiohttp
 import discord
 from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps
 
-from functions.rank_card import (
+from bot_functions.rank_card import (
     _AssetCache,
     _build_char_runs,
     _fetch_asset_cached,

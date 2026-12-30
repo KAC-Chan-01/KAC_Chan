@@ -118,21 +118,57 @@ pip3 install --break-system-packages -r requirements.txt
 
 ---
 
-### 5. Set Up `systemd` with `run.py` Auto-Deploy
+### 5. Set Up the 3 Isolated `systemd` Services
 
-`run.py` launches `kac_chan_pc.py`, monitors it for crashes, and checks your GitHub upstream branch every 60 seconds. Whenever you push a new commit to GitHub, `run.py` automatically stops the bot (gracefully flushing active Voice XP sessions), pulls the update, installs any new packages if `requirements.txt` changed, and starts the bot back up.
+KAC Chan runs as three isolated `systemd` services so a crash in the web client never takes down the Discord bot (and vice versa):
 
-Create a `systemd` service file:
+- **`kac-chan-bot.service`** — runs `kac_chan_bot.py`
+- **`kac-chan-web.service`** — runs `kac_chan_web.py`
+- **`kac-chan-updater.service`** — runs `run.py`, polling GitHub every 60s and selectively restarting only the service(s) whose files changed
+
+Create all three service files:
 
 ```bash
-nano /etc/systemd/system/kac-chan.service
-```
-
-Paste the following (adjust `WorkingDirectory` and `ExecStart` if you used a different path or a virtualenv):
-
-```ini
+cat << 'EOF' > /etc/systemd/system/kac-chan-bot.service
 [Unit]
-Description=KAC Chan Discord Bot (Auto-Updating Launcher)
+Description=KAC Chan Discord Bot
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root/KAC_Chan
+ExecStart=/usr/bin/python3 -u /root/KAC_Chan/kac_chan_bot.py
+Restart=always
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+Environment=MALLOC_ARENA_MAX=2
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+cat << 'EOF' > /etc/systemd/system/kac-chan-web.service
+[Unit]
+Description=KAC Chan Web Client
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/root/KAC_Chan
+ExecStart=/usr/bin/python3 -u /root/KAC_Chan/kac_chan_web.py
+Restart=always
+RestartSec=5
+Environment=PYTHONUNBUFFERED=1
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+cat << 'EOF' > /etc/systemd/system/kac-chan-updater.service
+[Unit]
+Description=KAC Chan GitHub Auto-Updater
 After=network-online.target
 Wants=network-online.target
 
@@ -146,20 +182,21 @@ Environment=PYTHONUNBUFFERED=1
 
 [Install]
 WantedBy=multi-user.target
+EOF
 ```
 
-Enable and start the service:
+Enable and start all three services:
 
 ```bash
 systemctl daemon-reload
-systemctl enable --now kac-chan
-systemctl status kac-chan
+systemctl enable --now kac-chan-bot kac-chan-web kac-chan-updater
+systemctl status kac-chan-bot kac-chan-web kac-chan-updater --no-pager
 ```
 
-Follow live logs anytime with:
+Follow live logs across all three services anytime with:
 
 ```bash
-journalctl -u kac-chan -f
+journalctl -u kac-chan-bot -u kac-chan-web -u kac-chan-updater -f
 ```
 
 ---
@@ -252,24 +289,28 @@ Once the bot is online and commands are synced, run these admin commands in Disc
 
 ```text
 KAC_Chan_v2/
-├── kac_chan_pc.py          # Main bot entry point, slash commands, event hooks
-├── run.py                  # Auto-updating launcher (GitHub poll + auto-restart)
+├── kac_chan_bot.py         # Bot entry point (kac-chan-bot.service)
+├── kac_chan_web.py         # Web client entry point (kac-chan-web.service)
+├── run.py                  # 60s selective GitHub updater (kac-chan-updater.service)
 ├── requirements.txt        # Python dependencies
 ├── .env / token.env        # Secrets & runtime configuration (gitignored)
-└── functions/
-    ├── auto_roles.py       # Basic & Anniversary role menus
-    ├── birthday_card.py    # 1400x1120 PNG Birthday Wish Card renderer
-    ├── birthdays.py        # Birthday storage, scheduler, wishes CRUD, calendar
-    ├── bot_config.py       # /bot config & global command-channel enforcement
-    ├── database.py         # Async MongoDB connection & startup alerts
-    ├── honeypot.py         # Honeypot channels, softban/timed-ban escalation, daily rotation, logs
-    ├── honeypot_card.py    # 1800x900 PNG Honeypot Warning Card renderer (embedded WebP icon)
-    ├── leaderboard_card.py # Supersampled PNG Leaderboard renderer
-    ├── leveling.py         # Chat/Voice XP engine, curves, rewards, /xp config
-    ├── persona.py          # Hourly rotating bot presence/status from MongoDB
-    ├── rank_card.py        # Transparent PNG Rank Card renderer & user prefs
-    ├── state.py            # Runtime state tracking for /status
-    └── ui.py               # Shared Discord Components V2 helpers & palette
+├── shared_functions/       # Modules shared between the bot and web client
+│   ├── database.py         # Async MongoDB connection & startup alerts
+│   └── state.py            # Runtime state tracking for /status
+├── bot_functions/          # Bot-only modules
+│   ├── auto_roles.py       # Basic & Anniversary role menus
+│   ├── birthday_card.py    # 1400x1120 PNG Birthday Wish Card renderer
+│   ├── birthdays.py        # Birthday storage, scheduler, wishes CRUD, calendar
+│   ├── bot_config.py       # /bot config & global command-channel enforcement
+│   ├── honeypot.py         # Honeypot channels, softban/timed-ban escalation, rotation, logs
+│   ├── honeypot_card.py    # 1800x900 PNG Honeypot Warning Card renderer (embedded WebP icon)
+│   ├── leaderboard_card.py # Supersampled PNG Leaderboard renderer
+│   ├── leveling.py         # Chat/Voice XP engine, curves, rewards, /xp config
+│   ├── persona.py          # Hourly rotating bot presence/status from MongoDB
+│   ├── rank_card.py        # Transparent PNG Rank Card renderer & user prefs
+│   └── ui.py               # Shared Discord Components V2 helpers & palette
+└── web_client/             # FastAPI + HTMX + Alpine.js + Tailwind web client files
+    └── __init__.py
 ```
 
 ### MongoDB Collections (Auto-Created on Startup)
@@ -284,7 +325,7 @@ KAC_Chan_v2/
 | `honeypot` | Honeypot name pool, active channel registry, user offence counters, and scheduled timed unbans. |
 | `honeypot_logs` | Indexed per-event log entries for `/honeypot logs`. |
 
-> **Clean Reset Tip:** If you ever want a completely fresh database, stop the bot (`systemctl stop kac-chan`), drop all collections in MongoDB Atlas, delete any leftover test honeypot channels in Discord, and start the bot again (`systemctl start kac-chan`). Every collection, default document, and index will be recreated automatically on startup.
+> **Clean Reset Tip:** If you ever want a completely fresh database, stop the services (`systemctl stop kac-chan-bot kac-chan-web`), drop all collections in MongoDB Atlas, delete any leftover test honeypot channels in Discord, and start them again (`systemctl start kac-chan-bot kac-chan-web`). Every collection, default document, and index will be recreated automatically on startup.
 
 ---
 
@@ -299,7 +340,7 @@ The card renderers automatically look for bundled `.ttf` fonts in `assets/fonts/
 
 ### Custom Honeypot Icon Override
 
-The Honeypot Warning Card ships with the custom 3D honey pot icon embedded directly as base64 WebP inside `functions/honeypot_card.py`, so no external image file is required. If you ever want to swap it without editing code, place a transparent PNG/WebP at `assets/Honeypot.webp` — the renderer will prioritize the file on disk and automatically invalidate its cached PNG.
+The Honeypot Warning Card ships with the custom 3D honey pot icon embedded directly as base64 WebP inside `bot_functions/honeypot_card.py`, so no external image file is required. If you ever want to swap it without editing code, place a transparent PNG/WebP at `assets/Honeypot.webp` — the renderer will prioritize the file on disk and automatically invalidate its cached PNG.
 
 ### Custom Honeypot Channel Name Pool
 
@@ -317,14 +358,15 @@ The bot rotates its Discord status/activity every hour using the `persona` colle
 
 ### Local Development & Testing
 
-To run the bot directly on Windows/macOS without the `run.py` GitHub watcher:
+To run the bot or web client directly on Windows/macOS without the `run.py` GitHub watcher:
 
 ```bash
-python kac_chan_pc.py
+python kac_chan_bot.py
+python kac_chan_web.py
 ```
 
 ### Troubleshooting
 
-- **Bot isn't responding to slash commands:** Check `journalctl -u kac-chan -n 100 --no-pager` for startup errors or `ImportError` tracebacks, and verify `GUILD_ID` is set in `.env` for instant command sync.
+- **Bot or web service throwing errors:** Inspect live logs across all three services with `journalctl -u kac-chan-bot -u kac-chan-web -u kac-chan-updater -f`, or check only recent warnings/errors with `journalctl -u kac-chan-bot -u kac-chan-web -u kac-chan-updater --since today -p warning..err --no-pager`.
 - **Honeypot failed to ban a user:** Ensure the bot has **Ban Members** permission and its role sits **above** the target user's highest role in **Server Settings → Roles**.
 - **MongoDB connection alert on startup:** Confirm your LXC's current IP is allowlisted in MongoDB Atlas **Network Access** and `MONGO_URI` has no unescaped special characters in the password.

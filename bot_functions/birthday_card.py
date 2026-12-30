@@ -6,8 +6,8 @@ from pathlib import Path
 import discord
 from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps
 
-from functions.database import get_db
-from functions.rank_card import (
+from shared_functions.database import get_db
+from bot_functions.rank_card import (
     AVATAR_CX,
     AVATAR_CY,
     AVATAR_DIAM,

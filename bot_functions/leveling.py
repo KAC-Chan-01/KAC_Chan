@@ -11,10 +11,10 @@ from datetime import datetime, timedelta
 import discord
 from discord.ext import tasks
 
-from functions.birthdays import IST, get_ist_now
-from functions.database import get_db
-from functions.state import VoiceEngineState, transition
-from functions.ui import (
+from bot_functions.birthdays import IST, get_ist_now
+from shared_functions.database import get_db
+from shared_functions.state import VoiceEngineState, transition
+from bot_functions.ui import (
     ACCENT_GOLD,
     ACCENT_PRIMARY,
     ACCENT_TEAL,
@@ -1241,7 +1241,7 @@ async def _render_lb_attachment(
     if not entries:
         return None, None
     try:
-        from functions.leaderboard_card import generate_leaderboard_png
+        from bot_functions.leaderboard_card import generate_leaderboard_png
 
         png_bytes = await generate_leaderboard_png(guild, entries, bot=bot)
         if not png_bytes:

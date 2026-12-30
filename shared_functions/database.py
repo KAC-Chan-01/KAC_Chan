@@ -1,8 +1,6 @@
-import discord
 from pymongo import AsyncMongoClient
 
-from functions.state import DbState, transition
-from functions.ui import v2_error, v2_warning
+from shared_functions.state import DbState, transition
 
 DB_ALERT_CHANNEL_ID = 722466252815073350
 
@@ -38,7 +36,7 @@ async def connect_db(uri: str, db_name: str = "kac_chan") -> tuple[str, str | No
 
 
 async def check_db_on_startup(
-    client: discord.Client,
+    client,
     uri: str,
     db_name: str = "kac_chan",
     alert_channel_id: int = DB_ALERT_CHANNEL_ID,
@@ -47,6 +45,8 @@ async def check_db_on_startup(
     status, reason = await connect_db(uri, db_name)
     if status == "connected":
         return True
+
+    from bot_functions.ui import v2_error, v2_warning
 
     if status == "missing":
         alert_view = v2_warning(
