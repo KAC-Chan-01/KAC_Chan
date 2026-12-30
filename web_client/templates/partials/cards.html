@@ -84,9 +84,19 @@
 
       <div x-show="theme === 'custom'" x-cloak>
         <p class="hint">Use #RRGGBB or #RRGGBBAA. Leave blank for default colours.</p>
-        {% for key, lbl in [('accent_color','Accent'),('bg_color','Background'),('panel_icon_color','Icons'),('panel_text_color','Text'),('panel_bar_color','Progress bars')] %}
+        {% for key, lbl, ph in [
+          ('accent_color','Accent','#BF8AF5'),
+          ('bg_color','Background','#351747'),
+          ('panel_icon_color','Icons','#FFFFFFFF'),
+          ('panel_text_color','Text','#FFFFFFFF'),
+          ('panel_numbers_color','Numbers','#FFFFFFFF'),
+          ('panel_bar_color','XP bars','#FFFFFFFF'),
+          ('panel_track_color','XP track','#FFFFFF29'),
+          ('panel_fill_color','Panel fill','#00000024'),
+          ('panel_border_color','Panel border','#FFFFFF5A')
+        ] %}
         <label class="field">{{ lbl }}
-          <input name="{{ key }}" type="text" maxlength="9" placeholder="#FFFFFF00"
+          <input name="{{ key }}" type="text" maxlength="9" placeholder="{{ ph }}"
                  pattern="#?[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?" value="{{ detail.prefs[key] or '' }}">
         </label>
         {% endfor %}

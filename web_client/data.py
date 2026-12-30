@@ -109,7 +109,11 @@ DEFAULT_CARD_PREFS = {
     "bg_color": None,
     "panel_icon_color": None,
     "panel_text_color": None,
+    "panel_numbers_color": None,
     "panel_bar_color": None,
+    "panel_track_color": None,
+    "panel_fill_color": None,
+    "panel_border_color": None,
     "show_birthday": True,
     "show_avatar_decoration": True,
     "bg_file": None,
@@ -1167,7 +1171,17 @@ async def save_member_card_prefs(user_id: str, payload: dict[str, Any], reset: b
         "show_avatar_decoration": bool(payload.get("show_avatar_decoration")),
     }
     if theme == "custom":
-        for key in ("accent_color", "bg_color", "panel_icon_color", "panel_text_color", "panel_bar_color"):
+        for key in (
+            "accent_color",
+            "bg_color",
+            "panel_icon_color",
+            "panel_text_color",
+            "panel_numbers_color",
+            "panel_bar_color",
+            "panel_track_color",
+            "panel_fill_color",
+            "panel_border_color",
+        ):
             updates[key] = _normalize_hex(payload.get(key))
 
     await db["leveling"].update_one({"_id": doc_id}, {"$set": updates}, upsert=True)

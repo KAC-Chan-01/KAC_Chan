@@ -596,7 +596,11 @@ async def action_save_card(request: Request):
         "bg_color": form.get("bg_color", ""),
         "panel_icon_color": form.get("panel_icon_color", ""),
         "panel_text_color": form.get("panel_text_color", ""),
+        "panel_numbers_color": form.get("panel_numbers_color", ""),
         "panel_bar_color": form.get("panel_bar_color", ""),
+        "panel_track_color": form.get("panel_track_color", ""),
+        "panel_fill_color": form.get("panel_fill_color", ""),
+        "panel_border_color": form.get("panel_border_color", ""),
         "show_birthday": form.get("show_birthday") is not None,
         "show_avatar_decoration": form.get("show_avatar_decoration") is not None,
     }

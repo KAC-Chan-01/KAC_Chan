@@ -166,7 +166,11 @@ DEFAULT_CARD_PREFS = {
     "bg_color": None,
     "panel_icon_color": None,
     "panel_text_color": None,
+    "panel_numbers_color": None,
     "panel_bar_color": None,
+    "panel_track_color": None,
+    "panel_fill_color": None,
+    "panel_border_color": None,
     "bar_style": "rounded",
     "show_messages": True,
     "show_voice": True,
@@ -954,7 +958,11 @@ async def save_card_prefs(
     bg_color: str | None = None,
     panel_icon_color: str | None = None,
     panel_text_color: str | None = None,
+    panel_numbers_color: str | None = None,
     panel_bar_color: str | None = None,
+    panel_track_color: str | None = None,
+    panel_fill_color: str | None = None,
+    panel_border_color: str | None = None,
     bar_style: str | None = None,
     show_messages: bool | None = None,
     show_voice: bool | None = None,
@@ -973,7 +981,11 @@ async def save_card_prefs(
         ("bg_color", bg_color, "#351747"),
         ("panel_icon_color", panel_icon_color, "#ffffff"),
         ("panel_text_color", panel_text_color, "#ffffff"),
+        ("panel_numbers_color", panel_numbers_color, "#ffffff"),
         ("panel_bar_color", panel_bar_color, "#ffffff"),
+        ("panel_track_color", panel_track_color, "#ffffff29"),
+        ("panel_fill_color", panel_fill_color, "#00000024"),
+        ("panel_border_color", panel_border_color, "#ffffff5a"),
     ):
         if val is not None:
             norm = _normalize_hex(val)
@@ -984,16 +996,19 @@ async def save_card_prefs(
     if theme is not None:
         prefs["theme"] = theme
         if theme != "custom":
-            if accent_color is None:
-                prefs["accent_color"] = None
-            if bg_color is None:
-                prefs["bg_color"] = None
-            if panel_icon_color is None:
-                prefs["panel_icon_color"] = None
-            if panel_text_color is None:
-                prefs["panel_text_color"] = None
-            if panel_bar_color is None:
-                prefs["panel_bar_color"] = None
+            for clear_key, passed_val in (
+                ("accent_color", accent_color),
+                ("bg_color", bg_color),
+                ("panel_icon_color", panel_icon_color),
+                ("panel_text_color", panel_text_color),
+                ("panel_numbers_color", panel_numbers_color),
+                ("panel_bar_color", panel_bar_color),
+                ("panel_track_color", panel_track_color),
+                ("panel_fill_color", panel_fill_color),
+                ("panel_border_color", panel_border_color),
+            ):
+                if passed_val is None:
+                    prefs[clear_key] = None
 
     if bg_blend_mode is not None:
         mode = bg_blend_mode.strip().lower()
@@ -1486,16 +1501,19 @@ def _draw_stat_panel(
     secondary_rgb: tuple[int, int, int] | tuple[int, int, int, int],
     is_light: bool,
     bar_rgb: tuple[int, int, int] | tuple[int, int, int, int] | None = None,
-    numbers_rgb: tuple[int, int, int] | None = None,
+    numbers_rgb: tuple[int, int, int] | tuple[int, int, int, int] | None = None,
     rank: int | None = None,
     show_rank_pill: bool = False,
+    panel_fill_rgba: tuple[int, int, int, int] | None = None,
+    panel_border_rgba: tuple[int, int, int, int] | None = None,
+    panel_track_rgba: tuple[int, int, int, int] | None = None,
 ) -> None:
     rad = PANEL_RADIUS * s
     pad_x = PANEL_PAD_X * s
     border_w = max(2, int(round(1.75 * s)))
     sep_w = max(1, int(round(1.25 * s)))
 
-    # Translucent panel with subtle vertical darkening gradient
+    # Translucent panel with subtle vertical darkening gradient (or custom solid/translucent fill)
     panel = Image.new("RGBA", (pw, ph), (0, 0, 0, 0))
     pmask = Image.new("L", (pw, ph), 0)
     pgrad_1d = None
@@ -1504,30 +1522,39 @@ def _draw_stat_panel(
     try:
         ImageDraw.Draw(pmask).rounded_rectangle((0, 0, pw - 1, ph - 1), radius=rad, fill=255)
 
-        pgrad_1d = Image.new("RGBA", (1, ph))
-        gpx = pgrad_1d.load()
-        for yy in range(ph):
-            t = yy / max(1, ph - 1)
-            if is_light:
-                a = int(round(170 - 30 * t))
-                gpx[0, yy] = (255, 255, 255, a)
-            else:
-                # Top: subtle lighter tint (~5% white); bottom: subtly darker (~2% black)
-                if t < 0.5:
-                    a = int(round(16 * (1 - t * 2)))
+        pdraw = ImageDraw.Draw(panel)
+        if panel_fill_rgba is not None:
+            if panel_fill_rgba[3] > 0:
+                pdraw.rounded_rectangle((0, 0, pw - 1, ph - 1), radius=rad, fill=panel_fill_rgba)
+        else:
+            pgrad_1d = Image.new("RGBA", (1, ph))
+            gpx = pgrad_1d.load()
+            for yy in range(ph):
+                t = yy / max(1, ph - 1)
+                if is_light:
+                    a = int(round(170 - 30 * t))
                     gpx[0, yy] = (255, 255, 255, a)
                 else:
-                    a = int(round(28 * ((t - 0.5) * 2)))
-                    gpx[0, yy] = (0, 0, 0, a)
-        pgrad = pgrad_1d.resize((pw, ph), Image.Resampling.NEAREST)
-        panel.paste(pgrad, (0, 0), pmask)
+                    # Top: subtle lighter tint (~5% white); bottom: subtly darker (~2% black)
+                    if t < 0.5:
+                        a = int(round(16 * (1 - t * 2)))
+                        gpx[0, yy] = (255, 255, 255, a)
+                    else:
+                        a = int(round(28 * ((t - 0.5) * 2)))
+                        gpx[0, yy] = (0, 0, 0, a)
+            pgrad = pgrad_1d.resize((pw, ph), Image.Resampling.NEAREST)
+            panel.paste(pgrad, (0, 0), pmask)
 
-        pdraw = ImageDraw.Draw(panel)
-        border_rgba = (*border_rgb, 90 if not is_light else 75)
-        pdraw.rounded_rectangle((0, 0, pw - 1, ph - 1), radius=rad, outline=border_rgba, width=border_w)
+        border_rgba = panel_border_rgba if panel_border_rgba is not None else (*border_rgb, 90 if not is_light else 75)
+        if border_rgba[3] > 0:
+            pdraw.rounded_rectangle((0, 0, pw - 1, ph - 1), radius=rad, outline=border_rgba, width=border_w)
 
         sep_rgba = (15, 23, 42, 42) if is_light else (255, 255, 255, 51)
-        track_rgba = (15, 23, 42, 34) if is_light else (255, 255, 255, 41)
+        track_rgba = (
+            panel_track_rgba
+            if panel_track_rgba is not None
+            else ((15, 23, 42, 34) if is_light else (255, 255, 255, 41))
+        )
 
         ix0 = pad_x
         ix1 = pw - pad_x
@@ -1853,12 +1880,21 @@ def _render_card_sync(
             finally:
                 deco_buf.close()
 
-        # Resolve custom icon/text/XP bar overrides for the Custom Colors theme;
+        # Resolve custom icon/text/numbers/XP bar/track/panel overrides for the Custom Colors theme;
         # all predefined/auto themes keep their exact original color scheme.
+        panel_fill_rgba = None
+        panel_border_rgba = None
+        panel_track_rgba = None
         if prefs.get("theme") == "custom":
             custom_icon_rgba = _hex_to_rgba(_normalize_hex(prefs.get("panel_icon_color")) or "#ffffffff")
             custom_text_rgba = _hex_to_rgba(_normalize_hex(prefs.get("panel_text_color")) or "#ffffffff")
+            custom_numbers_rgba = _hex_to_rgba(_normalize_hex(prefs.get("panel_numbers_color")) or "#ffffffff")
             custom_bar_rgba = _hex_to_rgba(_normalize_hex(prefs.get("panel_bar_color")) or "#ffffffff")
+            panel_track_rgba = _hex_to_rgba(_normalize_hex(prefs.get("panel_track_color")) or "#ffffff29")
+            if _normalize_hex(prefs.get("panel_fill_color")):
+                panel_fill_rgba = _hex_to_rgba(_normalize_hex(prefs.get("panel_fill_color")))
+            if _normalize_hex(prefs.get("panel_border_color")):
+                panel_border_rgba = _hex_to_rgba(_normalize_hex(prefs.get("panel_border_color")))
             handle_rgba = custom_text_rgba
             bday_icon_rgba = custom_icon_rgba
             bday_text_rgba = custom_text_rgba
@@ -1871,7 +1907,7 @@ def _render_card_sync(
                 custom_text_rgba[2],
                 int(round(custom_text_rgba[3] * 240 / 255)),
             )
-            panel_numbers_rgb = (255, 255, 255)
+            panel_numbers_rgb = custom_numbers_rgba
         else:
             handle_rgba = (*sec_rgb, 255)
             bday_icon_rgba = (*sec_rgb, 255)
@@ -1948,6 +1984,9 @@ def _render_card_sync(
                 is_light=is_light,
                 bar_rgb=chat_bar_rgb,
                 numbers_rgb=panel_numbers_rgb,
+                panel_fill_rgba=panel_fill_rgba,
+                panel_border_rgba=panel_border_rgba,
+                panel_track_rgba=panel_track_rgba,
             )
         elif view == "chat":
             single_w = (PANEL_W * 2 + PANEL_GAP) * s
@@ -1969,6 +2008,9 @@ def _render_card_sync(
                 numbers_rgb=panel_numbers_rgb,
                 rank=stats.get("chat_rank"),
                 show_rank_pill=True,
+                panel_fill_rgba=panel_fill_rgba,
+                panel_border_rgba=panel_border_rgba,
+                panel_track_rgba=panel_track_rgba,
             )
         elif view == "voice":
             single_w = (PANEL_W * 2 + PANEL_GAP) * s
@@ -1990,6 +2032,9 @@ def _render_card_sync(
                 numbers_rgb=panel_numbers_rgb,
                 rank=stats.get("voice_rank"),
                 show_rank_pill=True,
+                panel_fill_rgba=panel_fill_rgba,
+                panel_border_rgba=panel_border_rgba,
+                panel_track_rgba=panel_track_rgba,
             )
         else:
             _draw_stat_panel(
@@ -2010,6 +2055,9 @@ def _render_card_sync(
                 numbers_rgb=panel_numbers_rgb,
                 rank=stats.get("chat_rank"),
                 show_rank_pill=True,
+                panel_fill_rgba=panel_fill_rgba,
+                panel_border_rgba=panel_border_rgba,
+                panel_track_rgba=panel_track_rgba,
             )
             _draw_stat_panel(
                 canvas, DUAL_RIGHT_X0 * s, PANEL_Y0 * s, PANEL_W * s, PANEL_H * s, s,
@@ -2029,6 +2077,9 @@ def _render_card_sync(
                 numbers_rgb=panel_numbers_rgb,
                 rank=stats.get("voice_rank"),
                 show_rank_pill=True,
+                panel_fill_rgba=panel_fill_rgba,
+                panel_border_rgba=panel_border_rgba,
+                panel_track_rgba=panel_track_rgba,
             )
 
         # 6. Downsample 2x -> 1400x1120 crisp transparent PNG
@@ -2335,6 +2386,12 @@ class RankCardColorsModal(discord.ui.Modal, title="Custom Rank Card Colors"):
         required=False,
         max_length=9,
     )
+    numbers_input = discord.ui.TextInput(
+        label="Numbers Color (#RRGGBB or #RRGGBBAA)",
+        placeholder="#ffffffff",
+        required=False,
+        max_length=9,
+    )
     bar_input = discord.ui.TextInput(
         label="XP Bar Color (#RRGGBB or #RRGGBBAA)",
         placeholder="#ffffffff",
@@ -2347,18 +2404,17 @@ class RankCardColorsModal(discord.ui.Modal, title="Custom Rank Card Colors"):
         self.parent_view = parent_view
         if parent_view.draft.get("bg_color"):
             self.bg_input.default = _normalize_hex(parent_view.draft["bg_color"]) or parent_view.draft["bg_color"]
-        if parent_view.draft.get("panel_icon_color"):
-            self.icon_input.default = _normalize_hex(parent_view.draft["panel_icon_color"]) or parent_view.draft["panel_icon_color"]
-        if parent_view.draft.get("panel_text_color"):
-            self.text_input.default = _normalize_hex(parent_view.draft["panel_text_color"]) or parent_view.draft["panel_text_color"]
-        if parent_view.draft.get("panel_bar_color"):
-            self.bar_input.default = _normalize_hex(parent_view.draft["panel_bar_color"]) or parent_view.draft["panel_bar_color"]
+        self.icon_input.default = _normalize_hex(parent_view.draft.get("panel_icon_color")) or "#ffffffff"
+        self.text_input.default = _normalize_hex(parent_view.draft.get("panel_text_color")) or "#ffffffff"
+        self.numbers_input.default = _normalize_hex(parent_view.draft.get("panel_numbers_color")) or "#ffffffff"
+        self.bar_input.default = _normalize_hex(parent_view.draft.get("panel_bar_color")) or "#ffffffff"
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
         fields = (
             ("bg_color", self.bg_input.value.strip(), "accent color", "#351747"),
             ("panel_icon_color", self.icon_input.value.strip(), "icon color", "#ffffff"),
             ("panel_text_color", self.text_input.value.strip(), "text color", "#ffffff"),
+            ("panel_numbers_color", self.numbers_input.value.strip(), "numbers color", "#ffffff"),
             ("panel_bar_color", self.bar_input.value.strip(), "XP bar color", "#ffffff"),
         )
         for key, raw, label, example in fields:
@@ -2368,6 +2424,60 @@ class RankCardColorsModal(discord.ui.Modal, title="Custom Rank Card Colors"):
                     await interaction.response.send_message(
                         view=v2_card(
                             f"❌ Invalid {label}. Use a 6- or 8-digit hex code like `{example}` or `{example}80`.",
+                            accent=discord.Color.red(),
+                        ),
+                        ephemeral=True,
+                    )
+                    return
+                self.parent_view.draft[key] = norm
+            else:
+                self.parent_view.draft[key] = None
+
+        self.parent_view.draft["theme"] = "custom"
+        self.parent_view._render()
+        await interaction.response.edit_message(view=self.parent_view)
+
+
+class RankCardPanelColorsModal(discord.ui.Modal, title="Panel & XP Track Colors"):
+    track_input = discord.ui.TextInput(
+        label="XP Track Color (#RRGGBB or #RRGGBBAA)",
+        placeholder="#ffffff29",
+        required=False,
+        max_length=9,
+    )
+    fill_input = discord.ui.TextInput(
+        label="Panel Fill Color (#RRGGBB or #RRGGBBAA)",
+        placeholder="#00000024",
+        required=False,
+        max_length=9,
+    )
+    border_input = discord.ui.TextInput(
+        label="Panel Border Color (#RRGGBB or #RRGGBBAA)",
+        placeholder="#ffffff5a",
+        required=False,
+        max_length=9,
+    )
+
+    def __init__(self, parent_view: "RankCardSetView"):
+        super().__init__()
+        self.parent_view = parent_view
+        self.track_input.default = _normalize_hex(parent_view.draft.get("panel_track_color")) or "#ffffff29"
+        self.fill_input.default = _normalize_hex(parent_view.draft.get("panel_fill_color")) or "#00000024"
+        self.border_input.default = _normalize_hex(parent_view.draft.get("panel_border_color")) or "#ffffff5a"
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        fields = (
+            ("panel_track_color", self.track_input.value.strip(), "XP track color", "#ffffff29"),
+            ("panel_fill_color", self.fill_input.value.strip(), "panel fill color", "#00000024"),
+            ("panel_border_color", self.border_input.value.strip(), "panel border color", "#ffffff5a"),
+        )
+        for key, raw, label, example in fields:
+            if raw:
+                norm = _normalize_hex(raw)
+                if not norm:
+                    await interaction.response.send_message(
+                        view=v2_card(
+                            f"❌ Invalid {label}. Use a 6- or 8-digit hex code like `{example}`.",
                             accent=discord.Color.red(),
                         ),
                         ephemeral=True,
@@ -2400,7 +2510,11 @@ class RankCardSetView(OwnedLayoutView):
         bg = _normalize_hex(self.draft.get("bg_color")) or "Theme Default"
         icon_c = _normalize_hex(self.draft.get("panel_icon_color")) or "#ffffffff"
         text_c = _normalize_hex(self.draft.get("panel_text_color")) or "#ffffffff"
+        nums_c = _normalize_hex(self.draft.get("panel_numbers_color")) or "#ffffffff"
         bar_c = _normalize_hex(self.draft.get("panel_bar_color")) or "#ffffffff"
+        track_c = _normalize_hex(self.draft.get("panel_track_color")) or "#ffffff29"
+        fill_c = _normalize_hex(self.draft.get("panel_fill_color")) or "Default"
+        border_c = _normalize_hex(self.draft.get("panel_border_color")) or "#ffffff5a"
         show_bday = bool(self.draft.get("show_birthday", True))
         show_deco = bool(self.draft.get("show_avatar_decoration", True))
 
@@ -2412,7 +2526,8 @@ class RankCardSetView(OwnedLayoutView):
         ]
         if theme == "custom":
             summary_lines.append(
-                f"**Custom Colors:** Accent `{bg}` • Icon `{icon_c}` • Text `{text_c}` • XP Bar `{bar_c}`"
+                f"**Custom Colors:** Accent `{bg}` • Icon `{icon_c}` • Text `{text_c}` • Numbers `{nums_c}` • XP Bar `{bar_c}`\n"
+                f"**Panel & Track:** XP Track `{track_c}` • Panel Fill `{fill_c}` • Panel Border `{border_c}`"
             )
         summary_lines.append("-# Use `/rankcard bg` to upload or remove a custom background image.")
 
@@ -2441,11 +2556,18 @@ class RankCardSetView(OwnedLayoutView):
             chosen = theme_select.values[0]
             self.draft["theme"] = chosen
             if chosen != "custom":
-                self.draft["accent_color"] = None
-                self.draft["bg_color"] = None
-                self.draft["panel_icon_color"] = None
-                self.draft["panel_text_color"] = None
-                self.draft["panel_bar_color"] = None
+                for clear_key in (
+                    "accent_color",
+                    "bg_color",
+                    "panel_icon_color",
+                    "panel_text_color",
+                    "panel_numbers_color",
+                    "panel_bar_color",
+                    "panel_track_color",
+                    "panel_fill_color",
+                    "panel_border_color",
+                ):
+                    self.draft[clear_key] = None
             self._render()
             await interaction.response.edit_message(view=self)
 
@@ -2519,18 +2641,26 @@ class RankCardSetView(OwnedLayoutView):
         deco_select.callback = on_deco
         container.add_item(discord.ui.ActionRow(deco_select))
 
-        # 5. Custom hex colors button (only shown when Custom Colors theme is selected)
+        # 5. Custom hex colors buttons (only shown when Custom Colors theme is selected)
         if theme == "custom":
             color_btn = discord.ui.Button(
                 label="🎨 Edit Custom Colors",
+                style=discord.ButtonStyle.secondary,
+            )
+            panel_color_btn = discord.ui.Button(
+                label="🧩 Edit Panel & Track Colors",
                 style=discord.ButtonStyle.secondary,
             )
 
             async def on_colors(interaction: discord.Interaction) -> None:
                 await interaction.response.send_modal(RankCardColorsModal(self))
 
+            async def on_panel_colors(interaction: discord.Interaction) -> None:
+                await interaction.response.send_modal(RankCardPanelColorsModal(self))
+
             color_btn.callback = on_colors
-            container.add_item(discord.ui.ActionRow(color_btn))
+            panel_color_btn.callback = on_panel_colors
+            container.add_item(discord.ui.ActionRow(color_btn, panel_color_btn))
 
         # 6. Footer actions: Exit (Red left) & Confirm & Save (Green right)
         exit_btn = discord.ui.Button(label="Exit", style=discord.ButtonStyle.danger)
@@ -2557,7 +2687,11 @@ class RankCardSetView(OwnedLayoutView):
                     bg_color=self.draft.get("bg_color"),
                     panel_icon_color=self.draft.get("panel_icon_color"),
                     panel_text_color=self.draft.get("panel_text_color"),
+                    panel_numbers_color=self.draft.get("panel_numbers_color"),
                     panel_bar_color=self.draft.get("panel_bar_color"),
+                    panel_track_color=self.draft.get("panel_track_color"),
+                    panel_fill_color=self.draft.get("panel_fill_color"),
+                    panel_border_color=self.draft.get("panel_border_color"),
                     show_birthday=self.draft.get("show_birthday"),
                     show_avatar_decoration=self.draft.get("show_avatar_decoration"),
                 )

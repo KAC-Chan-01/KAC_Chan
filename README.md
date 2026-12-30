@@ -9,7 +9,7 @@ A modular, MongoDB-backed Discord bot and dark glassmorphic admin web dashboard 
 - **Admin Web Dashboard (17 Pages)** — Dark glassmorphic control panel served on `127.0.0.1:8080` with HTMX partial navigation, Alpine.js reactivity, real-time SSE bot telemetry (uptime, latency, active voice sessions), live PNG Rank & Birthday card previews, and MongoDB-only fallback when the bot service is offline.
 - **Localhost Bot↔Web Bridge (`127.0.0.1:8765`)** — Lightweight internal `aiohttp` bridge inside `kac_chan_bot.py` that lets the Web UI trigger immediate cache reloads, re-sync slash commands on display-mode changes, publish role menus, rotate bot presence, adjust XP, and render live PNG card previews.
 - **Leveling, XP & Leaderboards** — Separate Chat & Voice XP tracking (or combined Overall mode), custom mathematical XP curves, role & scheduled event multipliers (`highest`, `additive`, or `multiplicative` stacking) with per-event role multiplier overrides, automated level role rewards, and supersampled dark PNG leaderboards with metallic top-three gradients.
-- **Custom Rank Cards** — Per-user customizable transparent PNG Rank Cards with custom theme text/icon/accent `#RRGGBBAA` colors (applied across panel text, `@handle`, birthday date, and icons), `Overlay` and `Fade` background blend modes, custom backgrounds, Discord profile banner fallback, and Avatar Decoration support.
+- **Custom Rank Cards** — Per-user customizable transparent PNG Rank Cards with independent Chat & Voice leaderboard Rank pills (`#1`–`#3` Champagne Gold / Platinum Silver / Copper Bronze, accent-tinted `#4+`, and `Unranked`), custom `#RRGGBBAA` color controls (accent, icons, text, `@handle`, numbers, XP bar, XP track, panel fill, and panel border), `Overlay` and `Fade` background blend modes, custom backgrounds, Discord profile banner fallback, and Avatar Decoration support.
 - **Birthday Wish Cards** — Automated IST-timed birthday announcements with custom transparent PNG Wish Cards that inherit each member's Rank Card styling, plus per-server wish pools and calendar views.
 - **Honeypot Anti-Spam System** — Multi-category inconspicuous trap channels with an embedded custom PNG Warning Card + persistent info button (ephemeral explainer & live server ban stats), pre-ban DMs with instant-unban status or live Unix countdown (`<t:UNIX:R>`), daily channel name rotation, escalating softban / timed-ban enforcement (1st offence = instant softban with 7-day purge; Nth offence = `N - 1` day timed ban with auto-unban), and synced Discord + Web UI ban/unban logs capturing trigger messages and pre-ban roles.
 - **Auto Roles** — Persistent self-assignable role menus for Basic Roles and Anniversary Roles using Components V2 dropdowns and buttons.
@@ -333,7 +333,7 @@ Served by `kac-chan-web.service` (`kac_chan_web.py`) on `127.0.0.1:8080` using *
 | Command | Description |
 | --- | --- |
 | `/rank` | Render and display your (or another member's) transparent PNG Rank Card. |
-| `/rankcard set` | Customize accent color (`#RRGGBB` or `#RRGGBBAA`), Background Blend Mode (`Overlay` / `Fade`), and Avatar Decoration toggle. |
+| `/rankcard set` | Customize theme, custom `#RRGGBB` / `#RRGGBBAA` colors (accent, icons, text, numbers, XP bar, XP track, panel fill, panel border), Background Blend Mode (`Overlay` / `Fade`), Birthday visibility, and Avatar Decoration toggle. |
 | `/rankcard bg` | Upload or set a custom Rank Card background image. |
 | `/rankcard reset` | Reset your Rank Card customizations back to defaults. |
 
