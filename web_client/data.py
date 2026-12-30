@@ -307,7 +307,7 @@ async def get_guild_directory() -> dict[str, Any]:
     # Backfill any user IDs that exist in MongoDB leveling/birthdays even if offline or departed
     db = get_db()
     if db is not None:
-        async for doc in db["leveling"].find({"type": "user"}, {"user_id": 1, "username": 1, "display_name": 1}):
+        async for doc in db["leveling"].find({"type": "member"}, {"user_id": 1, "username": 1, "display_name": 1}):
             uid = str(doc.get("user_id") or "")
             if uid and uid not in people:
                 name = doc.get("display_name") or doc.get("username") or f"User {uid[-4:]}"
@@ -412,7 +412,7 @@ async def get_leaderboard_stats(people: dict[str, dict[str, str]], track: str = 
     sort_field = {"total": "total_xp", "chat": "chat_xp", "voice": "voice_xp"}.get(track, "total_xp")
     lvl_field = {"total": "total_level", "chat": "chat_level", "voice": "voice_level"}.get(track, "total_level")
     rows = []
-    async for doc in db["leveling"].find({"type": "user"}).sort(sort_field, -1):
+    async for doc in db["leveling"].find({"type": "member"}).sort(sort_field, -1):
         uid = str(doc.get("user_id") or "")
         if not uid:
             continue
@@ -490,8 +490,10 @@ async def save_leveling_config(payload: dict[str, Any]) -> tuple[bool, str]:
             "excluded_roles": _to_int_list(payload.get("voice_excluded_roles")),
         },
     }
+    prev_cfg = await db["leveling"].find_one({"_id": "config"}, {"display_mode": 1}) or {}
+    prev_mode = prev_cfg.get("display_mode", "chat_voice")
     await db["leveling"].update_one({"_id": "config"}, {"$set": update_doc}, upsert=True)
-    await notify_bot_reload("leveling")
+    await notify_bot_reload("leveling", sync_commands=(prev_mode != display_mode))
     await record_activity("levels", f"Updated leveling settings ({display_mode})")
     return True, "Leveling settings saved."
 
@@ -870,13 +872,13 @@ async def get_member_detail(user_id: str) -> dict[str, Any]:
 
     if db is not None and str(user_id).isdigit():
         uid_int = int(user_id)
-        doc = await db["leveling"].find_one({"_id": f"user_{uid_int}"}) or {}
+        doc = await db["leveling"].find_one({"_id": f"user:{uid_int}"}) or {}
         for k in xp:
             xp[k] = int(doc.get(k, 0))
-        saved_prefs = doc.get("card_prefs") or {}
+        card_doc = await db["leveling"].find_one({"_id": f"card:{uid_int}"}) or {}
         for k in prefs:
-            if k in saved_prefs:
-                prefs[k] = saved_prefs[k]
+            if k in card_doc:
+                prefs[k] = card_doc[k]
 
         users_doc = await db["birthday"].find_one({"_id": "users"}) or {}
         entry = (users_doc.get("entries") or {}).get(str(uid_int))
@@ -913,14 +915,19 @@ async def save_member_birthday(
 
     if not day or not month or not (1 <= day <= 31 and 1 <= month <= 12):
         return False, "Valid day and month are required."
+    users_doc = await db["birthday"].find_one({"_id": "users"}) or {}
+    prev = (users_doc.get("entries") or {}).get(str(user_id))
+    prev = prev if isinstance(prev, dict) else {}
+    same_date = prev.get("day") == int(day) and prev.get("month") == int(month)
     entry: dict[str, Any] = {
         "day": int(day),
         "month": int(month),
+        "year": int(year) if (year and 1900 <= int(year) <= 9999) else None,
         "timezone": tz_name or "Asia/Kolkata",
         "privacy": bool(privacy),
+        "last_celebrated_year": prev.get("last_celebrated_year") if same_date else None,
+        "has_role": bool(prev.get("has_role", False)),
     }
-    if year and 1900 <= int(year) <= 9999:
-        entry["year"] = int(year)
     await db["birthday"].update_one({"_id": "users"}, {"$set": {f"entries.{user_id}": entry}}, upsert=True)
     await record_activity("birthday", f"Updated birthday for {user_id}")
     return True, "Member birthday saved."
@@ -945,21 +952,25 @@ async def save_member_card_prefs(user_id: str, payload: dict[str, Any], reset: b
     if not str(user_id).isdigit():
         return False, "Invalid member ID."
     uid_int = int(user_id)
-    doc_id = f"user_{uid_int}"
+    doc_id = f"card:{uid_int}"
 
     if reset:
         existing = await db["leveling"].find_one({"_id": doc_id}) or {}
-        bg_file = (existing.get("card_prefs") or {}).get("bg_file")
+        bg_file = existing.get("bg_file")
         if bg_file:
-            p = BG_STORAGE_DIR / bg_file
-            if p.exists():
-                p.unlink(missing_ok=True)
-        await db["leveling"].update_one({"_id": doc_id}, {"$set": {"card_prefs": copy.deepcopy(DEFAULT_CARD_PREFS)}}, upsert=True)
+            (BG_STORAGE_DIR / bg_file).unlink(missing_ok=True)
+        reset_doc = {
+            "type": "card",
+            "user_id": uid_int,
+            **copy.deepcopy(DEFAULT_CARD_PREFS),
+            "bg_hash": None,
+            "bg_dominant_color": None,
+        }
+        await db["leveling"].update_one({"_id": doc_id}, {"$set": reset_doc}, upsert=True)
+        await notify_bot_reload("rank_card", user_id=str(uid_int))
         await record_activity("card", f"Reset rank card for {user_id}")
         return True, "Rank card preferences reset to defaults."
 
-    existing = await db["leveling"].find_one({"_id": doc_id}) or {}
-    prefs = {**DEFAULT_CARD_PREFS, **(existing.get("card_prefs") or {})}
     theme = str(payload.get("theme", "auto"))
     if theme not in ("auto", "deep_purple", "midnight", "sakura", "paper", "custom"):
         theme = "auto"
@@ -967,15 +978,20 @@ async def save_member_card_prefs(user_id: str, payload: dict[str, Any], reset: b
     if blend not in ("fade", "overlay"):
         blend = "fade"
 
-    prefs["theme"] = theme
-    prefs["bg_blend_mode"] = blend
-    prefs["show_birthday"] = bool(payload.get("show_birthday"))
-    prefs["show_avatar_decoration"] = bool(payload.get("show_avatar_decoration"))
+    updates: dict[str, Any] = {
+        "type": "card",
+        "user_id": uid_int,
+        "theme": theme,
+        "bg_blend_mode": blend,
+        "show_birthday": bool(payload.get("show_birthday")),
+        "show_avatar_decoration": bool(payload.get("show_avatar_decoration")),
+    }
     if theme == "custom":
         for key in ("accent_color", "bg_color", "panel_icon_color", "panel_text_color", "panel_bar_color"):
-            prefs[key] = _normalize_hex(payload.get(key))
+            updates[key] = _normalize_hex(payload.get(key))
 
-    await db["leveling"].update_one({"_id": doc_id}, {"$set": {"card_prefs": prefs}}, upsert=True)
+    await db["leveling"].update_one({"_id": doc_id}, {"$set": updates}, upsert=True)
+    await notify_bot_reload("rank_card", user_id=str(uid_int))
     await record_activity("card", f"Updated rank card for {user_id}")
     return True, "Rank card preferences saved."
 
@@ -991,21 +1007,31 @@ async def upload_member_card_bg(user_id: str, raw_bytes: bytes, content_type: st
     if content_type not in ("image/png", "image/jpeg", "image/webp"):
         return False, "Only PNG, JPG, or WebP images are supported."
 
+    uid_int = int(user_id)
+    doc_id = f"card:{uid_int}"
     BG_STORAGE_DIR.mkdir(parents=True, exist_ok=True)
+    existing = await db["leveling"].find_one({"_id": doc_id}) or {}
+    old_bg = existing.get("bg_file")
     ext = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"}[content_type]
     filename = f"{user_id}.{ext}"
+    if old_bg and old_bg != filename:
+        (BG_STORAGE_DIR / old_bg).unlink(missing_ok=True)
     (BG_STORAGE_DIR / filename).write_bytes(raw_bytes)
     digest = hashlib.sha256(raw_bytes).hexdigest()[:16]
 
     await db["leveling"].update_one(
-        {"_id": f"user_{int(user_id)}"},
+        {"_id": doc_id},
         {"$set": {
-            "card_prefs.bg_file": filename,
-            "card_prefs.bg_size": len(raw_bytes),
-            "card_prefs.bg_hash": digest,
+            "type": "card",
+            "user_id": uid_int,
+            "bg_file": filename,
+            "bg_size": len(raw_bytes),
+            "bg_hash": digest,
+            "bg_dominant_color": None,
         }},
         upsert=True,
     )
+    await notify_bot_reload("rank_card", user_id=str(uid_int))
     await record_activity("upload", f"Uploaded rank card background for {user_id}")
     return True, f"Background uploaded ({round(len(raw_bytes) / 1024)} KB)."
 
@@ -1016,16 +1042,25 @@ async def clear_member_card_bg(user_id: str) -> tuple[bool, str]:
         return False, "MongoDB is not connected."
     if not str(user_id).isdigit():
         return False, "Invalid member ID."
-    doc_id = f"user_{int(user_id)}"
+    uid_int = int(user_id)
+    doc_id = f"card:{uid_int}"
     existing = await db["leveling"].find_one({"_id": doc_id}) or {}
-    bg_file = (existing.get("card_prefs") or {}).get("bg_file")
+    bg_file = existing.get("bg_file")
     if bg_file:
         (BG_STORAGE_DIR / bg_file).unlink(missing_ok=True)
     await db["leveling"].update_one(
         {"_id": doc_id},
-        {"$set": {"card_prefs.bg_file": None, "card_prefs.bg_size": None, "card_prefs.bg_hash": None}},
+        {"$set": {
+            "type": "card",
+            "user_id": uid_int,
+            "bg_file": None,
+            "bg_size": None,
+            "bg_hash": None,
+            "bg_dominant_color": None,
+        }},
         upsert=True,
     )
+    await notify_bot_reload("rank_card", user_id=str(uid_int))
     await record_activity("clearBackground", f"Removed rank card background for {user_id}")
     return True, "Custom background removed."
 
@@ -1057,10 +1092,11 @@ async def get_honeypot_bundle(channels: list[dict[str, Any]]) -> dict[str, Any]:
     logs = []
     async for log in db["honeypot_logs"].find({}).sort("timestamp", -1).limit(20):
         ts = float(log.get("timestamp", 0))
+        parts = [p for p in (log.get("user_label"), f"#{log['channel']}" if log.get("channel") else "", log.get("detail")) if p]
         logs.append({
             "action": log.get("action") or log.get("event") or "event",
-            "detail": log.get("summary") or log.get("reason") or log.get("username") or "",
-            "time": datetime.fromtimestamp(ts, tz=IST).strftime("%d %b, %I:%M %p") if ts else "",
+            "detail": " · ".join(parts) or log.get("summary") or log.get("reason") or "",
+            "time": log.get("timestamp_ist") or (datetime.fromtimestamp(ts, tz=IST).strftime("%d %b, %I:%M %p") if ts else ""),
         })
 
     return {
@@ -1111,6 +1147,7 @@ async def save_persona_config(minutes: int, pools: dict[str, str]) -> tuple[bool
     for key in ("online", "idle", "dnd", "streaming"):
         lines = [line.strip()[:128] for line in pools.get(key, "").splitlines() if line.strip()]
         await col.update_one({"_id": key}, {"$set": {"list": lines}}, upsert=True)
+    await notify_bot_reload("persona")
     await record_activity("persona", "Updated presence pools")
     return True, "Bot presence settings saved."
 

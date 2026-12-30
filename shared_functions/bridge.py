@@ -67,6 +67,7 @@ async def start_bot_bridge(client) -> None:
         get_honeypot_count,
         unregister_honeypot_channel,
     )
+    import bot_functions.leveling as leveling_mod
     from bot_functions.leveling import (
         admin_modify_xp,
         admin_reset_xp,
@@ -75,8 +76,8 @@ async def start_bot_bridge(client) -> None:
         reload_leveling_cache,
         sync_all_rewards,
     )
-    from bot_functions.persona import rotate_presence
-    from bot_functions.rank_card import generate_rank_card_file
+    from bot_functions.persona import reload_persona_interval, rotate_presence
+    from bot_functions.rank_card import _bg_cache, generate_rank_card_file
     from shared_functions.state import get_system_snapshot
 
     _started_at = time.time()
@@ -150,9 +151,18 @@ async def start_bot_bridge(client) -> None:
     async def handle_reload(request: web.Request) -> web.Response:
         body = await request.json() if request.can_read_body else {}
         section = str(body.get("section", "all"))
+        user_id = str(body.get("user_id", "")).strip()
+        sync_commands = bool(body.get("sync_commands", False))
         reloaded: list[str] = []
         if section in ("all", "leveling"):
             await reload_leveling_cache()
+            if sync_commands and leveling_mod._on_display_mode_changed is not None:
+                guild = _pick_primary_guild(client)
+                if guild is not None:
+                    try:
+                        await leveling_mod._on_display_mode_changed(guild)
+                    except Exception as e:
+                        print(f"[BRIDGE] Display mode command sync failed: {e}")
             reloaded.append("leveling")
         if section in ("all", "bot_config"):
             await ensure_bot_config_sections()
@@ -160,6 +170,12 @@ async def start_bot_bridge(client) -> None:
         if section in ("all", "honeypot"):
             await ensure_honeypot_sections(client)
             reloaded.append("honeypot")
+        if section in ("all", "persona"):
+            await reload_persona_interval()
+            reloaded.append("persona")
+        if section in ("all", "rank_card") and user_id:
+            _bg_cache.delete_prefix(f"{user_id}:")
+            reloaded.append("rank_card")
         return web.json_response({"ok": True, "reloaded": reloaded})
 
     async def handle_action(request: web.Request) -> web.Response:
@@ -180,7 +196,7 @@ async def start_bot_bridge(client) -> None:
                 return web.json_response({"ok": True, "message": f"Sent message to #{getattr(ch, 'name', ch_id)}."})
 
             if action == "rotate_presence":
-                await rotate_presence(client)
+                await rotate_presence.coro(client)
                 return web.json_response({"ok": True, "message": "Bot presence rotated immediately."})
 
             if action == "publish_menu":
@@ -189,7 +205,7 @@ async def start_bot_bridge(client) -> None:
                     return web.json_response({"ok": False, "message": "Invalid menu kind."})
                 if guild is None:
                     return web.json_response({"ok": False, "message": "Guild not available."})
-                ok, msg = await post_role_menu(guild, kind)
+                ok, msg = await post_role_menu(client, guild, kind)
                 return web.json_response({"ok": ok, "message": msg})
 
             if action == "sync_rewards":
@@ -214,6 +230,11 @@ async def start_bot_bridge(client) -> None:
                 member = guild.get_member(uid) or await guild.fetch_member(uid)
                 if mode == "reset":
                     ok, msg = await admin_reset_xp(member, track)
+                elif track not in ("chat", "voice"):
+                    return web.json_response({
+                        "ok": False,
+                        "message": "Select Chat or Voice when adding or removing XP (Both is reset-only).",
+                    })
                 elif mode == "remove":
                     ok, msg = await admin_modify_xp(member, track, -abs(amount))
                 else:
@@ -227,7 +248,8 @@ async def start_bot_bridge(client) -> None:
                 cat = guild.get_channel(cat_id)
                 if cat is None:
                     return web.json_response({"ok": False, "message": "Category not found in Discord."})
-                ok, msg = await create_honeypot_channel(guild, cat)
+                admin_id = int(payload.get("admin_user_id") or (client.user.id if client.user else 0))
+                ok, msg = await create_honeypot_channel(guild, cat, admin_id)
                 return web.json_response({"ok": ok, "message": msg})
 
             if action == "untrack_honeypot":
@@ -324,10 +346,13 @@ async def fetch_bot_guild() -> dict[str, Any] | None:
     return None
 
 
-async def notify_bot_reload(section: str = "all") -> bool:
+async def notify_bot_reload(section: str = "all", user_id: str = "", sync_commands: bool = False) -> bool:
     try:
-        async with httpx.AsyncClient(timeout=3.0) as http:
-            resp = await http.post(f"{BRIDGE_BASE_URL}/internal/reload", json={"section": section})
+        async with httpx.AsyncClient(timeout=5.0) as http:
+            resp = await http.post(
+                f"{BRIDGE_BASE_URL}/internal/reload",
+                json={"section": section, "user_id": user_id, "sync_commands": sync_commands},
+            )
             return resp.status_code == 200
     except Exception:
         return False

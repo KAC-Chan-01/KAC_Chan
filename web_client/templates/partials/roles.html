@@ -82,7 +82,7 @@
           {% if item.description %}<small>{{ item.description }}</small>{% endif %}
         </div>
         <button type="button" class="ghost" aria-label="Edit role"
-                @click="editRoleId = '{{ item.role_id }}'; editDesc = {{ item.description|tojson }}; editEmoji = {{ item.emoji|tojson }}">
+                @click="editRoleId = '{{ item.role_id }}'; editDesc = {{ item.description|tojson|forceescape }}; editEmoji = {{ item.emoji|tojson|forceescape }}">
           <svg class="icon" width="16" height="16"><use href="/static/img/icons.svg#pencil"/></svg>
         </button>
         <form hx-post="/actions/roles/item" hx-target="#page-content" hx-confirm="Remove this role from the menu?">

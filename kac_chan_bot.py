@@ -62,7 +62,7 @@ from bot_functions.leveling import (
     set_display_mode_callback,
     start_voice_xp_loop,
 )
-from bot_functions.persona import ensure_persona_sections, start_persona_loop
+from bot_functions.persona import ensure_persona_sections, reload_persona_interval, start_persona_loop
 from bot_functions.rank_card import (
     build_rankcard_set_panel,
     generate_rank_card_file,
@@ -165,6 +165,7 @@ async def on_ready():
         start_birthday_loop(client)
         start_honeypot_loop(client)
         await register_role_views(client)
+        await reload_persona_interval()
         start_persona_loop(client)
         start_voice_xp_loop(client)
         set_display_mode_callback(_sync_display_mode_commands)

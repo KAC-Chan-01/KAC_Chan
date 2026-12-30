@@ -1,7 +1,7 @@
 {% if not person %}
   <div class="panel empty">No members available yet. Start the Discord bot service to sync guild members.</div>
 {% else %}
-<section class="panel" x-data="{ query: '' }">
+<section class="panel" x-data="{ query: '', selected: '{{ selected_id }}', people: {{ people_list|tojson|forceescape }}, get filtered() { const q = this.query.trim().toLowerCase(); if (!q) return this.people; return this.people.filter(p => (p.name + ' ' + p.username + ' ' + p.id).toLowerCase().includes(q)); } }">
   <div class="heading">
     <h2>
       <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#users"/></svg>
@@ -13,13 +13,10 @@
       <input type="search" x-model="query" placeholder="Find member…">
     </label>
     <label class="field">Selected member
-      <select name="id" hx-get="/members" hx-target="#page-content" hx-push-url="true">
-        {% for p in people_list %}
-        <option value="{{ p.id }}" {{ 'selected' if p.id == selected_id else '' }}
-                x-show="!query || '{{ (p.name ~ ' ' ~ p.username ~ ' ' ~ p.id)|lower|replace("'", "") }}'.includes(query.toLowerCase())">
-          {{ p.name }} · @{{ p.username }}
-        </option>
-        {% endfor %}
+      <select name="id" x-model="selected" hx-get="/members" hx-target="#page-content" hx-push-url="true">
+        <template x-for="p in filtered" :key="p.id">
+          <option :value="p.id" :selected="p.id === selected" x-text="p.name + ' · @' + p.username"></option>
+        </template>
       </select>
     </label>
   </div>
@@ -46,7 +43,7 @@
 </section>
 
 <div class="two">
-  <section class="panel" x-data="{ xpMode: 'add' }">
+  <section class="panel" x-data="{ xpMode: 'add', xpTrack: 'chat' }" x-effect="if (xpMode !== 'reset' && xpTrack === 'all') xpTrack = 'chat'">
     <div class="heading">
       <h2>
         <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#chart-no-axes-combined"/></svg>
@@ -69,10 +66,10 @@
           </select>
         </label>
         <label class="field">Track
-          <select name="track" required>
+          <select name="track" x-model="xpTrack" required>
             <option value="chat">Chat</option>
             <option value="voice">Voice</option>
-            <option value="all">Both · reset only</option>
+            <option value="all" :disabled="xpMode !== 'reset'">Both · reset only</option>
           </select>
         </label>
       </div>

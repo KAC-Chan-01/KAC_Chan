@@ -57,7 +57,7 @@
   </a>
   <a href="/leaderboard?track=voice" hx-get="/leaderboard?track=voice" hx-target="#page-content" hx-push-url="true" class="panel stat tone1">
     <div>Voice time <svg class="icon" width="19" height="19"><use href="/static/img/icons.svg#headphones"/></svg></div>
-    <b>{{ total_voice_hours|num }}h</b>
+    <b>{{ total_voice_display }}</b>
     <small><span x-text="voiceActive">{{ shell.voice.active_sessions or 0 }}</span> tracking now</small>
   </a>
   <a href="/leaderboard" hx-get="/leaderboard" hx-target="#page-content" hx-push-url="true" class="panel stat tone4">

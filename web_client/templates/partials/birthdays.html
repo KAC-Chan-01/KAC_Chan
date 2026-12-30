@@ -101,7 +101,7 @@
     <div class="row">
       <div class="grow"><strong>{{ w }}</strong></div>
       <button type="button" class="ghost" aria-label="Edit wish"
-              @click="wishIdx = '{{ loop.index }}'; wishText = {{ w|tojson }}">
+              @click="wishIdx = '{{ loop.index }}'; wishText = {{ w|tojson|forceescape }}">
         <svg class="icon" width="16" height="16"><use href="/static/img/icons.svg#pencil"/></svg>
       </button>
       <form hx-post="/actions/birthdays/wish" hx-target="#page-content" hx-confirm="Remove this birthday wish?">

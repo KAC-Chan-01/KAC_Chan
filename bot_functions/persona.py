@@ -86,6 +86,18 @@ async def rotate_presence(client: discord.Client):
     )
 
 
+async def reload_persona_interval() -> int:
+    """Sync rotate_presence loop interval with persona.config.minutes in MongoDB."""
+    db = get_db()
+    minutes = CHANGE_INTERVAL_HOURS * 60
+    if db is not None:
+        cfg = await db[COLLECTION_NAME].find_one({"_id": "config"})
+        if cfg and cfg.get("minutes"):
+            minutes = max(1, min(1440, int(cfg["minutes"])))
+    rotate_presence.change_interval(minutes=minutes)
+    return minutes
+
+
 def start_persona_loop(client: discord.Client):
     if not rotate_presence.is_running():
         rotate_presence.start(client)

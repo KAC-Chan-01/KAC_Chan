@@ -170,7 +170,14 @@ async def _dashboard_context() -> dict[str, Any]:
     history = await data.get_recent_activity(40)
 
     total_messages = sum(r["total_messages"] for r in stats)
-    total_voice_hours = sum(r["voice_ms"] for r in stats) // 3_600_000
+    total_voice_ms = sum(r["voice_ms"] for r in stats)
+    total_voice_hours = total_voice_ms // 3_600_000
+    if total_voice_hours >= 1:
+        total_voice_display = f"{total_voice_hours:,}h"
+    elif total_voice_ms >= 60_000:
+        total_voice_display = f"{total_voice_ms // 60_000:,}m"
+    else:
+        total_voice_display = "0h"
     total_xp = sum(r["total_xp"] for r in stats)
 
     return {
@@ -179,6 +186,7 @@ async def _dashboard_context() -> dict[str, Any]:
         "top_leaderboard": stats[:5],
         "total_messages": total_messages,
         "total_voice_hours": total_voice_hours,
+        "total_voice_display": total_voice_display,
         "total_xp": total_xp,
         "upcoming_birthdays": bdays["calendar"][:2],
         "history": history,
