@@ -83,7 +83,7 @@
       </label>
 
       <div x-show="theme === 'custom'" x-cloak>
-        <p class="hint">Use #RRGGBB or #RRGGBBAA. Leave blank for default colours.</p>
+        <p class="hint">Use #RRGGBB or #RRGGBBAA. Leave blank for default colours (Rank pill #4+ follows XP bars; top 3 &amp; Unranked stay fixed).</p>
         {% for key, lbl, ph in [
           ('accent_color','Accent','#BF8AF5'),
           ('bg_color','Background','#351747'),
@@ -93,7 +93,8 @@
           ('panel_bar_color','XP bars','#FFFFFFFF'),
           ('panel_track_color','XP track','#FFFFFF29'),
           ('panel_fill_color','Panel fill','#00000024'),
-          ('panel_border_color','Panel border','#FFFFFF5A')
+          ('panel_border_color','Panel border','#FFFFFF5A'),
+          ('rank_pill_color','Rank pill (#4+)','#B699FF99')
         ] %}
         <label class="field">{{ lbl }}
           <input name="{{ key }}" type="text" maxlength="9" placeholder="{{ ph }}"

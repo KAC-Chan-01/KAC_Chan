@@ -601,6 +601,7 @@ async def action_save_card(request: Request):
         "panel_track_color": form.get("panel_track_color", ""),
         "panel_fill_color": form.get("panel_fill_color", ""),
         "panel_border_color": form.get("panel_border_color", ""),
+        "rank_pill_color": form.get("rank_pill_color", ""),
         "show_birthday": form.get("show_birthday") is not None,
         "show_avatar_decoration": form.get("show_avatar_decoration") is not None,
     }

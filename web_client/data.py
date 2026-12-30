@@ -114,6 +114,7 @@ DEFAULT_CARD_PREFS = {
     "panel_track_color": None,
     "panel_fill_color": None,
     "panel_border_color": None,
+    "rank_pill_color": None,
     "show_birthday": True,
     "show_avatar_decoration": True,
     "bg_file": None,
@@ -1190,19 +1191,24 @@ async def save_member_card_prefs(user_id: str, payload: dict[str, Any], reset: b
         "show_birthday": bool(payload.get("show_birthday")),
         "show_avatar_decoration": bool(payload.get("show_avatar_decoration")),
     }
+    custom_color_keys = (
+        "accent_color",
+        "bg_color",
+        "panel_icon_color",
+        "panel_text_color",
+        "panel_numbers_color",
+        "panel_bar_color",
+        "panel_track_color",
+        "panel_fill_color",
+        "panel_border_color",
+        "rank_pill_color",
+    )
     if theme == "custom":
-        for key in (
-            "accent_color",
-            "bg_color",
-            "panel_icon_color",
-            "panel_text_color",
-            "panel_numbers_color",
-            "panel_bar_color",
-            "panel_track_color",
-            "panel_fill_color",
-            "panel_border_color",
-        ):
+        for key in custom_color_keys:
             updates[key] = _normalize_hex(payload.get(key))
+    else:
+        for key in custom_color_keys:
+            updates[key] = None
 
     await db["leveling"].update_one({"_id": doc_id}, {"$set": updates}, upsert=True)
     await notify_bot_reload("rank_card", user_id=str(uid_int))
