@@ -1,6 +1,6 @@
 # KAC Chan
 
-A modular, MongoDB-backed Discord bot built with **discord.py 2.7+ (Components V2)** and **Pillow**, designed to run cleanly on a lightweight Proxmox Linux LXC with automatic GitHub deployment.
+A modular, MongoDB-backed Discord bot and upcoming admin web dashboard built with **discord.py 2.7+ (Components V2)**, **Pillow**, and **FastAPI + Uvicorn + HTMX + Tailwind CSS**, hosted on a lightweight Proxmox Linux LXC behind **Cloudflare Tunnel + Zero Trust**.
 
 ---
 
@@ -9,24 +9,26 @@ A modular, MongoDB-backed Discord bot built with **discord.py 2.7+ (Components V
 - **Leveling, XP & Leaderboards** — Separate Chat & Voice XP tracking (or combined Overall mode), custom mathematical XP curves, multipliers, automated level role rewards, and supersampled dark PNG leaderboards with metallic top-three gradients.
 - **Custom Rank Cards** — Per-user customizable transparent PNG Rank Cards with `#RRGGBBAA` accent colors, `Overlay` and `Fade` background blend modes, custom backgrounds, Discord profile banner fallback, and Avatar Decoration support.
 - **Birthday Wish Cards** — Automated IST-timed birthday announcements with custom transparent PNG Wish Cards that inherit each member's Rank Card styling, plus per-server wish pools and calendar views.
-- **Honeypot Anti-Spam System** — Multi-category inconspicuous trap channels with an embedded custom PNG Warning Card, daily automatic channel name rotation, escalating softban / timed-ban enforcement (1st offence = instant softban with 7-day message purge; Nth offence = `N - 1` day timed ban with auto-unban), and paginated event logs.
+- **Honeypot Anti-Spam System** — Multi-category inconspicuous trap channels with an embedded custom PNG Warning Card, daily automatic channel name rotation, escalating softban / timed-ban enforcement (1st offence = instant softban with 7-day message purge; Nth offence = `N - 1` day timed ban with auto-unban), and paginated text event logs.
 - **Auto Roles** — Persistent self-assignable role menus for Basic Roles and Anniversary Roles using Components V2 dropdowns and buttons.
 - **Bot-Wide Channel Restrictions** — Restrict normal users to designated bot-command channels via `/bot config` while letting administrators run commands anywhere.
-- **Zero-Touch GitHub Auto-Deploy** — `run.py` watches your GitHub branch every 60 seconds, fast-forward pulls updates, installs updated Python dependencies automatically, and restarts the bot cleanly.
+- **3-Service Process Isolation & Selective Auto-Deploy** — Runs the Discord bot (`kac-chan-bot`), web client (`kac-chan-web`), and 60-second GitHub updater (`kac-chan-updater`) as separate `systemd` services so a crash or update in one never takes down the other.
+- **Private Web Access** — Exposed exclusively through `cloudflared` (`127.0.0.1:8080`, zero open inbound ports on Proxmox) and locked behind Cloudflare Zero Trust (Email OTP + 6-hour session, with in-app TOTP 2FA planned as Layer 2).
 
 ---
 
 ## Prerequisites
 
 - **Proxmox VE** host (or any Debian/Ubuntu Linux server/VM) with **Python 3.11+** and **Git**
-- A **Discord Application & Bot Token** from the [Discord Developer Portal](https://discord.com/developers/applications)
+- A **Discord Application & Bot Token** from the Discord Developer Portal
 - A **MongoDB Atlas** cluster (free M0 tier works well) or self-hosted MongoDB instance
+- A **custom domain** (e.g. from Hostinger) managed on **Cloudflare (Free plan)** for the private Web UI tunnel
 
 ---
 
-## Full Setup Guide (From Proxmox to Live Bot)
+## Full Setup Guide (From Proxmox to Live Bot & Tunnel)
 
-### 1. Create a Proxmox LXC Container
+### 1. Create & Prepare a Proxmox LXC Container
 
 Create a lightweight unprivileged LXC container in Proxmox VE:
 
@@ -36,23 +38,23 @@ Create a lightweight unprivileged LXC container in Proxmox VE:
 - **Disk:** 8 GB
 - **Network:** DHCP or static IP with outbound internet access
 
-Open the LXC console (or SSH in) and install system packages and fonts:
+Open the LXC console as `root` and install the required system packages and fonts:
 
 ```bash
 apt update && apt upgrade -y
-apt install -y python3 python3-pip python3-venv git fonts-dejavu-core fonts-noto-core
+apt install -y python3 python3-pip python3-venv git curl ca-certificates fonts-dejavu-core fonts-noto-core
 ```
 
-> **Tip:** Installing `fonts-dejavu-core` and `fonts-noto-core` ensures crisp fallback typography on Linux for Rank Cards, Leaderboards, Birthday Cards, and Honeypot Warning Cards. See the [Optional Configuration](#optional--advanced-configuration) section if you want to bundle custom rounded fonts like Fredoka or Nunito.
+> **Tip:** Installing `fonts-dejavu-core` and `fonts-noto-core` ensures crisp fallback typography on Linux for Rank Cards, Leaderboards, Birthday Cards, and Honeypot Warning Cards. See [Optional & Advanced Configuration](#optional--advanced-configuration) to bundle custom rounded fonts or enable SSH/WinSCP access.
 
 ---
 
 ### 2. Configure the Discord Application
 
-1. Open the [Discord Developer Portal](https://discord.com/developers/applications) and click **New Application**.
+1. Open the **Discord Developer Portal** and click **New Application**.
 2. Go to the **Bot** tab:
    - Click **Reset Token** and copy your bot token.
-   - Scroll to **Privileged Gateway Intents** and enable:
+   - Under **Privileged Gateway Intents**, enable:
      - **Server Members Intent** (`intents.members`)
      - **Message Content Intent** (`intents.message_content`)
 3. Go to **OAuth2 → URL Generator**:
@@ -73,7 +75,7 @@ apt install -y python3 python3-pip python3-venv git fonts-dejavu-core fonts-noto
 
 ### 3. Set Up MongoDB Atlas
 
-1. Create a free cluster in [MongoDB Atlas](https://cloud.mongodb.com/).
+1. Create a free cluster in **MongoDB Atlas**.
 2. Under **Database Access**, create a database user with **Read and write to any database** permissions.
 3. Under **Network Access**, allow your Proxmox LXC's public IP (or `0.0.0.0/0` if your home IP is dynamic).
 4. Click **Connect → Drivers → Python** and copy your `mongodb+srv://...` connection string.
@@ -84,15 +86,15 @@ apt install -y python3 python3-pip python3-venv git fonts-dejavu-core fonts-noto
 
 ### 4. Clone the Repository & Configure Environment
 
-Clone your repo on the LXC (example path: `/root/KAC_Chan`):
+Clone your repo on the LXC:
 
 ```bash
 cd /root
-git clone https://github.com/<your-username>/<your-repo>.git KAC_Chan
-cd KAC_Chan
+git clone <your-github-repo-url> KAC_Chan
+cd /root/KAC_Chan
 ```
 
-Create your environment file (`.env` or `token.env` in the repo root — both are supported, with `.env` taking priority):
+Create `.env` (or `token.env` — both are supported, with `.env` taking priority):
 
 ```env
 BOT_TOKEN=your_discord_bot_token_here
@@ -104,27 +106,25 @@ MONGO_DB=kac_chan
 | Variable | Required | Description |
 | --- | --- | --- |
 | `BOT_TOKEN` | Yes | Discord bot token from the Developer Portal. |
-| `GUILD_ID` | Recommended | Your server ID for instant guild slash-command sync. Leave blank to sync globally (takes up to 1 hour to propagate). |
+| `GUILD_ID` | Recommended | Your server ID for instant guild slash-command sync. Leave blank to sync globally (up to 1 hour propagation). |
 | `MONGO_URI` | Yes | MongoDB Atlas (or self-hosted) connection URI. |
 | `MONGO_DB` | No | Database name in MongoDB (defaults to `kac_chan`). |
 
 Install Python dependencies:
 
 ```bash
-pip3 install --break-system-packages -r requirements.txt
+pip3 install --break-system-packages -r /root/KAC_Chan/requirements.txt
 ```
-
-*(Or create a virtual environment with `python3 -m venv .venv && .venv/bin/pip install -r requirements.txt` and point `systemd` to `.venv/bin/python3`.)*
 
 ---
 
 ### 5. Set Up the 3 Isolated `systemd` Services
 
-KAC Chan runs as three isolated `systemd` services so a crash in the web client never takes down the Discord bot (and vice versa):
+KAC Chan runs as three isolated `systemd` services so a crash or restart in one never affects the others:
 
-- **`kac-chan-bot.service`** — runs `kac_chan_bot.py`
-- **`kac-chan-web.service`** — runs `kac_chan_web.py`
-- **`kac-chan-updater.service`** — runs `run.py`, polling GitHub every 60s and selectively restarting only the service(s) whose files changed
+- **`kac-chan-bot.service`** — runs `kac_chan_bot.py` (Discord bot)
+- **`kac-chan-web.service`** — runs `kac_chan_web.py` (Web client on `127.0.0.1:8080`)
+- **`kac-chan-updater.service`** — runs `run.py` (polls GitHub every 60s, runs `git pull --ff-only`, installs updated `requirements.txt` if changed, and selectively restarts only the service(s) whose files changed)
 
 Create all three service files:
 
@@ -185,7 +185,7 @@ WantedBy=multi-user.target
 EOF
 ```
 
-Enable and start all three services:
+Reload `systemd`, enable auto-start on boot, and start all three services:
 
 ```bash
 systemctl daemon-reload
@@ -193,7 +193,7 @@ systemctl enable --now kac-chan-bot kac-chan-web kac-chan-updater
 systemctl status kac-chan-bot kac-chan-web kac-chan-updater --no-pager
 ```
 
-Follow live logs across all three services anytime with:
+Watch live logs across all three services anytime:
 
 ```bash
 journalctl -u kac-chan-bot -u kac-chan-web -u kac-chan-updater -f
@@ -201,11 +201,58 @@ journalctl -u kac-chan-bot -u kac-chan-web -u kac-chan-updater -f
 
 ---
 
-### 6. First-Time Setup in Discord
+### 6. Set Up Cloudflare Tunnel (`cloudflared`) & Zero Trust Access
 
-Once the bot is online and commands are synced, run these admin commands in Discord to finish setup:
+This exposes the web client privately on a subdomain of your Hostinger domain with **zero open ports** on Proxmox.
 
-1. `/bot config` — *(Optional)* Select the text channel(s) where normal users are allowed to run commands.
+#### 6a. Point Your Hostinger Domain to Cloudflare (Free Plan)
+1. Open the **Cloudflare Dashboard** → **Add a domain** → enter `yourdomain.com` → choose the **Free** plan.
+2. Keep your existing scanned DNS records intact and copy the **2 Cloudflare nameservers**.
+3. In **Hostinger hPanel** → **Domains** → your domain → **DNS / Nameservers** → **Change nameservers** → paste the 2 Cloudflare nameservers and save.
+4. Wait until Cloudflare shows **Active** for your domain.
+
+#### 6b. Create the Tunnel & Install `cloudflared` on the Proxmox LXC
+1. Open the **Cloudflare One / Zero Trust Dashboard** (Free plan).
+2. Go to **Networks** → **Connectors** (or **Tunnels**) → **Create a tunnel** → **Cloudflared** → name it `kac-chan-lxc` → **Save tunnel**.
+3. Select **Debian** (or **Ubuntu**) and **64-bit**. Run the Cloudflare `apt` repository install commands shown on that page in your LXC console *(drop `sudo` if logged in as `root`; ensure `curl` and `ca-certificates` from Step 1 are installed)*, then verify:
+   ```bash
+   cloudflared --version
+   ```
+4. Run the tunnel token install command from the same page (without `sudo`):
+   ```bash
+   cloudflared service install <YOUR_TUNNEL_TOKEN>
+   systemctl status cloudflared --no-pager
+   ```
+5. Once the connector shows **Healthy**, click **Next** and add a **Published application route** (Public Hostname):
+   - **Subdomain:** `kac` *(or your preferred subdomain)*
+   - **Domain:** `yourdomain.com`
+   - **Service Type:** `HTTP`
+   - **Service URL:** `127.0.0.1:8080` *(include the `http://` prefix if Cloudflare prompts for a protocol)*
+   - Click **Save**.
+
+#### 6c. Lock Down with Cloudflare Zero Trust (Layer 1 — Email OTP, 6h Session)
+1. In **Cloudflare One** → **Access controls** → **Applications** → **Add an application** → **Self-hosted**.
+2. Configure the Application:
+   - **Application name:** `KAC Chan Dashboard`
+   - **Application domain:** `kac.yourdomain.com` *(exact match, blank path)*
+   - **Session duration:** `6 hours`
+   - **Authentication tab:** enable **One-time PIN**
+3. Attach an Access Policy:
+   - **Policy name:** `Admin Only`
+   - **Action:** `Allow`
+   - **Session duration:** `6 hours`
+   - **Include → Emails:** add your allowed admin email address(es)
+4. Save and test in a new **Incognito window** — you should be prompted for your email + 6-digit OTP before reaching the LXC.
+
+> **Layer 2 (In-App TOTP 2FA):** Once the FastAPI dashboard is built inside `web_client/`, it will add a second 6-hour TOTP authenticator app gate (Google Authenticator / Authy / Bitwarden) right after Cloudflare's Email OTP.
+
+---
+
+### 7. First-Time Setup in Discord
+
+Once `kac-chan-bot` is online and slash commands are synced, run these admin commands in Discord:
+
+1. `/bot config` — *(Optional)* Select text channel(s) where normal users are allowed to run slash commands (admins always bypass).
 2. `/xp config` — Configure Chat/Voice XP rates, display mode, cooldowns, excluded channels/roles, and retention window.
 3. `/bday config` — Set the birthday announcement channel, birthday role, and daily ping time (IST). Add wishes with `/bday message add`.
 4. `/honeypot config` — Select one or more categories to deploy inconspicuous honeypot channels with the Warning Card PNG.
@@ -289,15 +336,17 @@ Once the bot is online and commands are synced, run these admin commands in Disc
 
 ```text
 KAC_Chan_v2/
-├── kac_chan_bot.py         # Bot entry point (kac-chan-bot.service)
+├── kac_chan_bot.py         # Discord bot entry point (kac-chan-bot.service)
 ├── kac_chan_web.py         # Web client entry point (kac-chan-web.service)
 ├── run.py                  # 60s selective GitHub updater (kac-chan-updater.service)
 ├── requirements.txt        # Python dependencies
 ├── .env / token.env        # Secrets & runtime configuration (gitignored)
 ├── shared_functions/       # Modules shared between the bot and web client
+│   ├── __init__.py
 │   ├── database.py         # Async MongoDB connection & startup alerts
 │   └── state.py            # Runtime state tracking for /status
 ├── bot_functions/          # Bot-only modules
+│   ├── __init__.py
 │   ├── auto_roles.py       # Basic & Anniversary role menus
 │   ├── birthday_card.py    # 1400x1120 PNG Birthday Wish Card renderer
 │   ├── birthdays.py        # Birthday storage, scheduler, wishes CRUD, calendar
@@ -305,7 +354,7 @@ KAC_Chan_v2/
 │   ├── honeypot.py         # Honeypot channels, softban/timed-ban escalation, rotation, logs
 │   ├── honeypot_card.py    # 1800x900 PNG Honeypot Warning Card renderer (embedded WebP icon)
 │   ├── leaderboard_card.py # Supersampled PNG Leaderboard renderer
-│   ├── leveling.py         # Chat/Voice XP engine, curves, rewards, /xp config
+│   ├── leveling.py         # Chat/Voice XP engine, curves, multipliers, rewards, /xp config
 │   ├── persona.py          # Hourly rotating bot presence/status from MongoDB
 │   ├── rank_card.py        # Transparent PNG Rank Card renderer & user prefs
 │   └── ui.py               # Shared Discord Components V2 helpers & palette
@@ -313,11 +362,21 @@ KAC_Chan_v2/
     └── __init__.py
 ```
 
+### Selective Auto-Restart Rules (`run.py`)
+
+When `run.py` pulls a new commit from GitHub, it checks `git diff --name-only` and restarts **only** what changed:
+
+- `kac_chan_bot.py` or `bot_functions/*` → restarts `kac-chan-bot.service` only
+- `kac_chan_web.py` or `web_client/*` → restarts `kac-chan-web.service` only
+- `shared_functions/*` or `requirements.txt` → restarts both `kac-chan-bot.service` and `kac-chan-web.service`
+- `run.py` → restarts `kac-chan-updater.service`
+- Docs / README only → no service restarts
+
 ### MongoDB Collections (Auto-Created on Startup)
 
 | Collection | Purpose |
 | --- | --- |
-| `bot_config` | Bot-wide settings (e.g. per-guild allowed command channels). |
+| `bot_config` | Bot-wide settings (per-guild allowed command channels). |
 | `birthday` | Birthday config, user birthdays, per-guild wish pools, and sent logs. |
 | `persona` | Rotating `online`, `idle`, `dnd`, and `streaming` status lists. |
 | `basic_roles` / `anniv_roles` | Auto-role menu configs and role definitions. |
@@ -325,26 +384,36 @@ KAC_Chan_v2/
 | `honeypot` | Honeypot name pool, active channel registry, user offence counters, and scheduled timed unbans. |
 | `honeypot_logs` | Indexed per-event log entries for `/honeypot logs`. |
 
-> **Clean Reset Tip:** If you ever want a completely fresh database, stop the services (`systemctl stop kac-chan-bot kac-chan-web`), drop all collections in MongoDB Atlas, delete any leftover test honeypot channels in Discord, and start them again (`systemctl start kac-chan-bot kac-chan-web`). Every collection, default document, and index will be recreated automatically on startup.
-
 ---
 
 ## Optional & Advanced Configuration
 
+### Enable SSH / WinSCP on Proxmox LXC
+
+If you want to transfer `.env` or assets using WinSCP:
+
+```bash
+apt update && apt install -y openssh-server
+sed -i 's/^#\?PermitRootLogin.*/PermitRootLogin yes/' /etc/ssh/sshd_config
+sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication yes/' /etc/ssh/sshd_config
+systemctl enable --now ssh
+hostname -I
+```
+
 ### Custom Fonts (`assets/fonts/`)
 
-The card renderers automatically look for bundled `.ttf` fonts in `assets/fonts/` before falling back to system fonts. Dropping any of these into `assets/fonts/` improves typography on Linux:
+The card renderers check `assets/fonts/` before falling back to system fonts. Dropping `.ttf` files there upgrades card typography on Linux:
 
 - **Birthday & Honeypot Cards:** `Fredoka-Bold.ttf`, `Fredoka-SemiBold.ttf`, `Nunito-ExtraBold.ttf`, `Nunito-SemiBold.ttf`, `Poppins-Bold.ttf`
 - **Rank Cards & Leaderboards:** `Inter-Bold.ttf`, `Inter-SemiBold.ttf`, `Inter-Regular.ttf`
 
 ### Custom Honeypot Icon Override
 
-The Honeypot Warning Card ships with the custom 3D honey pot icon embedded directly as base64 WebP inside `bot_functions/honeypot_card.py`, so no external image file is required. If you ever want to swap it without editing code, place a transparent PNG/WebP at `assets/Honeypot.webp` — the renderer will prioritize the file on disk and automatically invalidate its cached PNG.
+The Honeypot Warning Card ships with the custom 3D honey pot icon embedded directly as base64 WebP inside `bot_functions/honeypot_card.py` (no external file needed). Placing a transparent PNG/WebP at `assets/Honeypot.webp` overrides the embedded icon and automatically invalidates the cached PNG.
 
 ### Custom Honeypot Channel Name Pool
 
-Honeypot channels pick from 15 built-in everyday Discord channel names (`general-lounge`, `chill-chat`, `off-topic-chat`, etc.) and rotate daily. You can override this pool by adding a comma-separated list to `.env`:
+Honeypot channels rotate daily across 15 built-in everyday channel names (`general-lounge`, `chill-chat`, `off-topic-chat`, etc.). Override the pool in `.env`:
 
 ```env
 HONEYPOT_CHANNEL_NAMES=general-lounge,chill-chat,random-thoughts,daily-chat,server-lounge
@@ -358,15 +427,34 @@ The bot rotates its Discord status/activity every hour using the `persona` colle
 
 ### Local Development & Testing
 
-To run the bot or web client directly on Windows/macOS without the `run.py` GitHub watcher:
+Run the bot or web client directly on Windows/macOS without `run.py`:
 
 ```bash
 python kac_chan_bot.py
 python kac_chan_web.py
 ```
 
-### Troubleshooting
+### Clean Database Reset Checklist
 
-- **Bot or web service throwing errors:** Inspect live logs across all three services with `journalctl -u kac-chan-bot -u kac-chan-web -u kac-chan-updater -f`, or check only recent warnings/errors with `journalctl -u kac-chan-bot -u kac-chan-web -u kac-chan-updater --since today -p warning..err --no-pager`.
+1. Stop the services: `systemctl stop kac-chan-bot kac-chan-web`
+2. Delete any leftover test honeypot channels or old auto-role menus in Discord.
+3. Drop all collections in MongoDB Atlas.
+4. Start the services: `systemctl start kac-chan-bot kac-chan-web` — every collection, default schema, and index is recreated automatically on startup.
+
+### Logs & Troubleshooting
+
+- **Live combined logs (all 3 services):**
+  ```bash
+  journalctl -u kac-chan-bot -u kac-chan-web -u kac-chan-updater -f
+  ```
+- **Only warnings & errors from today:**
+  ```bash
+  journalctl -u kac-chan-bot -u kac-chan-web -u kac-chan-updater --since today -p warning..err --no-pager
+  ```
+- **Cloudflare Tunnel status & logs:**
+  ```bash
+  systemctl status cloudflared --no-pager
+  journalctl -u cloudflared -n 50 --no-pager
+  ```
 - **Honeypot failed to ban a user:** Ensure the bot has **Ban Members** permission and its role sits **above** the target user's highest role in **Server Settings → Roles**.
 - **MongoDB connection alert on startup:** Confirm your LXC's current IP is allowlisted in MongoDB Atlas **Network Access** and `MONGO_URI` has no unescaped special characters in the password.
