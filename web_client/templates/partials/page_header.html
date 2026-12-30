@@ -1,0 +1,17 @@
+<div class="title">
+  <h1>
+    {% if page != 'dashboard' %}
+    <a href="/" hx-get="/" hx-target="#page-content" hx-push-url="true" aria-label="Back to dashboard">
+      <svg class="icon" aria-hidden="true" width="22" height="22"><use href="/static/img/icons.svg#arrow-left"/></svg>
+    </a>
+    {% endif %}
+    {{ page_title }}
+  </h1>
+  <div>
+    <span class="demo" x-text="connected ? 'Live' : 'DB Direct'">{{ 'Live' if shell.connected else 'DB Direct' }}</span>
+    <button type="button" class="ghost refresh" @click="$refs.aboutDialog.showModal()">
+      <svg class="icon" aria-hidden="true" width="16" height="16"><use href="/static/img/icons.svg#info"/></svg>
+      About
+    </button>
+  </div>
+</div>

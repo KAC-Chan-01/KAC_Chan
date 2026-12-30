@@ -1,0 +1,149 @@
+{% include "partials/leveling_tabs.html" %}
+
+<section class="panel">
+  <div class="heading">
+    <h2>
+      <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#layers"/></svg>
+      Stacking policies
+    </h2>
+  </div>
+  <form hx-post="/actions/boosts/stack" hx-target="#page-content">
+    <div class="pair">
+      <label class="field">Multiple roles
+        <select name="role_stacking" required>
+          {% for opt in ['highest', 'additive', 'multiplicative'] %}
+          <option value="{{ opt }}" {{ 'selected' if xp.multipliers.role_stacking == opt else '' }}>{{ opt|capitalize }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label class="field">Overlapping events
+        <select name="event_stacking" required>
+          {% for opt in ['highest', 'additive', 'multiplicative'] %}
+          <option value="{{ opt }}" {{ 'selected' if xp.multipliers.event_stacking == opt else '' }}>{{ opt|capitalize }}</option>
+          {% endfor %}
+        </select>
+      </label>
+    </div>
+    <p class="hint">Role and event results multiply together, up to 100×.</p>
+    <div class="actions">
+      <button type="submit" class="primary">
+        <svg class="icon" width="16" height="16"><use href="/static/img/icons.svg#check"/></svg>
+        Save changes
+      </button>
+    </div>
+  </form>
+</section>
+
+<div class="two">
+  <section class="panel">
+    <div class="heading">
+      <h2>
+        <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#zap"/></svg>
+        Role multipliers
+      </h2>
+    </div>
+
+    {% for rid, mult in xp.multipliers.roles.items() %}
+    <div class="row">
+      <div class="grow">
+        <strong>{{ role_map.get(rid, rid) }}</strong>
+        <small>Chat {{ mult.chat }}× · Voice {{ mult.voice }}×</small>
+      </div>
+      <form hx-post="/actions/boosts/role" hx-target="#page-content" hx-confirm="Remove this role multiplier?">
+        <input type="hidden" name="role" value="{{ rid }}">
+        <input type="hidden" name="remove" value="1">
+        <button type="submit" class="ghost dangerText" aria-label="Remove">
+          <svg class="icon" width="16" height="16"><use href="/static/img/icons.svg#trash-2"/></svg>
+        </button>
+      </form>
+    </div>
+    {% endfor %}
+
+    <form hx-post="/actions/boosts/role" hx-target="#page-content">
+      <label class="field">Role
+        <select name="role" required>
+          {% for r in dir.roles %}
+          <option value="{{ r.id }}">{{ r.name }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <div class="pair">
+        <label class="field">Chat multiplier
+          <input name="chat" type="number" step="any" min="0" max="100" value="1.5" required>
+        </label>
+        <label class="field">Voice multiplier
+          <input name="voice" type="number" step="any" min="0" max="100" value="1.5" required>
+        </label>
+      </div>
+      <div class="actions">
+        <button type="submit" class="primary">
+          <svg class="icon" width="16" height="16"><use href="/static/img/icons.svg#check"/></svg>
+          Add or update role
+        </button>
+      </div>
+    </form>
+  </section>
+
+  <section class="panel">
+    <div class="heading">
+      <h2>
+        <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#calendar-clock"/></svg>
+        Scheduled events
+      </h2>
+    </div>
+
+    {% for ev in xp.multipliers.events %}
+    <div class="row">
+      <div class="grow">
+        <strong>{{ ev.name }} · {{ ev.multiplier }}×</strong>
+        <small>{{ ev.start }} to {{ ev.end }} IST · {{ ev.recurrence }} · {{ (ev.categories or [])|join(', ') }}</small>
+      </div>
+      <form hx-post="/actions/boosts/event" hx-target="#page-content" hx-confirm="Remove this event?">
+        <input type="hidden" name="name" value="{{ ev.name }}">
+        <input type="hidden" name="remove" value="1">
+        <button type="submit" class="ghost dangerText" aria-label="Remove">
+          <svg class="icon" width="16" height="16"><use href="/static/img/icons.svg#trash-2"/></svg>
+        </button>
+      </form>
+    </div>
+    {% endfor %}
+
+    <form hx-post="/actions/boosts/event" hx-target="#page-content">
+      <label class="field">Event name
+        <input name="name" type="text" maxlength="100" required>
+      </label>
+      <div class="pair">
+        <label class="field">Multiplier
+          <input name="multiplier" type="number" step="any" min="0.1" max="100" value="2" required>
+        </label>
+        <label class="field">Applies to
+          <select name="track" required>
+            <option value="both">Both</option>
+            <option value="chat">Chat</option>
+            <option value="voice">Voice</option>
+          </select>
+        </label>
+      </div>
+      <label class="field">Start (IST)
+        <input name="start" type="datetime-local" required>
+      </label>
+      <label class="field">End (IST)
+        <input name="end" type="datetime-local" required>
+      </label>
+      <label class="field">Repeat
+        <select name="recurrence" required>
+          <option value="none">None</option>
+          <option value="weekly">Weekly</option>
+          <option value="yearly">Yearly</option>
+        </select>
+      </label>
+      <p class="hint">Reuse a name to replace that event.</p>
+      <div class="actions">
+        <button type="submit" class="primary">
+          <svg class="icon" width="16" height="16"><use href="/static/img/icons.svg#check"/></svg>
+          Save event
+        </button>
+      </div>
+    </form>
+  </section>
+</div>

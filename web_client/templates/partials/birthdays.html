@@ -1,0 +1,135 @@
+<div class="two">
+  <div class="stack">
+    <section class="panel">
+      <div class="heading">
+        <h2>
+          <svg class="icon pink-icon" width="20" height="20"><use href="/static/img/icons.svg#cake"/></svg>
+          Announcements
+        </h2>
+      </div>
+      <form hx-post="/actions/birthdays/config" hx-target="#page-content"
+            hx-confirm="Apply the birthday announcement settings?">
+        <details class="multi">
+          <summary>
+            Announcement channels <b>{{ bdays.channels|length }}</b>
+            <svg class="icon" width="15" height="15"><use href="/static/img/icons.svg#chevron-down"/></svg>
+          </summary>
+          <div>
+            {% if dir.text_channels %}
+              {% for ch in dir.text_channels %}
+              <label>
+                <input type="checkbox" name="channels" value="{{ ch.id }}" {{ 'checked' if ch.id in bdays.channels else '' }}>
+                # {{ ch.name }}
+              </label>
+              {% endfor %}
+            {% else %}
+              <div class="empty">Start bot service to list Discord channels.</div>
+            {% endif %}
+          </div>
+        </details>
+
+        <label class="field">Birthday role
+          <select name="role">
+            <option value="">No role</option>
+            {% for r in dir.assignable_roles %}
+            <option value="{{ r.id }}" {{ 'selected' if r.id == bdays.role else '' }}>{{ r.name }}</option>
+            {% endfor %}
+          </select>
+        </label>
+
+        <label class="field">Hour in each member’s time zone
+          <select name="hour" required>
+            {% for h in range(24) %}
+            <option value="{{ h }}" {{ 'selected' if h == bdays.hour else '' }}>{{ '%02d:00'|format(h) }}</option>
+            {% endfor %}
+          </select>
+        </label>
+
+        <p class="hint">Leave channels empty to stop announcements. The birthday role is managed separately.</p>
+        <div class="actions">
+          <button type="submit" class="primary">
+            <svg class="icon" width="16" height="16"><use href="/static/img/icons.svg#check"/></svg>
+            Save settings
+          </button>
+        </div>
+      </form>
+    </section>
+
+    <section class="panel">
+      <div class="heading">
+        <h2>
+          <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#calendar-days"/></svg>
+          Birthday calendar
+        </h2>
+        <a class="link" href="/members" hx-get="/members" hx-target="#page-content" hx-push-url="true">
+          Edit dates <svg class="icon" width="15" height="15"><use href="/static/img/icons.svg#arrow-right"/></svg>
+        </a>
+      </div>
+      <div class="scroll">
+        {% if bdays.calendar %}
+          {% for b in bdays.calendar %}
+          <a class="row birthday" href="/members?id={{ b.id }}" hx-get="/members?id={{ b.id }}" hx-target="#page-content" hx-push-url="true">
+            {% if b.avatar %}
+              <img class="face" src="{{ b.avatar }}" alt="">
+            {% else %}
+              <span class="face tone{{ b.tone }}">{{ b.name[:1]|upper }}</span>
+            {% endif %}
+            <strong class="grow">{{ b.name }}</strong>
+            <small>{{ b.month_short }} {{ b.day }}</small>
+            <span class="badge {{ 'pink' if b.days <= 1 else 'muted' }}">
+              {% if b.days == 0 %}Today{% elif b.days == 1 %}Tomorrow{% else %}In {{ b.days }} days{% endif %}
+            </span>
+          </a>
+          {% endfor %}
+        {% else %}
+          <div class="empty">No visible birthdays yet.</div>
+        {% endif %}
+      </div>
+    </section>
+  </div>
+
+  <section class="panel" x-data="{ wishIdx: '', wishText: '' }">
+    <div class="heading">
+      <h2>
+        <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#heart"/></svg>
+        Birthday wishes
+      </h2>
+    </div>
+    <p class="hint">Each card uses a randomly chosen wish. Use {nickname}, {username}, {server}, {user}, {date}, {age} or {birthyear}.</p>
+
+    {% for w in bdays.wishes %}
+    <div class="row">
+      <div class="grow"><strong>{{ w }}</strong></div>
+      <button type="button" class="ghost" aria-label="Edit wish"
+              @click="wishIdx = '{{ loop.index }}'; wishText = {{ w|tojson }}">
+        <svg class="icon" width="16" height="16"><use href="/static/img/icons.svg#pencil"/></svg>
+      </button>
+      <form hx-post="/actions/birthdays/wish" hx-target="#page-content" hx-confirm="Remove this birthday wish?">
+        <input type="hidden" name="index" value="{{ loop.index }}">
+        <input type="hidden" name="remove" value="1">
+        <button type="submit" class="ghost dangerText" aria-label="Remove">
+          <svg class="icon" width="16" height="16"><use href="/static/img/icons.svg#trash-2"/></svg>
+        </button>
+      </form>
+    </div>
+    {% endfor %}
+
+    <form hx-post="/actions/birthdays/wish" hx-target="#page-content">
+      <input type="hidden" name="index" x-model="wishIdx">
+      <label class="field">Wish · 220 characters maximum
+        <textarea name="message" rows="4" maxlength="220" required x-model="wishText"></textarea>
+      </label>
+      <div class="actions">
+        <button type="button" class="soft" @click="wishIdx = ''; wishText = ''">Clear</button>
+        <button type="submit" class="primary">
+          <svg class="icon" width="16" height="16"><use href="/static/img/icons.svg#check"/></svg>
+          <span x-text="wishIdx ? 'Update wish' : 'Add wish'">Add wish</span>
+        </button>
+      </div>
+    </form>
+
+    <a class="link" href="/cards" hx-get="/cards" hx-target="#page-content" hx-push-url="true" style="margin-top:16px;">
+      Preview birthday card <svg class="icon" width="15" height="15"><use href="/static/img/icons.svg#arrow-right"/></svg>
+    </a>
+  </section>
+</div>

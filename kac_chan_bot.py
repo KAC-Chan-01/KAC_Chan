@@ -70,6 +70,7 @@ from bot_functions.rank_card import (
     save_card_background,
     save_card_prefs,
 )
+from shared_functions.bridge import start_bot_bridge, stop_bot_bridge
 from shared_functions.state import BotState, derive_role_menu_state, get_system_snapshot, transition
 from bot_functions.ui import (
     ACCENT_BIRTHDAY,
@@ -131,6 +132,10 @@ _orig_close = client.close
 async def _graceful_close():
     transition("bot", BotState.SHUTTING_DOWN, "Flushing voice XP & closing DB")
     try:
+        await stop_bot_bridge()
+    except Exception as e:
+        print(f"[SHUTDOWN] Bridge stop error: {e}")
+    try:
         flushed = await flush_all_voice_sessions()
         if flushed:
             print(f"[SHUTDOWN] Flushed {flushed} pending voice XP session(s) to MongoDB.")
@@ -172,6 +177,10 @@ async def on_ready():
             synced = await client.tree.sync()
         print(f"Synced {len(synced)} command(s)")
         transition("bot", BotState.READY if db_ok else BotState.DEGRADED, f"{len(synced)} commands synced")
+        try:
+            await start_bot_bridge(client)
+        except Exception as e:
+            print(f"[BRIDGE] Could not start localhost bridge: {e}")
         synced_once = True
 
     print(f"Logged in as {client.user} (ID: {client.user.id})")

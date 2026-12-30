@@ -1,26 +1,29 @@
-"""Placeholder entry point for kac-chan-web.service.
+"""Entry point for kac-chan-web.service — serves the KAC Chan FastAPI dashboard on 127.0.0.1:8080."""
 
-Keeps the systemd service cleanly active while the FastAPI + HTMX web client
-is being built (an empty 0-byte script would exit immediately and trigger
-systemd restart loops).
-"""
+import os
+from pathlib import Path
 
-import signal
-import sys
-import time
+import uvicorn
+from dotenv import load_dotenv
+
+BASE_DIR = Path(__file__).resolve().parent
+env_file = BASE_DIR / ".env" if (BASE_DIR / ".env").exists() else BASE_DIR / "token.env"
+load_dotenv(env_file)
+
+WEB_HOST = os.getenv("WEB_HOST", "127.0.0.1").strip() or "127.0.0.1"
+WEB_PORT = int(os.getenv("WEB_PORT", "8080"))
 
 
-def _handle_stop(signum, _frame):
-    print(f"[WEB] Received signal {signum}. Stopping placeholder web service...")
-    sys.exit(0)
-
-
-def main():
-    signal.signal(signal.SIGTERM, _handle_stop)
-    signal.signal(signal.SIGINT, _handle_stop)
-    print("[WEB] kac_chan_web.py placeholder running — waiting for FastAPI web client.")
-    while True:
-        time.sleep(3600)
+def main() -> None:
+    print(f"[WEB] Starting KAC Chan Web Dashboard on http://{WEB_HOST}:{WEB_PORT} (Cloudflare Tunnel target)")
+    uvicorn.run(
+        "web_client.app:app",
+        host=WEB_HOST,
+        port=WEB_PORT,
+        log_level="info",
+        proxy_headers=True,
+        forwarded_allow_ips="127.0.0.1",
+    )
 
 
 if __name__ == "__main__":

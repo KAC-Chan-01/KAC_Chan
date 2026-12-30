@@ -1,0 +1,60 @@
+<header id="main-header" @click.outside="closeMenus()">
+  <a class="brand" href="/" hx-get="/" hx-target="#page-content" hx-push-url="true">
+    <img src="/static/img/kac_avatar.webp" alt="KAC Chan">
+    KAC Chan
+  </a>
+
+  <nav>
+    <a href="/" hx-get="/" hx-target="#page-content" hx-push-url="true"
+       class="{{ 'active' if page == 'dashboard' else '' }}">
+      <svg class="icon" aria-hidden="true" width="16" height="16"><use href="/static/img/icons.svg#layout-dashboard"/></svg>
+      Dashboard
+    </a>
+
+    {% for group_name, group_icon, items in nav_groups %}
+    <div class="drop" :class="{ 'open': openMenu === '{{ group_name }}' }">
+      <button type="button" class="drop-trigger {{ 'active' if page in items else '' }}"
+              @click.stop="toggleMenu('{{ group_name }}')">
+        <svg class="icon" aria-hidden="true" width="16" height="16"><use href="/static/img/icons.svg#{{ group_icon }}"/></svg>
+        {{ group_name }}
+        <svg class="icon" aria-hidden="true" width="13" height="13"><use href="/static/img/icons.svg#chevron-down"/></svg>
+      </button>
+      <div class="drop-menu" x-show="openMenu === '{{ group_name }}'" x-cloak>
+        {% for item_key in items %}
+        {% set item_title, item_icon = page_meta[item_key] %}
+        <a href="/{{ item_key }}" hx-get="/{{ item_key }}" hx-target="#page-content" hx-push-url="true"
+           class="{{ 'active' if page == item_key else '' }}">
+          <svg class="icon" aria-hidden="true" width="16" height="16"><use href="/static/img/icons.svg#{{ item_icon }}"/></svg>
+          {{ item_title }}
+        </a>
+        {% endfor %}
+      </div>
+    </div>
+    {% endfor %}
+
+    <a href="/changelog" hx-get="/changelog" hx-target="#page-content" hx-push-url="true"
+       class="{{ 'active' if page == 'changelog' else '' }}">
+      <svg class="icon" aria-hidden="true" width="16" height="16"><use href="/static/img/icons.svg#file-text"/></svg>
+      Changelog
+    </a>
+  </nav>
+
+  <div class="drop profile" :class="{ 'open': openMenu === 'profile' }">
+    <button type="button" class="profile-trigger" @click.stop="toggleMenu('profile')">
+      <span class="server-icon">
+        <svg class="icon" aria-hidden="true" width="18" height="18"><use href="/static/img/icons.svg#flower-2"/></svg>
+      </span>
+      <span>{{ shell.guild }}</span>
+      <svg class="icon" aria-hidden="true" width="14" height="14"><use href="/static/img/icons.svg#chevron-down"/></svg>
+    </button>
+    <div class="drop-menu" x-show="openMenu === 'profile'" x-cloak>
+      <strong>{{ shell.operator }}</strong>
+      <small>{{ shell.guild_id or 'Guild not set' }}</small>
+      <a href="/status" hx-get="/status" hx-target="#page-content" hx-push-url="true"
+         class="{{ 'active' if page == 'status' else '' }}">
+        <svg class="icon" aria-hidden="true" width="16" height="16"><use href="/static/img/icons.svg#activity"/></svg>
+        System status
+      </a>
+    </div>
+  </div>
+</header>

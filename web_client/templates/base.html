@@ -1,0 +1,231 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#12161f">
+  <title>KAC Chan · {{ page_title }}</title>
+  <link rel="icon" href="/static/img/kac_avatar.webp">
+  <script src="https://cdn.tailwindcss.com?plugins=forms"></script>
+  <script>
+    tailwind.config = { corePlugins: { preflight: false } };
+  </script>
+  <link rel="stylesheet" href="/static/css/kac.css">
+  <script src="https://unpkg.com/htmx.org@2.0.4"></script>
+  <script defer src="https://unpkg.com/alpinejs@3.14.8/dist/cdn.min.js"></script>
+</head>
+<body x-data="kacShell({
+  uptimeSec: {{ shell.uptime_sec }},
+  connected: {{ 'true' if shell.connected else 'false' }},
+  latency: {{ shell.latency if shell.latency is not none else 'null' }},
+  voiceActive: {{ shell.voice.active_sessions or 0 }}
+})" x-init="init()">
+
+  <div class="htmx-indicator-bar" aria-hidden="true"></div>
+
+  <div id="app">
+    {% include "partials/header_nav.html" %}
+
+    <div id="page-content">
+      {% include "partials/page_header.html" %}
+      <main>
+        {% include partial_template %}
+      </main>
+    </div>
+
+    <footer>
+      <span>KAC Chan · {{ shell.guild }}</span>
+      <span>FastAPI · HTMX · SSE · Port 8080</span>
+    </footer>
+  </div>
+
+  <!-- Confirmation Dialog -->
+  <dialog id="confirmDialog" x-ref="confirmDialog">
+    <h2 style="margin-bottom:8px;">Confirm action</h2>
+    <p x-text="confirmMessage"></p>
+    <div class="actions">
+      <button type="button" class="soft" @click="closeConfirm()">Cancel</button>
+      <button type="button" class="primary" @click="proceedConfirm()">
+        <svg class="icon" width="16" height="16"><use href="/static/img/icons.svg#check"/></svg>
+        Confirm
+      </button>
+    </div>
+  </dialog>
+
+  <!-- Card Preview Dialog -->
+  <dialog id="previewDialog" x-ref="previewDialog">
+    <div class="heading" style="margin-bottom:14px;">
+      <h2 x-text="previewTitle">Card preview</h2>
+      <button type="button" class="ghost" @click="$refs.previewDialog.close()" aria-label="Close">✕</button>
+    </div>
+    <template x-if="previewLoading">
+      <p class="empty">Rendering PNG card via bot service…</p>
+    </template>
+    <template x-if="previewError">
+      <p class="hint dangerText" x-text="previewError"></p>
+    </template>
+    <template x-if="previewUrl && !previewLoading && !previewError">
+      <img class="card-preview" :src="previewUrl" alt="Generated card preview">
+    </template>
+    <div class="actions">
+      <template x-if="previewUrl && !previewLoading && !previewError">
+        <a class="soft" :href="previewUrl" download="kac-card.png">
+          <svg class="icon" width="16" height="16"><use href="/static/img/icons.svg#download"/></svg>
+          Download PNG
+        </a>
+      </template>
+      <button type="button" class="primary" @click="$refs.previewDialog.close()">Close</button>
+    </div>
+  </dialog>
+
+  <!-- About Dialog -->
+  <dialog id="aboutDialog" x-ref="aboutDialog">
+    <div class="heading" style="margin-bottom:10px;">
+      <h2>
+        <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#info"/></svg>
+        About KAC Chan Dashboard
+      </h2>
+    </div>
+    <p>Live admin control panel for <strong>{{ shell.guild }}</strong>.</p>
+    <p class="hint">
+      Powered by FastAPI, Uvicorn, HTMX, Alpine.js, Tailwind CSS &amp; SSE.
+      Changes save directly to MongoDB and sync in real time with the Discord bot via the localhost bridge.
+      Served directly on port 8080 for Cloudflare Tunnel (Zero Trust Layer 1).
+    </p>
+    <div class="actions">
+      <button type="button" class="primary" @click="$refs.aboutDialog.close()">Close</button>
+    </div>
+  </dialog>
+
+  <!-- Toast -->
+  <div role="status" id="toast" x-show="toastVisible" x-cloak :class="toastError ? 'error' : ''" x-text="toastText"></div>
+
+  <script>
+    function kacShell(initial) {
+      return {
+        openMenu: null,
+        uptimeSec: initial.uptimeSec || 0,
+        connected: initial.connected,
+        latency: initial.latency,
+        voiceActive: initial.voiceActive || 0,
+        toastVisible: false,
+        toastText: "",
+        toastError: false,
+        toastTimer: null,
+        confirmMessage: "",
+        pendingConfirmEvent: null,
+        previewTitle: "Card preview",
+        previewUrl: "",
+        previewLoading: false,
+        previewError: "",
+
+        init() {
+          // Live ticking uptime clock
+          setInterval(() => {
+            if (this.connected) this.uptimeSec += 1;
+          }, 1000);
+
+          // Live SSE status stream from FastAPI /events
+          try {
+            const es = new EventSource("/events");
+            es.addEventListener("status", (ev) => {
+              try {
+                const d = JSON.parse(ev.data);
+                this.connected = !!d.connected;
+                this.latency = d.latency;
+                this.uptimeSec = d.uptime_sec || 0;
+                this.voiceActive = d.voice_active || 0;
+              } catch (_) {}
+            });
+          } catch (_) {}
+
+          // Toast listener triggered by FastAPI HX-Trigger headers
+          document.body.addEventListener("showToast", (e) => {
+            const detail = e.detail || {};
+            this.showToast(detail.message || "Saved.", !!detail.error);
+          });
+
+          // Close nav dropdowns after HTMX swap
+          document.body.addEventListener("htmx:afterSwap", () => {
+            this.openMenu = null;
+          });
+
+          // Intercept hx-confirm to use the styled <dialog> instead of browser alert
+          document.body.addEventListener("htmx:confirm", (e) => {
+            if (!e.detail.question) return;
+            e.preventDefault();
+            this.confirmMessage = e.detail.question;
+            this.pendingConfirmEvent = e;
+            this.$refs.confirmDialog.showModal();
+          });
+        },
+
+        formatUptime() {
+          const s = Math.max(0, Math.floor(this.uptimeSec));
+          const h = String(Math.floor(s / 3600)).padStart(2, "0");
+          const m = String(Math.floor((s % 3600) / 60)).padStart(2, "0");
+          const sec = String(s % 60).padStart(2, "0");
+          return `${h}:${m}:${sec}`;
+        },
+
+        toggleMenu(name) {
+          this.openMenu = this.openMenu === name ? null : name;
+        },
+
+        closeMenus() {
+          this.openMenu = null;
+        },
+
+        showToast(msg, isError = false) {
+          clearTimeout(this.toastTimer);
+          this.toastText = msg;
+          this.toastError = isError;
+          this.toastVisible = true;
+          this.toastTimer = setTimeout(() => {
+            this.toastVisible = false;
+          }, isError ? 7500 : 4200);
+        },
+
+        closeConfirm() {
+          this.$refs.confirmDialog.close();
+          this.pendingConfirmEvent = null;
+        },
+
+        proceedConfirm() {
+          const ev = this.pendingConfirmEvent;
+          this.$refs.confirmDialog.close();
+          this.pendingConfirmEvent = null;
+          if (ev) ev.detail.issueRequest(true);
+        },
+
+        async openCardPreview(kind, userId, viewMode = "all") {
+          this.previewTitle = kind === "rank" ? "Rank card preview" : "Birthday card preview";
+          this.previewLoading = true;
+          this.previewError = "";
+          if (this.previewUrl) {
+            URL.revokeObjectURL(this.previewUrl);
+            this.previewUrl = "";
+          }
+          this.$refs.previewDialog.showModal();
+          try {
+            const url = kind === "rank"
+              ? `/api/preview/rank/${encodeURIComponent(userId)}?view=${encodeURIComponent(viewMode)}&_=${Date.now()}`
+              : `/api/preview/birthday/${encodeURIComponent(userId)}?_=${Date.now()}`;
+            const resp = await fetch(url);
+            if (!resp.ok) {
+              this.previewError = await resp.text() || "Could not render preview.";
+            } else {
+              const blob = await resp.blob();
+              this.previewUrl = URL.createObjectURL(blob);
+            }
+          } catch (err) {
+            this.previewError = "Network error while fetching preview.";
+          } finally {
+            this.previewLoading = false;
+          }
+        }
+      };
+    }
+  </script>
+</body>
+</html>

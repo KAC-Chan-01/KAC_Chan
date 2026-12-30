@@ -1,0 +1,1141 @@
+"""MongoDB + live bot bridge data layer for the KAC Chan Web Dashboard.
+
+Flat, modular async functions that:
+- Read/write the exact MongoDB collections used by kac_chan_bot.py
+  (leveling, basic_roles, anniv_roles, birthday, honeypot, honeypot_logs,
+   persona, bot_config, and web_activity for dashboard audit logs).
+- Merge live Discord data (guild channels, roles, members, latency, uptime,
+  voice stats, subsystem status) from shared_functions.bridge when the bot
+  service is online, with clean MongoDB-only fallback when offline.
+"""
+
+from __future__ import annotations
+
+import copy
+import hashlib
+import os
+import re
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any
+
+from shared_functions.bridge import (
+    call_bot_action,
+    fetch_bot_guild,
+    fetch_bot_health,
+    notify_bot_reload,
+)
+from shared_functions.database import get_db
+from shared_functions.state import derive_role_menu_state
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+BG_STORAGE_DIR = BASE_DIR / "data" / "rank_backgrounds"
+IST = timezone(timedelta(hours=5, minutes=30))
+
+DEFAULT_TIMEZONES = [
+    ("Europe/London", "(UTC+00:00) London, Lisbon, Dublin, UTC"),
+    ("Europe/Berlin", "(UTC+01:00) Berlin, Paris, Rome, Madrid"),
+    ("Africa/Cairo", "(UTC+02:00) Cairo, Athens, Johannesburg"),
+    ("Europe/Moscow", "(UTC+03:00) Moscow, Istanbul, Riyadh"),
+    ("Asia/Tehran", "(UTC+03:30) Tehran"),
+    ("Asia/Dubai", "(UTC+04:00) Dubai, Abu Dhabi, Muscat"),
+    ("Asia/Kabul", "(UTC+04:30) Kabul"),
+    ("Asia/Karachi", "(UTC+05:00) Karachi, Islamabad, Tashkent"),
+    ("Asia/Kolkata", "(UTC+05:30) Kolkata, Mumbai, New Delhi (IST)"),
+    ("Asia/Kathmandu", "(UTC+05:45) Kathmandu"),
+    ("Asia/Dhaka", "(UTC+06:00) Dhaka, Almaty"),
+    ("Asia/Yangon", "(UTC+06:30) Yangon"),
+    ("Asia/Bangkok", "(UTC+07:00) Bangkok, Jakarta, Hanoi"),
+    ("Asia/Singapore", "(UTC+08:00) Singapore, Beijing, Hong Kong, Manila"),
+    ("Asia/Tokyo", "(UTC+09:00) Tokyo, Seoul"),
+    ("Australia/Adelaide", "(UTC+09:30) Adelaide, Darwin"),
+    ("Australia/Sydney", "(UTC+10:00) Sydney, Melbourne, Brisbane"),
+    ("Pacific/Noumea", "(UTC+11:00) Noumea, Solomon Islands"),
+    ("Pacific/Auckland", "(UTC+12:00) Auckland, Wellington, Fiji"),
+    ("America/Sao_Paulo", "(UTC-03:00) Sao Paulo, Buenos Aires"),
+    ("America/New_York", "(UTC-05:00) New York, Toronto, Bogota"),
+    ("America/Chicago", "(UTC-06:00) Chicago, Mexico City, Dallas"),
+    ("America/Denver", "(UTC-07:00) Denver, Phoenix, Calgary"),
+    ("America/Los_Angeles", "(UTC-08:00) Los Angeles, Vancouver, Seattle"),
+]
+
+DEFAULT_XP_CONFIG = {
+    "display_mode": "chat_voice",
+    "retention_days": 365,
+    "chat": {
+        "enabled": True,
+        "min_xp": 10,
+        "max_xp": 10,
+        "cooldown_sec": 60,
+        "min_length": 0,
+        "duplicate_guard": True,
+        "excluded_channels": [],
+        "excluded_roles": [],
+    },
+    "voice": {
+        "enabled": True,
+        "xp_per_interval": 10,
+        "interval_sec": 60,
+        "excluded_channels": [],
+        "excluded_roles": [],
+    },
+}
+
+DEFAULT_XP_CURVES = {
+    "total": {"type": "polynomial", "a": 5.0, "b": 50.0, "c": 100.0, "max_level": None},
+    "chat": {"type": "polynomial", "a": 5.0, "b": 50.0, "c": 100.0, "max_level": None},
+    "voice": {"type": "polynomial", "a": 5.0, "b": 50.0, "c": 100.0, "max_level": None},
+}
+
+DEFAULT_XP_MULTIPLIERS = {
+    "role_stacking": "highest",
+    "event_stacking": "highest",
+    "roles": {},
+    "events": [],
+}
+
+DEFAULT_XP_REWARDS = {
+    "enabled": True,
+    "mode": "stackable",
+    "roles": [],
+}
+
+DEFAULT_CARD_PREFS = {
+    "theme": "auto",
+    "bg_blend_mode": "fade",
+    "accent_color": None,
+    "bg_color": None,
+    "panel_icon_color": None,
+    "panel_text_color": None,
+    "panel_bar_color": None,
+    "show_birthday": True,
+    "show_avatar_decoration": True,
+    "bg_file": None,
+    "bg_size": None,
+}
+
+DEFAULT_COMMANDS_CATALOG = {
+    "birthday view": "Check your own or a member's birthday",
+    "birthday modify": "Add or modify your birthday, timezone, and privacy setting",
+    "birthday remove": "Remove your saved birthday",
+    "calendar": "View upcoming server birthdays",
+    "bday config": "Configure birthday announcement channel, role, and ping time",
+    "bday test": "Preview a generated Birthday Wish Card for a member",
+    "bday message add": "Add a personalised birthday wish to this server's pool",
+    "bday message edit": "Edit an existing birthday wish by its number",
+    "bday message list": "View all saved birthday wishes for this server",
+    "bday message remove": "Remove a saved birthday wish by its number",
+    "rank": "View your (or a member's) custom PNG rank card",
+    "rankcard set": "Customize your PNG rank card interactively",
+    "rankcard bg": "Upload or remove a custom background image",
+    "rankcard reset": "Reset your rank card theme, colors, and background",
+    "level": "View your (or a member's) level",
+    "leaderboard": "View the server XP leaderboard",
+    "xp config": "Open interactive leveling config panel",
+    "xp modify": "Add, remove, or reset a member's XP interactively",
+    "xp reward set": "Add or replace a level reward",
+    "xp reward sync": "Sync configured reward roles across members",
+    "basic roles set": "Set channel and panel message for Basic Roles",
+    "basic roles modify": "Add, update, or remove roles in the Basic Roles dropdown",
+    "basic roles post": "Preview and post Basic Roles panel",
+    "anniversary roles set": "Set channel and panel message for Anniversary Roles",
+    "anniversary roles modify": "Add, update, or remove roles in the Anniversary Roles menu",
+    "anniversary roles post": "Preview and post Anniversary Roles panel",
+    "honeypot config": "Configure honeypot channels across categories",
+    "honeypot list": "List all active registered honeypot channels",
+    "honeypot logs": "View paginated honeypot moderation logs",
+    "bot config": "Configure allowed channels for normal user commands",
+    "status": "View live health and state of all KAC Chan subsystems",
+    "say": "Send a message as the bot",
+    "ping": "Check latency",
+    "toss": "Toss a coin",
+    "help": "View available bot commands grouped by feature",
+    "hello": "Simple test command",
+    "getuser": "Get a user's Discord ID",
+    "getuserpic": "Get a member's profile picture",
+}
+
+OP_LABELS = {
+    "toggle": "XP tracking",
+    "levels": "Leveling settings",
+    "curve": "Level curve",
+    "boost": "Role multiplier",
+    "stack": "Stacking policy",
+    "event": "XP event",
+    "milestone": "Reward role",
+    "rewards": "Reward settings",
+    "syncRewards": "Reward sync",
+    "adjust": "Member XP",
+    "menu": "Menu settings",
+    "menuRole": "Menu role",
+    "menuClear": "Menu reset",
+    "publish": "Menu published",
+    "birthdays": "Birthday settings",
+    "birthday": "Member birthday",
+    "wish": "Birthday wish",
+    "card": "Rank card",
+    "clearBackground": "Background removed",
+    "upload": "Background uploaded",
+    "persona": "Presence settings",
+    "rotate": "Presence rotated",
+    "honey": "Honeypot settings",
+    "createHoney": "Honeypot created",
+    "untrack": "Monitoring stopped",
+    "say": "Message sent",
+    "botConfig": "Allowed command channels",
+}
+
+HEX_RE = re.compile(r"^#?([0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
+
+
+# ==============================================================================
+# ACTIVITY LOGGING
+# ==============================================================================
+
+async def record_activity(op: str, detail: str = "") -> None:
+    db = get_db()
+    if db is None:
+        return
+    try:
+        await db["web_activity"].insert_one({
+            "op": op,
+            "label": OP_LABELS.get(op, op),
+            "detail": detail,
+            "when": time.time(),
+        })
+    except Exception:
+        pass
+
+
+async def get_recent_activity(limit: int = 40) -> list[dict[str, Any]]:
+    db = get_db()
+    if db is None:
+        return []
+    cursor = db["web_activity"].find({}).sort("when", -1).limit(limit)
+    rows = []
+    async for doc in cursor:
+        ts = float(doc.get("when", 0))
+        dt_str = datetime.fromtimestamp(ts, tz=IST).strftime("%d %b %Y, %I:%M %p IST") if ts else ""
+        rows.append({
+            "op": doc.get("op", ""),
+            "label": doc.get("label") or OP_LABELS.get(doc.get("op", ""), doc.get("op", "Action")),
+            "detail": doc.get("detail", ""),
+            "when": ts,
+            "formatted_time": dt_str,
+        })
+    return rows
+
+
+# ==============================================================================
+# CORE SNAPSHOT & GUILD MERGING
+# ==============================================================================
+
+def _days_until_birthday(day: int, month: int) -> int:
+    today = datetime.now(tz=IST).date()
+    try:
+        target = today.replace(month=month, day=day)
+    except ValueError:
+        # Feb 29 on non-leap year -> Feb 28
+        target = today.replace(month=2, day=28)
+    if target < today:
+        try:
+            target = target.replace(year=today.year + 1)
+        except ValueError:
+            target = target.replace(year=today.year + 1, month=2, day=28)
+    return (target - today).days
+
+
+async def get_shell_context(operator: str = "Admin") -> dict[str, Any]:
+    """Lightweight context needed by the header, nav, and live SSE status."""
+    health = await fetch_bot_health()
+    db = get_db()
+    db_ok = db is not None
+
+    if health:
+        status = health.get("status") or {}
+        connected = bool(health.get("connected"))
+        latency = health.get("latency_ms")
+        uptime_sec = int(health.get("uptime_sec", 0))
+        guild_name = health.get("guild_name") or "Kolkata Anime Club"
+        guild_id = health.get("guild_id") or os.getenv("GUILD_ID", "")
+        member_count = int(health.get("member_count", 0))
+        voice = health.get("voice") or {"active_sessions": 0, "pending_flushes": 0}
+        honeypot_count = int(health.get("honeypot_count", 0))
+        commands = health.get("commands") or DEFAULT_COMMANDS_CATALOG
+    else:
+        connected = False
+        latency = None
+        uptime_sec = 0
+        guild_name = "Kolkata Anime Club"
+        guild_id = os.getenv("GUILD_ID", "")
+        member_count = 0
+        voice = {"active_sessions": 0, "pending_flushes": 0}
+        honeypot_count = 0
+        commands = DEFAULT_COMMANDS_CATALOG
+        status = {
+            "bot": {"state": "stopped", "detail": "Bot service offline (MongoDB direct mode)", "updated_at": int(time.time())},
+            "db": {"state": "connected" if db_ok else "down", "detail": "kac_chan" if db_ok else "Disconnected", "updated_at": int(time.time())},
+            "clock": {"state": "system_fallback", "detail": "Web server IST clock", "updated_at": int(time.time())},
+            "voice": {"state": "stopped", "detail": "0 active", "updated_at": int(time.time())},
+            "persona": {"state": "stopped", "detail": "Bot service offline", "updated_at": int(time.time())},
+        }
+
+    return {
+        "operator": operator,
+        "connected": connected,
+        "latency": latency,
+        "uptime_sec": uptime_sec,
+        "guild": guild_name,
+        "guild_id": guild_id,
+        "member_count": member_count,
+        "voice": voice,
+        "honeypot_count": honeypot_count,
+        "status": status,
+        "commands": commands,
+        "db_connected": db_ok,
+    }
+
+
+async def get_guild_directory() -> dict[str, Any]:
+    """Return channels, roles, and people (from live bot bridge, enriched with DB records)."""
+    live = await fetch_bot_guild()
+    channels = list(live.get("channels", [])) if live else []
+    roles = list(live.get("roles", [])) if live else []
+    people: dict[str, dict[str, str]] = dict(live.get("people", {})) if live else {}
+
+    # Backfill any user IDs that exist in MongoDB leveling/birthdays even if offline or departed
+    db = get_db()
+    if db is not None:
+        async for doc in db["leveling"].find({"type": "user"}, {"user_id": 1, "username": 1, "display_name": 1}):
+            uid = str(doc.get("user_id") or "")
+            if uid and uid not in people:
+                name = doc.get("display_name") or doc.get("username") or f"User {uid[-4:]}"
+                people[uid] = {"id": uid, "name": name, "username": doc.get("username") or uid, "avatar": ""}
+
+        bday_users = await db["birthday"].find_one({"_id": "users"}) or {}
+        for uid, entry in (bday_users.get("entries") or {}).items():
+            uid_str = str(uid)
+            if uid_str not in people:
+                name = (entry.get("username") if isinstance(entry, dict) else None) or f"User {uid_str[-4:]}"
+                people[uid_str] = {"id": uid_str, "name": name, "username": name, "avatar": ""}
+
+    return {
+        "channels": channels,
+        "text_channels": [c for c in channels if c["type"] in ("text", "news")],
+        "voice_channels": [c for c in channels if c["type"] in ("voice", "stage_voice")],
+        "categories": [c for c in channels if c["type"] == "category"],
+        "roles": roles,
+        "assignable_roles": [r for r in roles if r.get("can")],
+        "people": people,
+    }
+
+
+def _person_for(people: dict[str, dict[str, str]], uid: str) -> dict[str, str]:
+    uid_str = str(uid)
+    if uid_str in people:
+        return people[uid_str]
+    return {"id": uid_str, "name": f"User {uid_str[-4:]}", "username": uid_str, "avatar": ""}
+
+
+# ==============================================================================
+# LEVELING DATA & MUTATIONS
+# ==============================================================================
+
+async def get_xp_bundle() -> dict[str, Any]:
+    db = get_db()
+    if db is None:
+        return {
+            "config": copy.deepcopy(DEFAULT_XP_CONFIG),
+            "curves": copy.deepcopy(DEFAULT_XP_CURVES),
+            "multipliers": copy.deepcopy(DEFAULT_XP_MULTIPLIERS),
+            "rewards": copy.deepcopy(DEFAULT_XP_REWARDS),
+        }
+
+    col = db["leveling"]
+    cfg = await col.find_one({"_id": "config"}) or copy.deepcopy(DEFAULT_XP_CONFIG)
+    crv = await col.find_one({"_id": "curves"}) or copy.deepcopy(DEFAULT_XP_CURVES)
+    mul = await col.find_one({"_id": "multipliers"}) or copy.deepcopy(DEFAULT_XP_MULTIPLIERS)
+    rew = await col.find_one({"_id": "rewards"}) or copy.deepcopy(DEFAULT_XP_REWARDS)
+
+    # Normalize nested defaults
+    chat = {**DEFAULT_XP_CONFIG["chat"], **(cfg.get("chat") or {})}
+    voice = {**DEFAULT_XP_CONFIG["voice"], **(cfg.get("voice") or {})}
+    chat["excluded_channels"] = [str(x) for x in chat.get("excluded_channels") or []]
+    chat["excluded_roles"] = [str(x) for x in chat.get("excluded_roles") or []]
+    voice["excluded_channels"] = [str(x) for x in voice.get("excluded_channels") or []]
+    voice["excluded_roles"] = [str(x) for x in voice.get("excluded_roles") or []]
+
+    norm_cfg = {
+        "display_mode": cfg.get("display_mode", "chat_voice"),
+        "retention_days": int(cfg.get("retention_days", 365)),
+        "chat": chat,
+        "voice": voice,
+    }
+    norm_curves = {
+        "total": {**DEFAULT_XP_CURVES["total"], **(crv.get("total") or {})},
+        "chat": {**DEFAULT_XP_CURVES["chat"], **(crv.get("chat") or {})},
+        "voice": {**DEFAULT_XP_CURVES["voice"], **(crv.get("voice") or {})},
+    }
+    norm_mul = {
+        "role_stacking": mul.get("role_stacking", "highest"),
+        "event_stacking": mul.get("event_stacking", "highest"),
+        "roles": {str(k): v for k, v in (mul.get("roles") or {}).items()},
+        "events": list(mul.get("events") or []),
+    }
+    norm_rew = {
+        "enabled": bool(rew.get("enabled", True)),
+        "mode": rew.get("mode", "stackable"),
+        "roles": [
+            {
+                "category": str(r.get("category", "total")),
+                "level": int(r.get("level", 1)),
+                "role_id": str(r.get("role_id", "")),
+            }
+            for r in (rew.get("roles") or [])
+        ],
+    }
+    norm_rew["roles"].sort(key=lambda r: (r["category"], r["level"]))
+
+    return {
+        "config": norm_cfg,
+        "curves": norm_curves,
+        "multipliers": norm_mul,
+        "rewards": norm_rew,
+    }
+
+
+async def get_leaderboard_stats(people: dict[str, dict[str, str]], track: str = "total") -> list[dict[str, Any]]:
+    db = get_db()
+    if db is None:
+        return []
+    sort_field = {"total": "total_xp", "chat": "chat_xp", "voice": "voice_xp"}.get(track, "total_xp")
+    lvl_field = {"total": "total_level", "chat": "chat_level", "voice": "voice_level"}.get(track, "total_level")
+    rows = []
+    async for doc in db["leveling"].find({"type": "user"}).sort(sort_field, -1):
+        uid = str(doc.get("user_id") or "")
+        if not uid:
+            continue
+        p = _person_for(people, uid)
+        rows.append({
+            "user_id": uid,
+            "name": p["name"],
+            "username": p["username"],
+            "avatar": p["avatar"],
+            "tone": int(uid[-2:]) % 5 if uid[-2:].isdigit() else 0,
+            "total_xp": int(doc.get("total_xp", 0)),
+            "chat_xp": int(doc.get("chat_xp", 0)),
+            "voice_xp": int(doc.get("voice_xp", 0)),
+            "total_level": int(doc.get("total_level", 0)),
+            "chat_level": int(doc.get("chat_level", 0)),
+            "voice_level": int(doc.get("voice_level", 0)),
+            "total_messages": int(doc.get("total_messages", 0)),
+            "voice_ms": int(doc.get("voice_ms", 0)),
+            "xp": int(doc.get(sort_field, 0)),
+            "level": int(doc.get(lvl_field, 0)),
+        })
+    return rows
+
+
+async def toggle_xp_track(track: str, enabled: bool) -> tuple[bool, str]:
+    db = get_db()
+    if db is None:
+        return False, "MongoDB is not connected."
+    if track not in ("chat", "voice"):
+        return False, "Invalid XP track."
+    await db["leveling"].update_one({"_id": "config"}, {"$set": {f"{track}.enabled": enabled}}, upsert=True)
+    await notify_bot_reload("leveling")
+    state_word = "enabled" if enabled else "paused"
+    await record_activity("toggle", f"{track.title()} XP {state_word}")
+    return True, f"{track.title()} XP {state_word}."
+
+
+async def save_leveling_config(payload: dict[str, Any]) -> tuple[bool, str]:
+    db = get_db()
+    if db is None:
+        return False, "MongoDB is not connected."
+
+    min_xp = max(1, int(payload.get("min_xp", 10)))
+    max_xp = max(min_xp, int(payload.get("max_xp", min_xp)))
+    cooldown_sec = max(0, min(86400, int(payload.get("cooldown_sec", 60))))
+    min_length = max(0, min(4000, int(payload.get("min_length", 0))))
+    xp_per_interval = max(1, int(payload.get("xp_per_interval", 10)))
+    interval_sec = max(0, min(60, int(payload.get("interval_sec", 60))))
+    display_mode = payload.get("display_mode", "chat_voice")
+    if display_mode not in ("chat_voice", "overall"):
+        display_mode = "chat_voice"
+    retention_days = max(28, min(1825, int(payload.get("retention_days", 365))))
+
+    def _to_int_list(vals) -> list[int]:
+        return [int(v) for v in (vals or []) if str(v).isdigit()]
+
+    update_doc = {
+        "display_mode": display_mode,
+        "retention_days": retention_days,
+        "chat": {
+            "enabled": bool(payload.get("chat_enabled")),
+            "min_xp": min_xp,
+            "max_xp": max_xp,
+            "cooldown_sec": cooldown_sec,
+            "min_length": min_length,
+            "duplicate_guard": bool(payload.get("duplicate_guard")),
+            "excluded_channels": _to_int_list(payload.get("chat_excluded_channels")),
+            "excluded_roles": _to_int_list(payload.get("chat_excluded_roles")),
+        },
+        "voice": {
+            "enabled": bool(payload.get("voice_enabled")),
+            "xp_per_interval": xp_per_interval,
+            "interval_sec": interval_sec,
+            "excluded_channels": _to_int_list(payload.get("voice_excluded_channels")),
+            "excluded_roles": _to_int_list(payload.get("voice_excluded_roles")),
+        },
+    }
+    await db["leveling"].update_one({"_id": "config"}, {"$set": update_doc}, upsert=True)
+    await notify_bot_reload("leveling")
+    await record_activity("levels", f"Updated leveling settings ({display_mode})")
+    return True, "Leveling settings saved."
+
+
+async def save_curve(track: str, payload: dict[str, Any]) -> tuple[bool, str]:
+    db = get_db()
+    if db is None:
+        return False, "MongoDB is not connected."
+    ctype = str(payload.get("type", "polynomial"))
+    if ctype not in ("polynomial", "linear", "exponential", "custom"):
+        return False, "Invalid curve type."
+
+    limit_val = int(payload.get("limit") or 0)
+    curve_doc: dict[str, Any] = {
+        "type": ctype,
+        "max_level": limit_val if limit_val > 0 else None,
+        "level_limit": limit_val if limit_val > 0 else None,
+    }
+    if ctype == "polynomial":
+        curve_doc["a"] = float(payload.get("a", 5))
+        curve_doc["b"] = float(payload.get("b", 50))
+        curve_doc["c"] = float(payload.get("c", 100))
+    elif ctype == "linear":
+        curve_doc["base"] = float(payload.get("base", 100))
+        curve_doc["step"] = float(payload.get("step", 50))
+    elif ctype == "exponential":
+        curve_doc["base"] = float(payload.get("base", 100))
+        curve_doc["rate"] = max(1.01, float(payload.get("rate", 1.25)))
+    else:
+        curve_doc["formula"] = str(payload.get("formula", "")).strip()[:180]
+        if not curve_doc["formula"]:
+            return False, "Custom formula cannot be empty."
+
+    tracks = ["total", "chat", "voice"] if track == "all" else [track if track in ("total", "chat", "voice") else "total"]
+    await db["leveling"].update_one(
+        {"_id": "curves"},
+        {"$set": {t: curve_doc for t in tracks}},
+        upsert=True,
+    )
+    ok_recalc, msg_recalc = await call_bot_action("recalculate_curves")
+    await record_activity("curve", f"Updated {track} curve ({ctype})")
+    if ok_recalc:
+        return True, f"Curve saved. {msg_recalc}"
+    return True, "Curve saved to MongoDB. (Bot offline — levels will recalculate when bot syncs.)"
+
+
+async def save_stacking(role_stacking: str, event_stacking: str) -> tuple[bool, str]:
+    db = get_db()
+    if db is None:
+        return False, "MongoDB is not connected."
+    valid = {"highest", "additive", "multiplicative"}
+    if role_stacking not in valid or event_stacking not in valid:
+        return False, "Invalid stacking policy."
+    await db["leveling"].update_one(
+        {"_id": "multipliers"},
+        {"$set": {"role_stacking": role_stacking, "event_stacking": event_stacking}},
+        upsert=True,
+    )
+    await notify_bot_reload("leveling")
+    await record_activity("stack", f"Roles={role_stacking}, Events={event_stacking}")
+    return True, "Stacking policies saved."
+
+
+async def save_role_multiplier(role_id: str, chat_mult: float, voice_mult: float, remove: bool = False) -> tuple[bool, str]:
+    db = get_db()
+    if db is None:
+        return False, "MongoDB is not connected."
+    if not str(role_id).isdigit():
+        return False, "Valid role is required."
+    if remove:
+        await db["leveling"].update_one({"_id": "multipliers"}, {"$unset": {f"roles.{role_id}": ""}})
+        msg = "Role multiplier removed."
+    else:
+        await db["leveling"].update_one(
+            {"_id": "multipliers"},
+            {"$set": {f"roles.{role_id}": {"chat": max(0.0, min(100.0, chat_mult)), "voice": max(0.0, min(100.0, voice_mult))}}},
+            upsert=True,
+        )
+        msg = "Role multiplier saved."
+    await notify_bot_reload("leveling")
+    await record_activity("boost", msg)
+    return True, msg
+
+
+async def save_event_multiplier(payload: dict[str, Any], remove: bool = False) -> tuple[bool, str]:
+    db = get_db()
+    if db is None:
+        return False, "MongoDB is not connected."
+    name = str(payload.get("name", "")).strip()[:100]
+    if not name:
+        return False, "Event name is required."
+    doc = await db["leveling"].find_one({"_id": "multipliers"}) or copy.deepcopy(DEFAULT_XP_MULTIPLIERS)
+    events = [e for e in (doc.get("events") or []) if str(e.get("name", "")).lower() != name.lower()]
+    if remove:
+        msg = f"Removed event '{name}'."
+    else:
+        track = str(payload.get("track", "both"))
+        categories = ["chat", "voice"] if track == "both" else [track]
+        events.append({
+            "name": name,
+            "multiplier": max(0.1, min(100.0, float(payload.get("multiplier", 2.0)))),
+            "categories": categories,
+            "start": str(payload.get("start", "")).replace("T", " "),
+            "end": str(payload.get("end", "")).replace("T", " "),
+            "recurrence": str(payload.get("recurrence", "none")),
+        })
+        msg = f"Saved event '{name}'."
+    await db["leveling"].update_one({"_id": "multipliers"}, {"$set": {"events": events}}, upsert=True)
+    await notify_bot_reload("leveling")
+    await record_activity("event", msg)
+    return True, msg
+
+
+async def save_rewards_settings(enabled: bool, mode: str) -> tuple[bool, str]:
+    db = get_db()
+    if db is None:
+        return False, "MongoDB is not connected."
+    if mode not in ("stackable", "progressive"):
+        mode = "stackable"
+    await db["leveling"].update_one({"_id": "rewards"}, {"$set": {"enabled": enabled, "mode": mode}}, upsert=True)
+    await notify_bot_reload("leveling")
+    await record_activity("rewards", f"enabled={enabled}, mode={mode}")
+    return True, "Reward settings saved."
+
+
+async def save_milestone(track: str, level: int, role_id: str = "", remove: bool = False) -> tuple[bool, str]:
+    db = get_db()
+    if db is None:
+        return False, "MongoDB is not connected."
+    doc = await db["leveling"].find_one({"_id": "rewards"}) or copy.deepcopy(DEFAULT_XP_REWARDS)
+    roles_list = list(doc.get("roles") or [])
+    if remove:
+        roles_list = [r for r in roles_list if not (str(r.get("category")) == track and int(r.get("level", 0)) == level)]
+        msg = f"Removed {track} Lv {level} reward."
+    else:
+        if not str(role_id).isdigit():
+            return False, "Select a valid assignable role."
+        rid_int = int(role_id)
+        roles_list = [
+            r for r in roles_list
+            if not (
+                str(r.get("category")) == track
+                and (int(r.get("level", 0)) == level or int(r.get("role_id", 0)) == rid_int)
+            )
+        ]
+        roles_list.append({"category": track, "level": max(1, level), "role_id": rid_int})
+        msg = f"Saved {track} Lv {level} reward."
+    await db["leveling"].update_one({"_id": "rewards"}, {"$set": {"roles": roles_list}}, upsert=True)
+    await notify_bot_reload("leveling")
+    await record_activity("milestone", msg)
+    return True, msg
+
+
+# ==============================================================================
+# AUTO ROLES DATA & MUTATIONS
+# ==============================================================================
+
+async def get_role_menu(kind: str) -> dict[str, Any]:
+    col_name = "anniv_roles" if kind == "anniv_roles" else "basic_roles"
+    default_color = "#A53435" if col_name == "anniv_roles" else "#BD0028"
+    db = get_db()
+    if db is None:
+        return {"kind": col_name, "channel_id": "", "message_id": None, "message": "", "color": default_color, "items": [], "state": "unconfigured"}
+
+    cfg = await db[col_name].find_one({"_id": "config"}) or {}
+    roles_doc = await db[col_name].find_one({"_id": "roles"}) or {}
+    items = list(roles_doc.get("list") or [])
+    state = derive_role_menu_state(cfg, items).value
+    return {
+        "kind": col_name,
+        "channel_id": str(cfg.get("channel_id") or ""),
+        "message_id": str(cfg.get("message_id") or "") if cfg.get("message_id") else None,
+        "message": cfg.get("message") or "",
+        "color": cfg.get("color") or default_color,
+        "items": [
+            {
+                "role_id": str(i.get("role_id", "")),
+                "label": i.get("label") or i.get("name") or str(i.get("role_id", "")),
+                "description": i.get("description") or "",
+                "emoji": i.get("emoji") or "",
+            }
+            for i in items
+        ],
+        "state": state,
+    }
+
+
+async def save_role_menu_config(kind: str, channel_id: str, message: str, color: str) -> tuple[bool, str]:
+    db = get_db()
+    if db is None:
+        return False, "MongoDB is not connected."
+    col_name = "anniv_roles" if kind == "anniv_roles" else "basic_roles"
+    ch_int = int(channel_id) if str(channel_id).isdigit() else None
+    await db[col_name].update_one(
+        {"_id": "config"},
+        {"$set": {"channel_id": ch_int, "message": message.strip()[:4000], "color": color or "#BD0028"}},
+        upsert=True,
+    )
+    await record_activity("menu", f"Saved {col_name} settings")
+    return True, "Menu settings saved."
+
+
+async def save_role_menu_item(
+    kind: str,
+    role_id: str,
+    label: str = "",
+    description: str = "",
+    emoji: str = "",
+    remove: bool = False,
+) -> tuple[bool, str]:
+    db = get_db()
+    if db is None:
+        return False, "MongoDB is not connected."
+    col_name = "anniv_roles" if kind == "anniv_roles" else "basic_roles"
+    if not str(role_id).isdigit():
+        return False, "Valid role is required."
+    rid_int = int(role_id)
+    doc = await db[col_name].find_one({"_id": "roles"}) or {"list": []}
+    items = list(doc.get("list") or [])
+
+    if remove:
+        items = [i for i in items if int(i.get("role_id", 0)) != rid_int]
+        msg = "Role removed from menu."
+    else:
+        updated = False
+        new_item = {
+            "role_id": rid_int,
+            "label": label or str(rid_int),
+            "description": description.strip()[:100],
+            "emoji": emoji.strip()[:64] or None,
+        }
+        for idx, item in enumerate(items):
+            if int(item.get("role_id", 0)) == rid_int:
+                items[idx] = new_item
+                updated = True
+                break
+        if not updated:
+            if len(items) >= 25:
+                return False, "Menu already has the maximum of 25 roles."
+            items.append(new_item)
+        msg = "Menu role saved."
+
+    await db[col_name].update_one({"_id": "roles"}, {"$set": {"list": items}}, upsert=True)
+    await record_activity("menuRole", f"{col_name}: {msg}")
+    return True, msg
+
+
+async def clear_role_menu_items(kind: str) -> tuple[bool, str]:
+    db = get_db()
+    if db is None:
+        return False, "MongoDB is not connected."
+    col_name = "anniv_roles" if kind == "anniv_roles" else "basic_roles"
+    await db[col_name].update_one({"_id": "roles"}, {"$set": {"list": []}}, upsert=True)
+    await record_activity("menuClear", f"Cleared all roles from {col_name}")
+    return True, "Cleared all roles from this menu."
+
+
+# ==============================================================================
+# BIRTHDAYS DATA & MUTATIONS
+# ==============================================================================
+
+async def get_birthdays_bundle(people: dict[str, dict[str, str]], guild_id: str = "") -> dict[str, Any]:
+    db = get_db()
+    if db is None:
+        return {"channels": [], "role": "", "hour": 0, "calendar": [], "wishes": [], "zones": DEFAULT_TIMEZONES}
+
+    col = db["birthday"]
+    ch_doc = await col.find_one({"_id": "channel"}) or {}
+    role_doc = await col.find_one({"_id": "role"}) or {}
+    timer_doc = await col.find_one({"_id": "timer"}) or {}
+    users_doc = await col.find_one({"_id": "users"}) or {}
+
+    channels = [str(c) for c in (ch_doc.get("channel_ids") or []) if str(c).isdigit()]
+    if not channels and ch_doc.get("channel_id"):
+        channels = [str(ch_doc["channel_id"])]
+
+    wishes_doc = None
+    if guild_id and str(guild_id).isdigit():
+        wishes_doc = await col.find_one({"_id": f"messages_{guild_id}"})
+    if not wishes_doc:
+        wishes_doc = await col.find_one({"_id": "messages"}) or {}
+    wishes = list(wishes_doc.get("list") or [])
+
+    cal = []
+    for uid, entry in (users_doc.get("entries") or {}).items():
+        if not isinstance(entry, dict):
+            continue
+        day = int(entry.get("day") or 0)
+        month = int(entry.get("month") or 0)
+        if not (1 <= day <= 31 and 1 <= month <= 12):
+            continue
+        p = _person_for(people, uid)
+        days_left = _days_until_birthday(day, month)
+        month_short = datetime(2000, month, 1).strftime("%b")
+        cal.append({
+            "id": str(uid),
+            "name": p["name"],
+            "avatar": p["avatar"],
+            "tone": int(str(uid)[-2:]) % 5 if str(uid)[-2:].isdigit() else 0,
+            "day": day,
+            "month": month,
+            "month_short": month_short,
+            "days": days_left,
+            "privacy": bool(entry.get("privacy", False)),
+        })
+    cal.sort(key=lambda x: (x["days"], x["name"].lower()))
+
+    return {
+        "channels": channels,
+        "role": str(role_doc.get("role_id") or ""),
+        "hour": int(timer_doc.get("hour", 0)) % 24,
+        "calendar": cal,
+        "wishes": wishes,
+        "zones": DEFAULT_TIMEZONES,
+    }
+
+
+async def save_birthday_settings(channels: list[str], role_id: str, hour: int) -> tuple[bool, str]:
+    db = get_db()
+    if db is None:
+        return False, "MongoDB is not connected."
+    clean_channels = [int(c) for c in channels if str(c).isdigit()]
+    primary = clean_channels[0] if clean_channels else None
+    role_int = int(role_id) if str(role_id).isdigit() else None
+    col = db["birthday"]
+    await col.update_one({"_id": "channel"}, {"$set": {"channel_id": primary, "channel_ids": clean_channels}}, upsert=True)
+    await col.update_one({"_id": "role"}, {"$set": {"role_id": role_int}}, upsert=True)
+    await col.update_one({"_id": "timer"}, {"$set": {"hour": int(hour) % 24, "minute": 0, "timezone": "IST"}}, upsert=True)
+    await record_activity("birthdays", f"Saved birthday config (hour={int(hour) % 24:02d}:00)")
+    return True, "Birthday settings saved."
+
+
+async def save_birthday_wish(guild_id: str, message: str = "", index: int | None = None, remove: bool = False) -> tuple[bool, str]:
+    db = get_db()
+    if db is None:
+        return False, "MongoDB is not connected."
+    col = db["birthday"]
+    doc_id = f"messages_{guild_id}" if guild_id and str(guild_id).isdigit() else "messages"
+    doc = await col.find_one({"_id": doc_id})
+    if doc is None and doc_id != "messages":
+        legacy = await col.find_one({"_id": "messages"})
+        wishes = list((legacy or {}).get("list") or [])
+    else:
+        wishes = list((doc or {}).get("list") or [])
+
+    if remove:
+        if index is None or not (1 <= index <= len(wishes)):
+            return False, "Wish not found."
+        wishes.pop(index - 1)
+        msg = "Birthday wish removed."
+    else:
+        text = message.strip()[:220]
+        if not text:
+            return False, "Wish cannot be empty."
+        if index is not None and 1 <= index <= len(wishes):
+            wishes[index - 1] = text
+            msg = "Birthday wish updated."
+        else:
+            wishes.append(text)
+            msg = "Birthday wish added."
+
+    await col.update_one({"_id": doc_id}, {"$set": {"list": wishes}}, upsert=True)
+    await record_activity("wish", msg)
+    return True, msg
+
+
+# ==============================================================================
+# MEMBERS & RANK CARDS
+# ==============================================================================
+
+async def get_member_detail(user_id: str) -> dict[str, Any]:
+    db = get_db()
+    xp = {"total_xp": 0, "chat_xp": 0, "voice_xp": 0, "total_level": 0, "chat_level": 0, "voice_level": 0}
+    prefs = copy.deepcopy(DEFAULT_CARD_PREFS)
+    bday = {"day": "", "month": "", "year": "", "timezone": "Asia/Kolkata", "privacy": False}
+
+    if db is not None and str(user_id).isdigit():
+        uid_int = int(user_id)
+        doc = await db["leveling"].find_one({"_id": f"user_{uid_int}"}) or {}
+        for k in xp:
+            xp[k] = int(doc.get(k, 0))
+        saved_prefs = doc.get("card_prefs") or {}
+        for k in prefs:
+            if k in saved_prefs:
+                prefs[k] = saved_prefs[k]
+
+        users_doc = await db["birthday"].find_one({"_id": "users"}) or {}
+        entry = (users_doc.get("entries") or {}).get(str(uid_int))
+        if isinstance(entry, dict):
+            bday = {
+                "day": entry.get("day") or "",
+                "month": entry.get("month") or "",
+                "year": entry.get("year") or "",
+                "timezone": entry.get("timezone") or "Asia/Kolkata",
+                "privacy": bool(entry.get("privacy", False)),
+            }
+
+    return {"xp": xp, "prefs": prefs, "birthday": bday}
+
+
+async def save_member_birthday(
+    user_id: str,
+    day: int | None = None,
+    month: int | None = None,
+    year: int | None = None,
+    tz_name: str = "Asia/Kolkata",
+    privacy: bool = False,
+    remove: bool = False,
+) -> tuple[bool, str]:
+    db = get_db()
+    if db is None:
+        return False, "MongoDB is not connected."
+    if not str(user_id).isdigit():
+        return False, "Invalid member ID."
+    if remove:
+        await db["birthday"].update_one({"_id": "users"}, {"$unset": {f"entries.{user_id}": ""}})
+        await record_activity("birthday", f"Removed birthday for {user_id}")
+        return True, "Member birthday removed."
+
+    if not day or not month or not (1 <= day <= 31 and 1 <= month <= 12):
+        return False, "Valid day and month are required."
+    entry: dict[str, Any] = {
+        "day": int(day),
+        "month": int(month),
+        "timezone": tz_name or "Asia/Kolkata",
+        "privacy": bool(privacy),
+    }
+    if year and 1900 <= int(year) <= 9999:
+        entry["year"] = int(year)
+    await db["birthday"].update_one({"_id": "users"}, {"$set": {f"entries.{user_id}": entry}}, upsert=True)
+    await record_activity("birthday", f"Updated birthday for {user_id}")
+    return True, "Member birthday saved."
+
+
+def _normalize_hex(val: str | None) -> str | None:
+    if not val or not val.strip():
+        return None
+    m = HEX_RE.match(val.strip())
+    if not m:
+        return None
+    digits = m.group(1).lower()
+    if len(digits) == 6:
+        digits += "ff"
+    return f"#{digits}"
+
+
+async def save_member_card_prefs(user_id: str, payload: dict[str, Any], reset: bool = False) -> tuple[bool, str]:
+    db = get_db()
+    if db is None:
+        return False, "MongoDB is not connected."
+    if not str(user_id).isdigit():
+        return False, "Invalid member ID."
+    uid_int = int(user_id)
+    doc_id = f"user_{uid_int}"
+
+    if reset:
+        existing = await db["leveling"].find_one({"_id": doc_id}) or {}
+        bg_file = (existing.get("card_prefs") or {}).get("bg_file")
+        if bg_file:
+            p = BG_STORAGE_DIR / bg_file
+            if p.exists():
+                p.unlink(missing_ok=True)
+        await db["leveling"].update_one({"_id": doc_id}, {"$set": {"card_prefs": copy.deepcopy(DEFAULT_CARD_PREFS)}}, upsert=True)
+        await record_activity("card", f"Reset rank card for {user_id}")
+        return True, "Rank card preferences reset to defaults."
+
+    existing = await db["leveling"].find_one({"_id": doc_id}) or {}
+    prefs = {**DEFAULT_CARD_PREFS, **(existing.get("card_prefs") or {})}
+    theme = str(payload.get("theme", "auto"))
+    if theme not in ("auto", "deep_purple", "midnight", "sakura", "paper", "custom"):
+        theme = "auto"
+    blend = str(payload.get("bg_blend_mode", "fade"))
+    if blend not in ("fade", "overlay"):
+        blend = "fade"
+
+    prefs["theme"] = theme
+    prefs["bg_blend_mode"] = blend
+    prefs["show_birthday"] = bool(payload.get("show_birthday"))
+    prefs["show_avatar_decoration"] = bool(payload.get("show_avatar_decoration"))
+    if theme == "custom":
+        for key in ("accent_color", "bg_color", "panel_icon_color", "panel_text_color", "panel_bar_color"):
+            prefs[key] = _normalize_hex(payload.get(key))
+
+    await db["leveling"].update_one({"_id": doc_id}, {"$set": {"card_prefs": prefs}}, upsert=True)
+    await record_activity("card", f"Updated rank card for {user_id}")
+    return True, "Rank card preferences saved."
+
+
+async def upload_member_card_bg(user_id: str, raw_bytes: bytes, content_type: str) -> tuple[bool, str]:
+    db = get_db()
+    if db is None:
+        return False, "MongoDB is not connected."
+    if not str(user_id).isdigit():
+        return False, "Invalid member ID."
+    if len(raw_bytes) > 5 * 1024 * 1024:
+        return False, "Image exceeds the 5 MB limit."
+    if content_type not in ("image/png", "image/jpeg", "image/webp"):
+        return False, "Only PNG, JPG, or WebP images are supported."
+
+    BG_STORAGE_DIR.mkdir(parents=True, exist_ok=True)
+    ext = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"}[content_type]
+    filename = f"{user_id}.{ext}"
+    (BG_STORAGE_DIR / filename).write_bytes(raw_bytes)
+    digest = hashlib.sha256(raw_bytes).hexdigest()[:16]
+
+    await db["leveling"].update_one(
+        {"_id": f"user_{int(user_id)}"},
+        {"$set": {
+            "card_prefs.bg_file": filename,
+            "card_prefs.bg_size": len(raw_bytes),
+            "card_prefs.bg_hash": digest,
+        }},
+        upsert=True,
+    )
+    await record_activity("upload", f"Uploaded rank card background for {user_id}")
+    return True, f"Background uploaded ({round(len(raw_bytes) / 1024)} KB)."
+
+
+async def clear_member_card_bg(user_id: str) -> tuple[bool, str]:
+    db = get_db()
+    if db is None:
+        return False, "MongoDB is not connected."
+    if not str(user_id).isdigit():
+        return False, "Invalid member ID."
+    doc_id = f"user_{int(user_id)}"
+    existing = await db["leveling"].find_one({"_id": doc_id}) or {}
+    bg_file = (existing.get("card_prefs") or {}).get("bg_file")
+    if bg_file:
+        (BG_STORAGE_DIR / bg_file).unlink(missing_ok=True)
+    await db["leveling"].update_one(
+        {"_id": doc_id},
+        {"$set": {"card_prefs.bg_file": None, "card_prefs.bg_size": None, "card_prefs.bg_hash": None}},
+        upsert=True,
+    )
+    await record_activity("clearBackground", f"Removed rank card background for {user_id}")
+    return True, "Custom background removed."
+
+
+# ==============================================================================
+# HONEYPOT, PERSONA, BOT CONFIG
+# ==============================================================================
+
+async def get_honeypot_bundle(channels: list[dict[str, Any]]) -> dict[str, Any]:
+    db = get_db()
+    env_override = bool(os.getenv("HONEYPOT_CHANNEL_NAMES", "").strip())
+    if db is None:
+        return {"entries": [], "channel": "", "pool": [], "override": env_override, "logs": []}
+
+    col = db["honeypot"]
+    cfg = await col.find_one({"_id": "config"}) or {}
+    ch_doc = await col.find_one({"_id": "channels"}) or {}
+    ch_map = {c["id"]: c for c in channels}
+
+    entries = []
+    for cid, meta in (ch_doc.get("entries") or {}).items():
+        live_ch = ch_map.get(str(cid))
+        entries.append({
+            "id": str(cid),
+            "name": live_ch["name"] if live_ch else (meta.get("name") if isinstance(meta, dict) else f"channel-{cid}"),
+            "category": live_ch["category"] if live_ch else (meta.get("category_name") if isinstance(meta, dict) else ""),
+        })
+
+    logs = []
+    async for log in db["honeypot_logs"].find({}).sort("timestamp", -1).limit(20):
+        ts = float(log.get("timestamp", 0))
+        logs.append({
+            "action": log.get("action") or log.get("event") or "event",
+            "detail": log.get("summary") or log.get("reason") or log.get("username") or "",
+            "time": datetime.fromtimestamp(ts, tz=IST).strftime("%d %b, %I:%M %p") if ts else "",
+        })
+
+    return {
+        "entries": entries,
+        "channel": str(cfg.get("log_channel_id") or ""),
+        "pool": list(cfg.get("name_pool") or []),
+        "override": env_override,
+        "logs": logs,
+    }
+
+
+async def save_honeypot_config(log_channel_id: str, pool_text: str) -> tuple[bool, str]:
+    db = get_db()
+    if db is None:
+        return False, "MongoDB is not connected."
+    log_int = int(log_channel_id) if str(log_channel_id).isdigit() else None
+    pool = [line.strip() for line in pool_text.splitlines() if line.strip()]
+    update: dict[str, Any] = {"log_channel_id": log_int}
+    if pool:
+        update["name_pool"] = pool
+    await db["honeypot"].update_one({"_id": "config"}, {"$set": update}, upsert=True)
+    await notify_bot_reload("honeypot")
+    await record_activity("honey", "Saved honeypot logging & channel pool")
+    return True, "Honeypot settings saved."
+
+
+async def get_persona_bundle() -> dict[str, Any]:
+    db = get_db()
+    result: dict[str, Any] = {"minutes": 60, "online": [], "idle": [], "dnd": [], "streaming": []}
+    if db is None:
+        return result
+    col = db["persona"]
+    cfg = await col.find_one({"_id": "config"})
+    if cfg and cfg.get("minutes"):
+        result["minutes"] = int(cfg["minutes"])
+    for key in ("online", "idle", "dnd", "streaming"):
+        doc = await col.find_one({"_id": key}) or {}
+        result[key] = [str(x) for x in (doc.get("list") or []) if str(x).strip()]
+    return result
+
+
+async def save_persona_config(minutes: int, pools: dict[str, str]) -> tuple[bool, str]:
+    db = get_db()
+    if db is None:
+        return False, "MongoDB is not connected."
+    col = db["persona"]
+    await col.update_one({"_id": "config"}, {"$set": {"minutes": max(1, min(1440, int(minutes)))}}, upsert=True)
+    for key in ("online", "idle", "dnd", "streaming"):
+        lines = [line.strip()[:128] for line in pools.get(key, "").splitlines() if line.strip()]
+        await col.update_one({"_id": key}, {"$set": {"list": lines}}, upsert=True)
+    await record_activity("persona", "Updated presence pools")
+    return True, "Bot presence settings saved."
+
+
+async def get_allowed_channels_config(guild_id: str) -> list[str]:
+    db = get_db()
+    if db is None or not guild_id:
+        return []
+    doc = await db["bot_config"].find_one({"_id": "settings"}) or {}
+    raw_map = doc.get("allowed_command_channels") or {}
+    return [str(cid) for cid in (raw_map.get(str(guild_id)) or [])]
+
+
+async def save_allowed_channels_config(guild_id: str, channel_ids: list[str]) -> tuple[bool, str]:
+    db = get_db()
+    if db is None:
+        return False, "MongoDB is not connected."
+    if not guild_id:
+        return False, "Guild ID is not configured."
+    clean = [int(c) for c in channel_ids if str(c).isdigit()]
+    await db["bot_config"].update_one(
+        {"_id": "settings"},
+        {"$set": {f"allowed_command_channels.{guild_id}": clean}},
+        upsert=True,
+    )
+    await notify_bot_reload("bot_config")
+    await record_activity("botConfig", f"Updated allowed command channels ({len(clean)} selected)")
+    return True, "Allowed command channels saved."

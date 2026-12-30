@@ -1,0 +1,46 @@
+<div class="two" x-data="{ msgText: '' }">
+  <section class="panel">
+    <div class="heading">
+      <h2>
+        <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#send"/></svg>
+        Message as KAC Chan
+      </h2>
+    </div>
+    <form hx-post="/actions/say/send" hx-target="#page-content"
+          hx-confirm="Send this message to the selected Discord channel?">
+      <label class="field">Destination
+        <select name="channel" required>
+          {% for ch in dir.text_channels %}
+          <option value="{{ ch.id }}"># {{ ch.name }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label class="field">Message
+        <textarea name="message" rows="8" maxlength="2000" required x-model="msgText"
+                  placeholder="Write your announcement or message…"></textarea>
+      </label>
+      <p class="hint">Up to 2,000 characters. Mentions will not send notifications.</p>
+      <div class="actions">
+        <button type="submit" class="primary">
+          <svg class="icon" width="16" height="16"><use href="/static/img/icons.svg#check"/></svg>
+          Send message
+        </button>
+      </div>
+    </form>
+  </section>
+
+  <section class="panel">
+    <div class="heading">
+      <h2>
+        <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#eye"/></svg>
+        Message preview
+      </h2>
+    </div>
+    <div class="row">
+      <img class="face" src="/static/img/kac_avatar.webp" alt="">
+      <div class="grow"><strong>KAC Chan</strong></div>
+      <span class="badge mint">Bot</span>
+    </div>
+    <p id="messagePreview" x-text="msgText || 'Your message will appear here.'"></p>
+  </section>
+</div>

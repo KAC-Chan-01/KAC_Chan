@@ -1,0 +1,99 @@
+{% include "partials/leveling_tabs.html" %}
+
+<div class="two">
+  <section class="panel" x-data="{ curveType: '{{ curve.type or 'polynomial' }}' }">
+    <div class="heading">
+      <h2>
+        <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#chart-spline"/></svg>
+        XP per level
+      </h2>
+    </div>
+
+    <div class="tabs">
+      {% for t_key, t_label in [('total', 'Overall'), ('chat', 'Chat'), ('voice', 'Voice'), ('all', 'All tracks')] %}
+      <a href="/curves?track={{ t_key }}" hx-get="/curves?track={{ t_key }}" hx-target="#page-content" hx-push-url="true"
+         class="{{ 'selected' if track == t_key else '' }}">{{ t_label }}</a>
+      {% endfor %}
+    </div>
+
+    <form hx-post="/actions/curves/save" hx-target="#page-content"
+          hx-confirm="Recalculate stored levels for {{ 'all tracks' if track == 'all' else track }} across the server? XP balances are preserved.">
+      <input type="hidden" name="track" value="{{ track }}">
+
+      <label class="field">Curve type
+        <select name="type" x-model="curveType" required>
+          <option value="polynomial">Polynomial</option>
+          <option value="linear">Linear</option>
+          <option value="exponential">Exponential</option>
+          <option value="custom">Custom</option>
+        </select>
+      </label>
+
+      <div x-show="curveType === 'polynomial'">
+        <div class="pair">
+          <label class="field">Quadratic (a)
+            <input name="a" type="number" step="any" min="0" value="{{ curve.a if curve.a is defined else 5 }}">
+          </label>
+          <label class="field">Linear (b)
+            <input name="b" type="number" step="any" min="0" value="{{ curve.b if curve.b is defined else 50 }}">
+          </label>
+        </div>
+        <label class="field">Starting XP (c)
+          <input name="c" type="number" step="any" min="1" value="{{ curve.c if curve.c is defined else 100 }}">
+        </label>
+      </div>
+
+      <div x-show="curveType === 'linear' || curveType === 'exponential'" x-cloak>
+        <label class="field">Base XP
+          <input name="base" type="number" step="any" min="1" value="{{ curve.base if curve.base is defined else 100 }}">
+        </label>
+      </div>
+
+      <div x-show="curveType === 'linear'" x-cloak>
+        <label class="field">Step
+          <input name="step" type="number" step="any" min="0" value="{{ curve.step if curve.step is defined else 50 }}">
+        </label>
+      </div>
+
+      <div x-show="curveType === 'exponential'" x-cloak>
+        <label class="field">Rate
+          <input name="rate" type="number" step="any" min="1.01" max="5" value="{{ curve.rate if curve.rate is defined else 1.25 }}">
+        </label>
+      </div>
+
+      <div x-show="curveType === 'custom'" x-cloak>
+        <label class="field">Formula
+          <input name="formula" type="text" maxlength="180" value="{{ curve.formula or '5 * level^2 + 50 * level + 100' }}">
+        </label>
+      </div>
+
+      <label class="field">Level cap (0 for automatic)
+        <input name="limit" type="number" min="0" max="100000" value="{{ curve.max_level or curve.level_limit or 0 }}" required>
+      </label>
+
+      <div class="actions">
+        <button type="submit" class="primary">
+          <svg class="icon" width="16" height="16"><use href="/static/img/icons.svg#check"/></svg>
+          Save and recalculate
+        </button>
+      </div>
+    </form>
+  </section>
+
+  <section class="panel">
+    <div class="heading">
+      <h2>
+        <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#book-open"/></svg>
+        Curve guide
+      </h2>
+    </div>
+    <div class="row"><div class="grow"><strong>Polynomial</strong><small>a × level² + b × level + c</small></div></div>
+    <div class="row"><div class="grow"><strong>Linear</strong><small>Base + step × level</small></div></div>
+    <div class="row"><div class="grow"><strong>Exponential</strong><small>Base × rate raised to the current level</small></div></div>
+    <div class="row"><div class="grow"><strong>Custom</strong><small>Use level, numbers, arithmetic, sqrt, log, min and max. Return a positive number.</small></div></div>
+    <p class="hint">Automatic growth is limited to 100,000 levels. Review reward roles after changing curves.</p>
+    <a class="link" href="/rewards" hx-get="/rewards" hx-target="#page-content" hx-push-url="true">
+      Review rewards <svg class="icon" width="15" height="15"><use href="/static/img/icons.svg#arrow-right"/></svg>
+    </a>
+  </section>
+</div>

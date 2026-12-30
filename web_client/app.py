@@ -1,0 +1,721 @@
+"""FastAPI + HTMX + Alpine.js + Tailwind CSS + SSE Web Dashboard for KAC Chan.
+
+Serves directly on 127.0.0.1:8080 behind Cloudflare Tunnel (cloudflared).
+In-app MFA is intentionally omitted for now; Cloudflare Zero Trust handles Layer 1 access.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import math
+import os
+from contextlib import asynccontextmanager
+from pathlib import Path
+from typing import Any
+
+from dotenv import load_dotenv
+from fastapi import FastAPI, File, Form, Request, UploadFile
+from fastapi.responses import HTMLResponse, Response, StreamingResponse
+from fastapi.staticfiles import StaticFiles
+from fastapi.templating import Jinja2Templates
+
+from shared_functions.bridge import call_bot_action, fetch_card_preview
+from shared_functions.database import close_db, connect_db
+from web_client import data
+
+BASE_DIR = Path(__file__).resolve().parent.parent
+WEB_DIR = Path(__file__).resolve().parent
+env_file = BASE_DIR / ".env" if (BASE_DIR / ".env").exists() else BASE_DIR / "token.env"
+load_dotenv(env_file)
+
+MONGO_URI = os.getenv("MONGO_URI", "").strip()
+MONGO_DB = os.getenv("MONGO_DB", "kac_chan").strip() or "kac_chan"
+DEFAULT_OPERATOR = os.getenv("WEB_OPERATOR", "Admin").strip() or "Admin"
+
+PAGE_META = {
+    "dashboard": ("Dashboard", "layout-dashboard"),
+    "levels": ("Leveling", "chart-no-axes-combined"),
+    "curves": ("Level curves", "chart-spline"),
+    "boosts": ("Multipliers", "zap"),
+    "rewards": ("Role rewards", "gift"),
+    "leaderboard": ("Leaderboard", "trophy"),
+    "roles": ("Auto roles", "tags"),
+    "birthdays": ("Birthdays", "cake"),
+    "members": ("Members", "users"),
+    "cards": ("Rank cards", "id-card"),
+    "honey": ("Honeypot", "shield-check"),
+    "persona": ("Bot presence", "radio"),
+    "say": ("Send message", "send"),
+    "commands": ("Slash commands", "command"),
+    "status": ("System status", "activity"),
+    "history": ("Activity log", "history"),
+    "changelog": ("Changelog", "file-text"),
+}
+
+NAV_GROUPS = [
+    ("Leveling", "chart-no-axes-combined", ["levels", "curves", "boosts", "rewards", "leaderboard"]),
+    ("Community", "users", ["members", "roles", "birthdays", "cards", "honey"]),
+    ("System", "settings", ["persona", "commands", "say", "status", "history"]),
+]
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    await connect_db(MONGO_URI, MONGO_DB)
+    yield
+    await close_db()
+
+
+app = FastAPI(title="KAC Chan Dashboard", lifespan=lifespan)
+app.mount("/static", StaticFiles(directory=str(WEB_DIR / "static")), name="static")
+templates = Jinja2Templates(directory=str(WEB_DIR / "templates"))
+
+
+def _fmt_num(val: Any) -> str:
+    try:
+        return f"{int(val):,}"
+    except Exception:
+        return "0"
+
+
+def _fmt_state(val: str) -> str:
+    return str(val or "").replace("_", " ").capitalize()
+
+
+templates.env.filters["num"] = _fmt_num
+templates.env.filters["state_label"] = _fmt_state
+
+
+def _operator_from_request(request: Request) -> str:
+    cf_email = request.headers.get("Cf-Access-Authenticated-User-Email", "").strip()
+    if cf_email and "@" in cf_email:
+        return cf_email.split("@", 1)[0]
+    return DEFAULT_OPERATOR
+
+
+def _is_htmx(request: Request) -> bool:
+    return request.headers.get("HX-Request", "").lower() == "true"
+
+
+def _toast_headers(message: str, error: bool = False) -> dict[str, str]:
+    payload = {"showToast": {"message": message, "error": error}}
+    return {"HX-Trigger": json.dumps(payload)}
+
+
+async def _render_page(
+    request: Request,
+    page: str,
+    partial_template: str,
+    ctx: dict[str, Any],
+    toast: tuple[str, bool] | None = None,
+) -> HTMLResponse:
+    shell = await data.get_shell_context(operator=_operator_from_request(request))
+    title, icon = PAGE_META.get(page, ("Dashboard", "layout-dashboard"))
+    full_ctx = {
+        "request": request,
+        "page": page,
+        "page_title": title,
+        "page_icon": icon,
+        "page_meta": PAGE_META,
+        "nav_groups": NAV_GROUPS,
+        "shell": shell,
+        "partial_template": partial_template,
+        **ctx,
+    }
+    headers = _toast_headers(toast[0], toast[1]) if toast else {}
+    if _is_htmx(request):
+        return templates.TemplateResponse(request, "partials/htmx_wrapper.html", full_ctx, headers=headers)
+    return templates.TemplateResponse(request, "base.html", full_ctx, headers=headers)
+
+
+# ==============================================================================
+# SERVER-SENT EVENTS (LIVE STATUS STREAM)
+# ==============================================================================
+
+@app.get("/events")
+async def sse_events(request: Request):
+    async def event_stream():
+        while True:
+            if await request.is_disconnected():
+                break
+            shell = await data.get_shell_context(operator=_operator_from_request(request))
+            payload = {
+                "connected": shell["connected"],
+                "latency": shell["latency"],
+                "uptime_sec": shell["uptime_sec"],
+                "voice_active": shell["voice"].get("active_sessions", 0),
+                "voice_pending": shell["voice"].get("pending_flushes", 0),
+                "status": shell["status"],
+            }
+            yield f"event: status\ndata: {json.dumps(payload)}\n\n"
+            await asyncio.sleep(5)
+
+    return StreamingResponse(
+        event_stream(),
+        media_type="text/event-stream",
+        headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
+    )
+
+
+# ==============================================================================
+# 1. DASHBOARD
+# ==============================================================================
+
+async def _dashboard_context() -> dict[str, Any]:
+    directory = await data.get_guild_directory()
+    xp = await data.get_xp_bundle()
+    stats = await data.get_leaderboard_stats(directory["people"], "total")
+    bdays = await data.get_birthdays_bundle(directory["people"], os.getenv("GUILD_ID", ""))
+    history = await data.get_recent_activity(40)
+
+    total_messages = sum(r["total_messages"] for r in stats)
+    total_voice_hours = sum(r["voice_ms"] for r in stats) // 3_600_000
+    total_xp = sum(r["total_xp"] for r in stats)
+
+    return {
+        "xp": xp,
+        "stats_count": len(stats),
+        "top_leaderboard": stats[:5],
+        "total_messages": total_messages,
+        "total_voice_hours": total_voice_hours,
+        "total_xp": total_xp,
+        "upcoming_birthdays": bdays["calendar"][:2],
+        "history": history,
+    }
+
+
+@app.get("/", response_class=HTMLResponse)
+async def page_dashboard(request: Request):
+    return await _render_page(request, "dashboard", "partials/dashboard.html", await _dashboard_context())
+
+
+@app.post("/actions/xp/toggle", response_class=HTMLResponse)
+async def action_toggle_xp(request: Request, track: str = Form(...), enabled: str = Form(default="")):
+    ok, msg = await data.toggle_xp_track(track, bool(enabled))
+    return await _render_page(request, "dashboard", "partials/dashboard.html", await _dashboard_context(), toast=(msg, not ok))
+
+
+# ==============================================================================
+# 2. LEVELING RATES & SERVER DEFAULTS
+# ==============================================================================
+
+async def _levels_context() -> dict[str, Any]:
+    return {
+        "xp": await data.get_xp_bundle(),
+        "dir": await data.get_guild_directory(),
+    }
+
+
+@app.get("/levels", response_class=HTMLResponse)
+async def page_levels(request: Request):
+    return await _render_page(request, "levels", "partials/levels.html", await _levels_context())
+
+
+@app.post("/actions/levels/save", response_class=HTMLResponse)
+async def action_save_levels(request: Request):
+    form = await request.form()
+    payload = {
+        "chat_enabled": form.get("chat_enabled") is not None,
+        "min_xp": form.get("min_xp", 10),
+        "max_xp": form.get("max_xp", 10),
+        "cooldown_sec": form.get("cooldown_sec", 60),
+        "min_length": form.get("min_length", 0),
+        "duplicate_guard": form.get("duplicate_guard") is not None,
+        "chat_excluded_channels": form.getlist("chat_excluded_channels"),
+        "chat_excluded_roles": form.getlist("chat_excluded_roles"),
+        "voice_enabled": form.get("voice_enabled") is not None,
+        "xp_per_interval": form.get("xp_per_interval", 10),
+        "interval_sec": form.get("interval_sec", 60),
+        "voice_excluded_channels": form.getlist("voice_excluded_channels"),
+        "voice_excluded_roles": form.getlist("voice_excluded_roles"),
+        "display_mode": form.get("display_mode", "chat_voice"),
+        "retention_days": form.get("retention_days", 365),
+    }
+    ok, msg = await data.save_leveling_config(payload)
+    return await _render_page(request, "levels", "partials/levels.html", await _levels_context(), toast=(msg, not ok))
+
+
+# ==============================================================================
+# 3. LEVEL CURVES
+# ==============================================================================
+
+async def _curves_context(track: str = "total") -> dict[str, Any]:
+    if track not in ("total", "chat", "voice", "all"):
+        track = "total"
+    xp = await data.get_xp_bundle()
+    active_curve = xp["curves"].get(track) or xp["curves"]["total"]
+    return {"xp": xp, "track": track, "curve": active_curve}
+
+
+@app.get("/curves", response_class=HTMLResponse)
+async def page_curves(request: Request, track: str = "total"):
+    return await _render_page(request, "curves", "partials/curves.html", await _curves_context(track))
+
+
+@app.post("/actions/curves/save", response_class=HTMLResponse)
+async def action_save_curve(request: Request):
+    form = await request.form()
+    track = str(form.get("track", "total"))
+    ok, msg = await data.save_curve(track, dict(form))
+    return await _render_page(request, "curves", "partials/curves.html", await _curves_context(track), toast=(msg, not ok))
+
+
+# ==============================================================================
+# 4. MULTIPLIERS & EVENTS
+# ==============================================================================
+
+async def _boosts_context() -> dict[str, Any]:
+    directory = await data.get_guild_directory()
+    role_map = {r["id"]: r["name"] for r in directory["roles"]}
+    return {"xp": await data.get_xp_bundle(), "dir": directory, "role_map": role_map}
+
+
+@app.get("/boosts", response_class=HTMLResponse)
+async def page_boosts(request: Request):
+    return await _render_page(request, "boosts", "partials/boosts.html", await _boosts_context())
+
+
+@app.post("/actions/boosts/stack", response_class=HTMLResponse)
+async def action_save_stack(request: Request, role_stacking: str = Form(...), event_stacking: str = Form(...)):
+    ok, msg = await data.save_stacking(role_stacking, event_stacking)
+    return await _render_page(request, "boosts", "partials/boosts.html", await _boosts_context(), toast=(msg, not ok))
+
+
+@app.post("/actions/boosts/role", response_class=HTMLResponse)
+async def action_save_boost_role(
+    request: Request,
+    role: str = Form(...),
+    chat: float = Form(1.0),
+    voice: float = Form(1.0),
+    remove: str = Form(default=""),
+):
+    ok, msg = await data.save_role_multiplier(role, chat, voice, remove=bool(remove))
+    return await _render_page(request, "boosts", "partials/boosts.html", await _boosts_context(), toast=(msg, not ok))
+
+
+@app.post("/actions/boosts/event", response_class=HTMLResponse)
+async def action_save_boost_event(request: Request):
+    form = await request.form()
+    ok, msg = await data.save_event_multiplier(dict(form), remove=bool(form.get("remove")))
+    return await _render_page(request, "boosts", "partials/boosts.html", await _boosts_context(), toast=(msg, not ok))
+
+
+# ==============================================================================
+# 5. ROLE REWARDS
+# ==============================================================================
+
+async def _rewards_context() -> dict[str, Any]:
+    directory = await data.get_guild_directory()
+    role_map = {r["id"]: r["name"] for r in directory["roles"]}
+    return {"xp": await data.get_xp_bundle(), "dir": directory, "role_map": role_map}
+
+
+@app.get("/rewards", response_class=HTMLResponse)
+async def page_rewards(request: Request):
+    return await _render_page(request, "rewards", "partials/rewards.html", await _rewards_context())
+
+
+@app.post("/actions/rewards/settings", response_class=HTMLResponse)
+async def action_save_rewards(request: Request):
+    form = await request.form()
+    ok, msg = await data.save_rewards_settings(form.get("enabled") is not None, str(form.get("mode", "stackable")))
+    return await _render_page(request, "rewards", "partials/rewards.html", await _rewards_context(), toast=(msg, not ok))
+
+
+@app.post("/actions/rewards/milestone", response_class=HTMLResponse)
+async def action_save_milestone(
+    request: Request,
+    track: str = Form(...),
+    level: int = Form(...),
+    role: str = Form(default=""),
+    remove: str = Form(default=""),
+):
+    ok, msg = await data.save_milestone(track, level, role, remove=bool(remove))
+    return await _render_page(request, "rewards", "partials/rewards.html", await _rewards_context(), toast=(msg, not ok))
+
+
+@app.post("/actions/rewards/sync", response_class=HTMLResponse)
+async def action_sync_rewards(request: Request):
+    ok, msg = await call_bot_action("sync_rewards")
+    if ok:
+        await data.record_activity("syncRewards", msg)
+    return await _render_page(request, "rewards", "partials/rewards.html", await _rewards_context(), toast=(msg, not ok))
+
+
+# ==============================================================================
+# 6. LEADERBOARD
+# ==============================================================================
+
+@app.get("/leaderboard", response_class=HTMLResponse)
+async def page_leaderboard(request: Request, track: str = "total", p: int = 1):
+    if track not in ("total", "chat", "voice"):
+        track = "total"
+    directory = await data.get_guild_directory()
+    rows = await data.get_leaderboard_stats(directory["people"], track)
+    per_page = 15
+    total_pages = max(1, math.ceil(len(rows) / per_page))
+    page_num = max(1, min(total_pages, p))
+    start = (page_num - 1) * per_page
+    return await _render_page(
+        request,
+        "leaderboard",
+        "partials/leaderboard.html",
+        {
+            "track": track,
+            "rows": rows[start : start + per_page],
+            "offset": start,
+            "page_num": page_num,
+            "total_pages": total_pages,
+        },
+    )
+
+
+# ==============================================================================
+# 7. AUTO ROLES
+# ==============================================================================
+
+async def _roles_context(kind: str = "basic_roles") -> dict[str, Any]:
+    kind = "anniv_roles" if kind == "anniv_roles" else "basic_roles"
+    return {
+        "kind": kind,
+        "menu": await data.get_role_menu(kind),
+        "dir": await data.get_guild_directory(),
+    }
+
+
+@app.get("/roles", response_class=HTMLResponse)
+async def page_roles(request: Request, kind: str = "basic_roles"):
+    return await _render_page(request, "roles", "partials/roles.html", await _roles_context(kind))
+
+
+@app.post("/actions/roles/config", response_class=HTMLResponse)
+async def action_save_role_menu(
+    request: Request,
+    kind: str = Form("basic_roles"),
+    channel: str = Form(""),
+    message: str = Form(""),
+    color: str = Form("#BD0028"),
+):
+    ok, msg = await data.save_role_menu_config(kind, channel, message, color)
+    return await _render_page(request, "roles", "partials/roles.html", await _roles_context(kind), toast=(msg, not ok))
+
+
+@app.post("/actions/roles/item", response_class=HTMLResponse)
+async def action_save_role_item(
+    request: Request,
+    kind: str = Form("basic_roles"),
+    role: str = Form(""),
+    description: str = Form(""),
+    emoji: str = Form(""),
+    remove: str = Form(""),
+):
+    directory = await data.get_guild_directory()
+    role_name = next((r["name"] for r in directory["roles"] if r["id"] == role), role)
+    ok, msg = await data.save_role_menu_item(kind, role, role_name, description, emoji, remove=bool(remove))
+    return await _render_page(request, "roles", "partials/roles.html", await _roles_context(kind), toast=(msg, not ok))
+
+
+@app.post("/actions/roles/clear", response_class=HTMLResponse)
+async def action_clear_role_menu(request: Request, kind: str = Form("basic_roles")):
+    ok, msg = await data.clear_role_menu_items(kind)
+    return await _render_page(request, "roles", "partials/roles.html", await _roles_context(kind), toast=(msg, not ok))
+
+
+@app.post("/actions/roles/publish", response_class=HTMLResponse)
+async def action_publish_role_menu(request: Request, kind: str = Form("basic_roles")):
+    ok, msg = await call_bot_action("publish_menu", {"kind": kind})
+    if ok:
+        await data.record_activity("publish", f"Published {kind} to Discord")
+    return await _render_page(request, "roles", "partials/roles.html", await _roles_context(kind), toast=(msg, not ok))
+
+
+# ==============================================================================
+# 8. BIRTHDAYS
+# ==============================================================================
+
+async def _birthdays_context() -> dict[str, Any]:
+    directory = await data.get_guild_directory()
+    bdays = await data.get_birthdays_bundle(directory["people"], os.getenv("GUILD_ID", ""))
+    return {"bdays": bdays, "dir": directory}
+
+
+@app.get("/birthdays", response_class=HTMLResponse)
+async def page_birthdays(request: Request):
+    return await _render_page(request, "birthdays", "partials/birthdays.html", await _birthdays_context())
+
+
+@app.post("/actions/birthdays/config", response_class=HTMLResponse)
+async def action_save_birthdays(request: Request):
+    form = await request.form()
+    ok, msg = await data.save_birthday_settings(
+        form.getlist("channels"),
+        str(form.get("role", "")),
+        int(form.get("hour", 0)),
+    )
+    return await _render_page(request, "birthdays", "partials/birthdays.html", await _birthdays_context(), toast=(msg, not ok))
+
+
+@app.post("/actions/birthdays/wish", response_class=HTMLResponse)
+async def action_save_wish(
+    request: Request,
+    message: str = Form(""),
+    index: str = Form(""),
+    remove: str = Form(""),
+):
+    idx_int = int(index) if str(index).isdigit() else None
+    ok, msg = await data.save_birthday_wish(os.getenv("GUILD_ID", ""), message, idx_int, remove=bool(remove))
+    return await _render_page(request, "birthdays", "partials/birthdays.html", await _birthdays_context(), toast=(msg, not ok))
+
+
+# ==============================================================================
+# 9 & 10. MEMBERS & RANK CARDS
+# ==============================================================================
+
+async def _member_page_context(member_id: str = "") -> dict[str, Any]:
+    directory = await data.get_guild_directory()
+    people_list = sorted(directory["people"].values(), key=lambda p: p["name"].lower())
+    selected_id = member_id if member_id in directory["people"] else (people_list[0]["id"] if people_list else "")
+    selected_person = directory["people"].get(selected_id) if selected_id else None
+    detail = await data.get_member_detail(selected_id) if selected_id else None
+    xp = await data.get_xp_bundle()
+    return {
+        "people_list": people_list,
+        "selected_id": selected_id,
+        "person": selected_person,
+        "detail": detail,
+        "zones": data.DEFAULT_TIMEZONES,
+        "display_mode": xp["config"]["display_mode"],
+    }
+
+
+@app.get("/members", response_class=HTMLResponse)
+async def page_members(request: Request, id: str = ""):
+    return await _render_page(request, "members", "partials/members.html", await _member_page_context(id))
+
+
+@app.post("/actions/members/xp", response_class=HTMLResponse)
+async def action_adjust_member_xp(
+    request: Request,
+    member: str = Form(...),
+    mode: str = Form("add"),
+    track: str = Form("chat"),
+    amount: int = Form(100),
+):
+    ok, msg = await call_bot_action("adjust_xp", {"user_id": member, "mode": mode, "track": track, "amount": amount})
+    if ok:
+        await data.record_activity("adjust", f"{mode} {amount} XP ({track}) for {member}")
+    return await _render_page(request, "members", "partials/members.html", await _member_page_context(member), toast=(msg, not ok))
+
+
+@app.post("/actions/members/birthday", response_class=HTMLResponse)
+async def action_save_member_birthday(request: Request):
+    form = await request.form()
+    member = str(form.get("member", ""))
+    remove = bool(form.get("remove"))
+    day = int(form.get("day")) if str(form.get("day", "")).isdigit() else None
+    month = int(form.get("month")) if str(form.get("month", "")).isdigit() else None
+    year = int(form.get("year")) if str(form.get("year", "")).isdigit() else None
+    ok, msg = await data.save_member_birthday(
+        member,
+        day=day,
+        month=month,
+        year=year,
+        tz_name=str(form.get("timezone", "Asia/Kolkata")),
+        privacy=form.get("privacy") is not None,
+        remove=remove,
+    )
+    return await _render_page(request, "members", "partials/members.html", await _member_page_context(member), toast=(msg, not ok))
+
+
+@app.get("/cards", response_class=HTMLResponse)
+async def page_cards(request: Request, id: str = ""):
+    return await _render_page(request, "cards", "partials/cards.html", await _member_page_context(id))
+
+
+@app.post("/actions/cards/save", response_class=HTMLResponse)
+async def action_save_card(request: Request):
+    form = await request.form()
+    member = str(form.get("member", ""))
+    reset = bool(form.get("reset"))
+    payload = {
+        "theme": form.get("theme", "auto"),
+        "bg_blend_mode": form.get("bg_blend_mode", "fade"),
+        "accent_color": form.get("accent_color", ""),
+        "bg_color": form.get("bg_color", ""),
+        "panel_icon_color": form.get("panel_icon_color", ""),
+        "panel_text_color": form.get("panel_text_color", ""),
+        "panel_bar_color": form.get("panel_bar_color", ""),
+        "show_birthday": form.get("show_birthday") is not None,
+        "show_avatar_decoration": form.get("show_avatar_decoration") is not None,
+    }
+    ok, msg = await data.save_member_card_prefs(member, payload, reset=reset)
+    return await _render_page(request, "cards", "partials/cards.html", await _member_page_context(member), toast=(msg, not ok))
+
+
+@app.post("/actions/cards/upload", response_class=HTMLResponse)
+async def action_upload_card_bg(request: Request, member: str = Form(...), image: UploadFile = File(...)):
+    raw = await image.read()
+    ok, msg = await data.upload_member_card_bg(member, raw, image.content_type or "")
+    return await _render_page(request, "cards", "partials/cards.html", await _member_page_context(member), toast=(msg, not ok))
+
+
+@app.post("/actions/cards/clear-bg", response_class=HTMLResponse)
+async def action_clear_card_bg(request: Request, member: str = Form(...)):
+    ok, msg = await data.clear_member_card_bg(member)
+    return await _render_page(request, "cards", "partials/cards.html", await _member_page_context(member), toast=(msg, not ok))
+
+
+@app.get("/api/preview/{kind}/{user_id}")
+async def api_preview_card(kind: str, user_id: str, view: str = "all"):
+    if kind not in ("rank", "birthday"):
+        return Response(status_code=400, content="Invalid preview kind")
+    raw, err = await fetch_card_preview(kind, user_id, view)
+    if err or raw is None:
+        return Response(status_code=503, content=err or "Preview unavailable")
+    return Response(content=raw, media_type="image/png", headers={"Cache-Control": "no-store"})
+
+
+# ==============================================================================
+# 11. HONEYPOT
+# ==============================================================================
+
+async def _honey_context() -> dict[str, Any]:
+    directory = await data.get_guild_directory()
+    honey = await data.get_honeypot_bundle(directory["channels"])
+    return {"honey": honey, "dir": directory}
+
+
+@app.get("/honey", response_class=HTMLResponse)
+async def page_honey(request: Request):
+    return await _render_page(request, "honey", "partials/honey.html", await _honey_context())
+
+
+@app.post("/actions/honey/create", response_class=HTMLResponse)
+async def action_create_honey(request: Request, category: str = Form(...)):
+    ok, msg = await call_bot_action("create_honeypot", {"category_id": category})
+    if ok:
+        await data.record_activity("createHoney", msg)
+    return await _render_page(request, "honey", "partials/honey.html", await _honey_context(), toast=(msg, not ok))
+
+
+@app.post("/actions/honey/untrack", response_class=HTMLResponse)
+async def action_untrack_honey(request: Request, channel: str = Form(...)):
+    ok, msg = await call_bot_action("untrack_honeypot", {"channel_id": channel})
+    if ok:
+        await data.record_activity("untrack", f"Stopped monitoring {channel}")
+    return await _render_page(request, "honey", "partials/honey.html", await _honey_context(), toast=(msg, not ok))
+
+
+@app.post("/actions/honey/config", response_class=HTMLResponse)
+async def action_save_honey(request: Request, channel: str = Form(""), pool: str = Form("")):
+    ok, msg = await data.save_honeypot_config(channel, pool)
+    return await _render_page(request, "honey", "partials/honey.html", await _honey_context(), toast=(msg, not ok))
+
+
+# ==============================================================================
+# 12. BOT PRESENCE (PERSONA)
+# ==============================================================================
+
+@app.get("/persona", response_class=HTMLResponse)
+async def page_persona(request: Request):
+    return await _render_page(request, "persona", "partials/persona.html", {"persona": await data.get_persona_bundle()})
+
+
+@app.post("/actions/persona/save", response_class=HTMLResponse)
+async def action_save_persona(
+    request: Request,
+    minutes: int = Form(60),
+    online: str = Form(""),
+    idle: str = Form(""),
+    dnd: str = Form(""),
+    streaming: str = Form(""),
+):
+    ok, msg = await data.save_persona_config(minutes, {"online": online, "idle": idle, "dnd": dnd, "streaming": streaming})
+    return await _render_page(request, "persona", "partials/persona.html", {"persona": await data.get_persona_bundle()}, toast=(msg, not ok))
+
+
+@app.post("/actions/persona/rotate", response_class=HTMLResponse)
+async def action_rotate_persona(request: Request):
+    ok, msg = await call_bot_action("rotate_presence")
+    if ok:
+        await data.record_activity("rotate", "Rotated presence immediately")
+    return await _render_page(request, "persona", "partials/persona.html", {"persona": await data.get_persona_bundle()}, toast=(msg, not ok))
+
+
+# ==============================================================================
+# 13. SEND MESSAGE (/say)
+# ==============================================================================
+
+@app.get("/say", response_class=HTMLResponse)
+async def page_say(request: Request):
+    return await _render_page(request, "say", "partials/say.html", {"dir": await data.get_guild_directory()})
+
+
+@app.post("/actions/say/send", response_class=HTMLResponse)
+async def action_send_say(request: Request, channel: str = Form(...), message: str = Form(...)):
+    ok, msg = await call_bot_action("say", {"channel_id": channel, "message": message})
+    if ok:
+        await data.record_activity("say", msg)
+    return await _render_page(request, "say", "partials/say.html", {"dir": await data.get_guild_directory()}, toast=(msg, not ok))
+
+
+# ==============================================================================
+# 14. SLASH COMMANDS & ALLOWED CHANNELS
+# ==============================================================================
+
+async def _commands_context() -> dict[str, Any]:
+    shell = await data.get_shell_context()
+    directory = await data.get_guild_directory()
+    allowed = await data.get_allowed_channels_config(shell["guild_id"])
+    groups: dict[str, list[tuple[str, str]]] = {}
+    group_map = {
+        "xp": "Leveling",
+        "level": "Leveling",
+        "leaderboard": "Leveling",
+        "rank": "Cards",
+        "rankcard": "Cards",
+        "bday": "Birthdays",
+        "birthday": "Birthdays",
+        "calendar": "Birthdays",
+        "basic": "Auto roles",
+        "anniversary": "Auto roles",
+        "honeypot": "Honeypot",
+    }
+    for cmd_name, desc in sorted(shell["commands"].items()):
+        root = cmd_name.split(" ", 1)[0]
+        grp = group_map.get(root, "Utilities")
+        groups.setdefault(grp, []).append((cmd_name, desc))
+    return {"cmd_groups": groups, "allowed_channels": allowed, "dir": directory}
+
+
+@app.get("/commands", response_class=HTMLResponse)
+async def page_commands(request: Request):
+    return await _render_page(request, "commands", "partials/commands.html", await _commands_context())
+
+
+@app.post("/actions/commands/channels", response_class=HTMLResponse)
+async def action_save_command_channels(request: Request):
+    form = await request.form()
+    shell = await data.get_shell_context()
+    ok, msg = await data.save_allowed_channels_config(shell["guild_id"], form.getlist("allowed_channels"))
+    return await _render_page(request, "commands", "partials/commands.html", await _commands_context(), toast=(msg, not ok))
+
+
+# ==============================================================================
+# 15, 16, 17. STATUS, ACTIVITY LOG, CHANGELOG
+# ==============================================================================
+
+@app.get("/status", response_class=HTMLResponse)
+async def page_status(request: Request):
+    return await _render_page(request, "status", "partials/status.html", {})
+
+
+@app.get("/history", response_class=HTMLResponse)
+async def page_history(request: Request):
+    return await _render_page(request, "history", "partials/history.html", {"history": await data.get_recent_activity(40)})
+
+
+@app.get("/changelog", response_class=HTMLResponse)
+async def page_changelog(request: Request):
+    return await _render_page(request, "changelog", "partials/changelog.html", {})

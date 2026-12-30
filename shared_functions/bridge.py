@@ -1,0 +1,363 @@
+"""Localhost HTTP bridge between kac-chan-bot.service and kac-chan-web.service.
+
+Runs a lightweight aiohttp server bound strictly to 127.0.0.1:<BRIDGE_PORT> inside
+the Discord bot's asyncio event loop so the FastAPI Web UI can:
+- Read live Discord state (latency, uptime, guild info, channels, roles, members, voice stats)
+- Trigger in-memory cache reloads immediately after saving changes to MongoDB
+- Execute live Discord actions (say, rotate presence, publish role menu, sync rewards,
+  create honeypot, recalculate XP curves, adjust member XP, preview PNG cards)
+
+When the bot service is offline, web_client helpers gracefully return None / error
+dicts so the dashboard continues working against MongoDB directly.
+"""
+
+from __future__ import annotations
+
+import os
+import time
+from typing import Any
+
+import httpx
+
+BRIDGE_HOST = os.getenv("BRIDGE_HOST", "127.0.0.1").strip() or "127.0.0.1"
+BRIDGE_PORT = int(os.getenv("BRIDGE_PORT", "8765"))
+BRIDGE_BASE_URL = f"http://{BRIDGE_HOST}:{BRIDGE_PORT}"
+
+_runner = None
+_started_at: float = time.time()
+
+
+def _pick_primary_guild(client):
+    gid_raw = os.getenv("GUILD_ID", "").strip()
+    if gid_raw.isdigit():
+        g = client.get_guild(int(gid_raw))
+        if g is not None:
+            return g
+    return client.guilds[0] if client.guilds else None
+
+
+def _collect_commands(client) -> dict[str, str]:
+    result: dict[str, str] = {}
+    for cmd in client.tree.get_commands():
+        if hasattr(cmd, "commands"):
+            for sub in cmd.commands:
+                if hasattr(sub, "commands"):
+                    for leaf in sub.commands:
+                        result[f"{cmd.name} {sub.name} {leaf.name}"] = leaf.description or ""
+                else:
+                    result[f"{cmd.name} {sub.name}"] = sub.description or ""
+        else:
+            result[cmd.name] = cmd.description or ""
+    return result
+
+
+async def start_bot_bridge(client) -> None:
+    """Start the internal localhost aiohttp bridge server inside the Discord bot process."""
+    global _runner, _started_at
+    if _runner is not None:
+        return
+
+    from aiohttp import web
+    from bot_functions.auto_roles import post_role_menu
+    from bot_functions.birthdays import build_test_birthday_card
+    from bot_functions.bot_config import ensure_bot_config_sections
+    from bot_functions.honeypot import (
+        create_honeypot_channel,
+        ensure_honeypot_sections,
+        get_honeypot_count,
+        unregister_honeypot_channel,
+    )
+    from bot_functions.leveling import (
+        admin_modify_xp,
+        admin_reset_xp,
+        get_voice_runtime_stats,
+        recalculate_all_levels,
+        reload_leveling_cache,
+        sync_all_rewards,
+    )
+    from bot_functions.persona import rotate_presence
+    from bot_functions.rank_card import generate_rank_card_file
+    from shared_functions.state import get_system_snapshot
+
+    _started_at = time.time()
+
+    async def handle_health(_request: web.Request) -> web.Response:
+        guild = _pick_primary_guild(client)
+        latency_ms = round(client.latency * 1000) if client.latency and client.latency == client.latency else None
+        payload = {
+            "connected": bool(client.is_ready() and not client.is_closed()),
+            "latency_ms": latency_ms,
+            "uptime_sec": int(time.time() - _started_at),
+            "guild_name": guild.name if guild else "KAC Server",
+            "guild_id": str(guild.id) if guild else "",
+            "member_count": guild.member_count if guild else 0,
+            "bot_name": client.user.display_name if client.user else "KAC Chan",
+            "bot_avatar": str(client.user.display_avatar.url) if client.user else "",
+            "voice": get_voice_runtime_stats(),
+            "honeypot_count": get_honeypot_count(),
+            "status": get_system_snapshot(),
+            "commands": _collect_commands(client),
+        }
+        return web.json_response(payload)
+
+    async def handle_guild(_request: web.Request) -> web.Response:
+        guild = _pick_primary_guild(client)
+        if guild is None:
+            return web.json_response({"channels": [], "roles": [], "people": {}})
+
+        me = guild.me
+        top_pos = me.top_role.position if me else 0
+        can_manage = bool(me and me.guild_permissions.manage_roles)
+
+        channels = []
+        for ch in guild.channels:
+            ch_type = str(ch.type).replace("ChannelType.", "")
+            if ch_type in ("text", "news", "voice", "stage_voice", "category"):
+                channels.append({
+                    "id": str(ch.id),
+                    "name": ch.name,
+                    "type": ch_type,
+                    "position": getattr(ch, "position", 0),
+                    "category": ch.category.name if getattr(ch, "category", None) else "",
+                })
+        channels.sort(key=lambda c: (c["type"], c["position"], c["name"].lower()))
+
+        roles = []
+        for r in reversed(guild.roles):
+            if r.is_default():
+                continue
+            assignable = bool(can_manage and not r.managed and r.position < top_pos)
+            roles.append({
+                "id": str(r.id),
+                "name": r.name,
+                "can": assignable,
+                "color": f"#{r.color.value:06x}" if r.color.value else "",
+            })
+
+        people: dict[str, dict[str, str]] = {}
+        for m in guild.members:
+            if m.bot:
+                continue
+            people[str(m.id)] = {
+                "id": str(m.id),
+                "name": m.display_name,
+                "username": m.name,
+                "avatar": str(m.display_avatar.with_size(64).url),
+            }
+
+        return web.json_response({"channels": channels, "roles": roles, "people": people})
+
+    async def handle_reload(request: web.Request) -> web.Response:
+        body = await request.json() if request.can_read_body else {}
+        section = str(body.get("section", "all"))
+        reloaded: list[str] = []
+        if section in ("all", "leveling"):
+            await reload_leveling_cache()
+            reloaded.append("leveling")
+        if section in ("all", "bot_config"):
+            await ensure_bot_config_sections()
+            reloaded.append("bot_config")
+        if section in ("all", "honeypot"):
+            await ensure_honeypot_sections(client)
+            reloaded.append("honeypot")
+        return web.json_response({"ok": True, "reloaded": reloaded})
+
+    async def handle_action(request: web.Request) -> web.Response:
+        body = await request.json() if request.can_read_body else {}
+        action = str(body.get("action", "")).strip()
+        payload = body.get("payload") or {}
+        guild = _pick_primary_guild(client)
+
+        try:
+            if action == "say":
+                ch_id = int(payload.get("channel_id", 0))
+                text = str(payload.get("message", "")).strip()
+                if not ch_id or not text:
+                    return web.json_response({"ok": False, "message": "Channel and message are required."})
+                ch = client.get_channel(ch_id) or await client.fetch_channel(ch_id)
+                import discord
+                await ch.send(text[:2000], allowed_mentions=discord.AllowedMentions.none())
+                return web.json_response({"ok": True, "message": f"Sent message to #{getattr(ch, 'name', ch_id)}."})
+
+            if action == "rotate_presence":
+                await rotate_presence(client)
+                return web.json_response({"ok": True, "message": "Bot presence rotated immediately."})
+
+            if action == "publish_menu":
+                kind = str(payload.get("kind", "basic_roles"))
+                if kind not in ("basic_roles", "anniv_roles"):
+                    return web.json_response({"ok": False, "message": "Invalid menu kind."})
+                if guild is None:
+                    return web.json_response({"ok": False, "message": "Guild not available."})
+                ok, msg = await post_role_menu(guild, kind)
+                return web.json_response({"ok": ok, "message": msg})
+
+            if action == "sync_rewards":
+                if guild is None:
+                    return web.json_response({"ok": False, "message": "Guild not available."})
+                await reload_leveling_cache()
+                ok, msg = await sync_all_rewards(guild)
+                return web.json_response({"ok": ok, "message": msg})
+
+            if action == "recalculate_curves":
+                await reload_leveling_cache()
+                updated = await recalculate_all_levels()
+                return web.json_response({"ok": True, "message": f"Recalculated levels for {updated} member record(s)."})
+
+            if action == "adjust_xp":
+                if guild is None:
+                    return web.json_response({"ok": False, "message": "Guild not available."})
+                uid = int(payload.get("user_id", 0))
+                mode = str(payload.get("mode", "add"))
+                track = str(payload.get("track", "chat"))
+                amount = int(payload.get("amount", 0))
+                member = guild.get_member(uid) or await guild.fetch_member(uid)
+                if mode == "reset":
+                    ok, msg = await admin_reset_xp(member, track)
+                elif mode == "remove":
+                    ok, msg = await admin_modify_xp(member, track, -abs(amount))
+                else:
+                    ok, msg = await admin_modify_xp(member, track, abs(amount))
+                return web.json_response({"ok": ok, "message": msg})
+
+            if action == "create_honeypot":
+                if guild is None:
+                    return web.json_response({"ok": False, "message": "Guild not available."})
+                cat_id = int(payload.get("category_id", 0))
+                cat = guild.get_channel(cat_id)
+                if cat is None:
+                    return web.json_response({"ok": False, "message": "Category not found in Discord."})
+                ok, msg = await create_honeypot_channel(guild, cat)
+                return web.json_response({"ok": ok, "message": msg})
+
+            if action == "untrack_honeypot":
+                ch_id = int(payload.get("channel_id", 0))
+                removed = await unregister_honeypot_channel(ch_id)
+                return web.json_response({
+                    "ok": True,
+                    "message": "Stopped monitoring channel." if removed else "Channel was not tracked.",
+                })
+
+            return web.json_response({"ok": False, "message": f"Unknown action: {action}"}, status=400)
+        except Exception as e:
+            return web.json_response({"ok": False, "message": f"Bot action failed: {e}"}, status=500)
+
+    async def handle_preview_rank(request: web.Request) -> web.Response:
+        guild = _pick_primary_guild(client)
+        if guild is None:
+            return web.Response(status=503, text="Guild unavailable")
+        uid = int(request.match_info["user_id"])
+        view_mode = request.query.get("view", "all")
+        try:
+            member = guild.get_member(uid) or await guild.fetch_member(uid)
+            ok, result = await generate_rank_card_file(member, view=view_mode, bot=client)
+            if not ok:
+                return web.Response(status=400, text=str(result))
+            raw = result.fp.read()
+            return web.Response(body=raw, content_type="image/png")
+        except Exception as e:
+            return web.Response(status=500, text=f"Rank preview failed: {e}")
+
+    async def handle_preview_birthday(request: web.Request) -> web.Response:
+        guild = _pick_primary_guild(client)
+        if guild is None:
+            return web.Response(status=503, text="Guild unavailable")
+        uid = int(request.match_info["user_id"])
+        try:
+            member = guild.get_member(uid) or await guild.fetch_member(uid)
+            ok, card_file, msg = await build_test_birthday_card(member, bot=client)
+            if not ok or card_file is None:
+                return web.Response(status=400, text=str(msg))
+            raw = card_file.fp.read()
+            return web.Response(body=raw, content_type="image/png")
+        except Exception as e:
+            return web.Response(status=500, text=f"Birthday preview failed: {e}")
+
+    app = web.Application()
+    app.router.add_get("/internal/health", handle_health)
+    app.router.add_get("/internal/guild", handle_guild)
+    app.router.add_post("/internal/reload", handle_reload)
+    app.router.add_post("/internal/action", handle_action)
+    app.router.add_get("/internal/preview/rank/{user_id}", handle_preview_rank)
+    app.router.add_get("/internal/preview/birthday/{user_id}", handle_preview_birthday)
+
+    runner = web.AppRunner(app, access_log=None)
+    await runner.setup()
+    site = web.TCPSite(runner, BRIDGE_HOST, BRIDGE_PORT)
+    await site.start()
+    _runner = runner
+    print(f"[BRIDGE] Localhost bot bridge listening on http://{BRIDGE_HOST}:{BRIDGE_PORT}")
+
+
+async def stop_bot_bridge() -> None:
+    """Shut down the internal localhost aiohttp bridge server cleanly."""
+    global _runner
+    if _runner is not None:
+        await _runner.cleanup()
+        _runner = None
+        print("[BRIDGE] Stopped localhost bot bridge.")
+
+
+# ==============================================================================
+# WEB-SIDE ASYNC CLIENT HELPERS
+# ==============================================================================
+
+async def fetch_bot_health() -> dict[str, Any] | None:
+    try:
+        async with httpx.AsyncClient(timeout=2.0) as http:
+            resp = await http.get(f"{BRIDGE_BASE_URL}/internal/health")
+            if resp.status_code == 200:
+                return resp.json()
+    except Exception:
+        return None
+    return None
+
+
+async def fetch_bot_guild() -> dict[str, Any] | None:
+    try:
+        async with httpx.AsyncClient(timeout=3.0) as http:
+            resp = await http.get(f"{BRIDGE_BASE_URL}/internal/guild")
+            if resp.status_code == 200:
+                return resp.json()
+    except Exception:
+        return None
+    return None
+
+
+async def notify_bot_reload(section: str = "all") -> bool:
+    try:
+        async with httpx.AsyncClient(timeout=3.0) as http:
+            resp = await http.post(f"{BRIDGE_BASE_URL}/internal/reload", json={"section": section})
+            return resp.status_code == 200
+    except Exception:
+        return False
+
+
+async def call_bot_action(action: str, payload: dict[str, Any] | None = None) -> tuple[bool, str]:
+    try:
+        async with httpx.AsyncClient(timeout=25.0) as http:
+            resp = await http.post(
+                f"{BRIDGE_BASE_URL}/internal/action",
+                json={"action": action, "payload": payload or {}},
+            )
+            data = resp.json()
+            return bool(data.get("ok")), str(data.get("message", "Done."))
+    except httpx.ConnectError:
+        return False, "Bot service is offline — cannot run live Discord action right now."
+    except Exception as e:
+        return False, f"Bridge request failed: {e}"
+
+
+async def fetch_card_preview(kind: str, user_id: str, view_mode: str = "all") -> tuple[bytes | None, str | None]:
+    endpoint = f"{BRIDGE_BASE_URL}/internal/preview/{kind}/{user_id}"
+    params = {"view": view_mode} if kind == "rank" else {}
+    try:
+        async with httpx.AsyncClient(timeout=25.0) as http:
+            resp = await http.get(endpoint, params=params)
+            if resp.status_code == 200:
+                return resp.content, None
+            return None, resp.text or f"Preview failed ({resp.status_code})"
+    except httpx.ConnectError:
+        return None, "Bot service is offline — start kac_chan_bot.py to render live PNG card previews."
+    except Exception as e:
+        return None, f"Preview error: {e}"

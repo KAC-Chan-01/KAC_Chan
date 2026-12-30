@@ -1,0 +1,153 @@
+{% if not person %}
+  <div class="panel empty">No members available yet. Start the Discord bot service to sync guild members.</div>
+{% else %}
+<section class="panel" x-data="{ query: '' }">
+  <div class="heading">
+    <h2>
+      <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#users"/></svg>
+      Member
+    </h2>
+  </div>
+  <div class="pair">
+    <label class="field">Search by name or ID
+      <input type="search" x-model="query" placeholder="Find member…">
+    </label>
+    <label class="field">Selected member
+      <select name="id" hx-get="/members" hx-target="#page-content" hx-push-url="true">
+        {% for p in people_list %}
+        <option value="{{ p.id }}" {{ 'selected' if p.id == selected_id else '' }}
+                x-show="!query || '{{ (p.name ~ ' ' ~ p.username ~ ' ' ~ p.id)|lower|replace("'", "") }}'.includes(query.toLowerCase())">
+          {{ p.name }} · @{{ p.username }}
+        </option>
+        {% endfor %}
+      </select>
+    </label>
+  </div>
+
+  <div class="row">
+    {% if person.avatar %}
+      <img class="face" src="{{ person.avatar }}" alt="">
+    {% else %}
+      <span class="face tone0">{{ person.name[:1]|upper }}</span>
+    {% endif %}
+    <div class="grow">
+      <strong>{{ person.name }}</strong>
+      <small>{{ person.id }}</small>
+    </div>
+    {% if person.avatar %}
+    <a href="{{ person.avatar|replace('size=64', 'size=1024') }}" target="_blank" rel="noopener" aria-label="Open avatar">
+      <svg class="icon" width="15" height="15"><use href="/static/img/icons.svg#external-link"/></svg>
+    </a>
+    {% endif %}
+    <a class="link" href="/cards?id={{ person.id }}" hx-get="/cards?id={{ person.id }}" hx-target="#page-content" hx-push-url="true">
+      Edit cards <svg class="icon" width="15" height="15"><use href="/static/img/icons.svg#arrow-right"/></svg>
+    </a>
+  </div>
+</section>
+
+<div class="two">
+  <section class="panel" x-data="{ xpMode: 'add' }">
+    <div class="heading">
+      <h2>
+        <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#chart-no-axes-combined"/></svg>
+        Member XP
+      </h2>
+    </div>
+    <div class="row"><div class="grow"><strong>Overall level {{ detail.xp.total_level }}</strong><small>{{ detail.xp.total_xp|num }} XP</small></div></div>
+    <div class="row"><div class="grow"><strong>Chat level {{ detail.xp.chat_level }}</strong><small>{{ detail.xp.chat_xp|num }} XP</small></div></div>
+    <div class="row"><div class="grow"><strong>Voice level {{ detail.xp.voice_level }}</strong><small>{{ detail.xp.voice_xp|num }} XP</small></div></div>
+
+    <form hx-post="/actions/members/xp" hx-target="#page-content"
+          hx-confirm="Change this member’s XP and sync reward roles? A reset clears the selected activity statistics.">
+      <input type="hidden" name="member" value="{{ person.id }}">
+      <div class="pair">
+        <label class="field">Action
+          <select name="mode" x-model="xpMode" required>
+            <option value="add">Add</option>
+            <option value="remove">Remove</option>
+            <option value="reset">Reset</option>
+          </select>
+        </label>
+        <label class="field">Track
+          <select name="track" required>
+            <option value="chat">Chat</option>
+            <option value="voice">Voice</option>
+            <option value="all">Both · reset only</option>
+          </select>
+        </label>
+      </div>
+      <div x-show="xpMode !== 'reset'">
+        <label class="field">XP amount
+          <input name="amount" type="number" min="1" max="1000000000000" value="100">
+        </label>
+      </div>
+      <div class="actions">
+        <button type="submit" class="primary">
+          <svg class="icon" width="16" height="16"><use href="/static/img/icons.svg#check"/></svg>
+          Apply XP change
+        </button>
+      </div>
+    </form>
+  </section>
+
+  <section class="panel">
+    <div class="heading">
+      <h2>
+        <svg class="icon pink-icon" width="20" height="20"><use href="/static/img/icons.svg#cake"/></svg>
+        Member birthday
+      </h2>
+    </div>
+    <form hx-post="/actions/members/birthday" hx-target="#page-content"
+          hx-confirm="Update this member’s birthday and privacy setting?">
+      <input type="hidden" name="member" value="{{ person.id }}">
+      <div class="pair">
+        <label class="field">Day
+          <input name="day" type="number" min="1" max="31" value="{{ detail.birthday.day }}" required>
+        </label>
+        <label class="field">Month
+          <input name="month" type="number" min="1" max="12" value="{{ detail.birthday.month }}" required>
+        </label>
+      </div>
+      <label class="field">Year (optional)
+        <input name="year" type="number" min="1900" max="9999" value="{{ detail.birthday.year }}">
+      </label>
+      <label class="field">Time zone
+        <select name="timezone" required>
+          {% for tz_key, tz_label in zones %}
+          <option value="{{ tz_key }}" {{ 'selected' if tz_key == detail.birthday.timezone else '' }}>{{ tz_label }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <div class="row">
+        <div class="grow">
+          <strong>Private birthday</strong>
+          <small>Hides this date on public lookups and rank cards. Birthday announcements still run.</small>
+        </div>
+        <label class="switch">
+          <input type="checkbox" name="privacy" value="1" role="switch" aria-label="Private birthday" {{ 'checked' if detail.birthday.privacy else '' }}>
+          <span></span>
+        </label>
+      </div>
+      <div class="actions">
+        <button type="submit" class="primary">
+          <svg class="icon" width="16" height="16"><use href="/static/img/icons.svg#check"/></svg>
+          Save birthday
+        </button>
+      </div>
+    </form>
+
+    {% if detail.birthday.day %}
+    <form hx-post="/actions/members/birthday" hx-target="#page-content" hx-confirm="Remove this birthday record?">
+      <input type="hidden" name="member" value="{{ person.id }}">
+      <input type="hidden" name="remove" value="1">
+      <div class="actions">
+        <button type="submit" class="danger">
+          <svg class="icon" width="16" height="16"><use href="/static/img/icons.svg#trash-2"/></svg>
+          Remove birthday
+        </button>
+      </div>
+    </form>
+    {% endif %}
+  </section>
+</div>
+{% endif %}

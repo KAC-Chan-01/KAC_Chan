@@ -1,0 +1,175 @@
+{% include "partials/leveling_tabs.html" %}
+
+<form hx-post="/actions/levels/save" hx-target="#page-content"
+      hx-confirm="Apply these rates, exclusions and retention settings to the server?">
+  <div class="two">
+    <section class="panel">
+      <div class="heading">
+        <h2>
+          <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#message-circle"/></svg>
+          Chat XP
+        </h2>
+        <label class="switch">
+          <input type="checkbox" name="chat_enabled" value="1" role="switch" aria-label="Chat XP" {{ 'checked' if xp.config.chat.enabled else '' }}>
+          <span></span>
+        </label>
+      </div>
+
+      <div class="pair">
+        <label class="field">Minimum XP
+          <input name="min_xp" type="number" min="1" max="1000000" value="{{ xp.config.chat.min_xp }}" required>
+        </label>
+        <label class="field">Maximum XP
+          <input name="max_xp" type="number" min="1" max="1000000" value="{{ xp.config.chat.max_xp }}" required>
+        </label>
+      </div>
+
+      <div class="pair">
+        <label class="field">Cooldown (seconds)
+          <input name="cooldown_sec" type="number" min="0" max="86400" value="{{ xp.config.chat.cooldown_sec }}" required>
+        </label>
+        <label class="field">Minimum characters
+          <input name="min_length" type="number" min="0" max="4000" value="{{ xp.config.chat.min_length }}" required>
+        </label>
+      </div>
+
+      <div class="row">
+        <div class="grow">
+          <strong>Ignore duplicate messages</strong>
+          <small>Compare messages within five minutes.</small>
+        </div>
+        <label class="switch">
+          <input type="checkbox" name="duplicate_guard" value="1" role="switch" aria-label="Ignore duplicate messages" {{ 'checked' if xp.config.chat.duplicate_guard else '' }}>
+          <span></span>
+        </label>
+      </div>
+
+      <details class="multi">
+        <summary>
+          Excluded channels <b>{{ xp.config.chat.excluded_channels|length }}</b>
+          <svg class="icon" width="15" height="15"><use href="/static/img/icons.svg#chevron-down"/></svg>
+        </summary>
+        <div>
+          {% if dir.text_channels %}
+            {% for ch in dir.text_channels %}
+            <label>
+              <input type="checkbox" name="chat_excluded_channels" value="{{ ch.id }}" {{ 'checked' if ch.id in xp.config.chat.excluded_channels else '' }}>
+              # {{ ch.name }}
+            </label>
+            {% endfor %}
+          {% else %}
+            <div class="empty">Start bot service to list Discord channels.</div>
+          {% endif %}
+        </div>
+      </details>
+
+      <details class="multi">
+        <summary>
+          Excluded roles <b>{{ xp.config.chat.excluded_roles|length }}</b>
+          <svg class="icon" width="15" height="15"><use href="/static/img/icons.svg#chevron-down"/></svg>
+        </summary>
+        <div>
+          {% if dir.roles %}
+            {% for r in dir.roles %}
+            <label>
+              <input type="checkbox" name="chat_excluded_roles" value="{{ r.id }}" {{ 'checked' if r.id in xp.config.chat.excluded_roles else '' }}>
+              {{ r.name }}
+            </label>
+            {% endfor %}
+          {% else %}
+            <div class="empty">Start bot service to list Discord roles.</div>
+          {% endif %}
+        </div>
+      </details>
+    </section>
+
+    <section class="panel">
+      <div class="heading">
+        <h2>
+          <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#mic"/></svg>
+          Voice XP
+        </h2>
+        <label class="switch">
+          <input type="checkbox" name="voice_enabled" value="1" role="switch" aria-label="Voice XP" {{ 'checked' if xp.config.voice.enabled else '' }}>
+          <span></span>
+        </label>
+      </div>
+
+      <div class="pair">
+        <label class="field">XP per interval
+          <input name="xp_per_interval" type="number" min="1" max="1000000" value="{{ xp.config.voice.xp_per_interval }}" required>
+        </label>
+        <label class="field">Interval (seconds)
+          <input name="interval_sec" type="number" min="0" max="60" value="{{ xp.config.voice.interval_sec }}" required>
+        </label>
+      </div>
+
+      <p class="hint">A zero interval awards XP on each 15-second tick. Members must be unmuted and undeafened with at least one other eligible participant.</p>
+
+      <details class="multi">
+        <summary>
+          Excluded channels <b>{{ xp.config.voice.excluded_channels|length }}</b>
+          <svg class="icon" width="15" height="15"><use href="/static/img/icons.svg#chevron-down"/></svg>
+        </summary>
+        <div>
+          {% if dir.voice_channels %}
+            {% for ch in dir.voice_channels %}
+            <label>
+              <input type="checkbox" name="voice_excluded_channels" value="{{ ch.id }}" {{ 'checked' if ch.id in xp.config.voice.excluded_channels else '' }}>
+              {{ ch.name }}
+            </label>
+            {% endfor %}
+          {% else %}
+            <div class="empty">Start bot service to list voice channels.</div>
+          {% endif %}
+        </div>
+      </details>
+
+      <details class="multi">
+        <summary>
+          Excluded roles <b>{{ xp.config.voice.excluded_roles|length }}</b>
+          <svg class="icon" width="15" height="15"><use href="/static/img/icons.svg#chevron-down"/></svg>
+        </summary>
+        <div>
+          {% if dir.roles %}
+            {% for r in dir.roles %}
+            <label>
+              <input type="checkbox" name="voice_excluded_roles" value="{{ r.id }}" {{ 'checked' if r.id in xp.config.voice.excluded_roles else '' }}>
+              {{ r.name }}
+            </label>
+            {% endfor %}
+          {% else %}
+            <div class="empty">Start bot service to list Discord roles.</div>
+          {% endif %}
+        </div>
+      </details>
+    </section>
+  </div>
+
+  <section class="panel">
+    <div class="heading">
+      <h2>
+        <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#settings"/></svg>
+        Server defaults
+      </h2>
+    </div>
+    <div class="pair">
+      <label class="field">Level display
+        <select name="display_mode" required>
+          <option value="chat_voice" {{ 'selected' if xp.config.display_mode == 'chat_voice' else '' }}>Separate chat and voice</option>
+          <option value="overall" {{ 'selected' if xp.config.display_mode == 'overall' else '' }}>Overall XP</option>
+        </select>
+      </label>
+      <label class="field">Keep departed member data (days)
+        <input name="retention_days" type="number" min="28" max="1825" value="{{ xp.config.retention_days }}" required>
+      </label>
+    </div>
+    <p class="hint">Shorter retention can permanently remove older records during cleanup. Changing the display re-syncs level, leaderboard and rank commands.</p>
+    <div class="actions">
+      <button type="submit" class="primary">
+        <svg class="icon" width="16" height="16"><use href="/static/img/icons.svg#check"/></svg>
+        Save leveling settings
+      </button>
+    </div>
+  </section>
+</form>

@@ -1,0 +1,57 @@
+{% include "partials/leveling_tabs.html" %}
+
+<section class="panel">
+  <div class="heading">
+    <h2>
+      <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#trophy"/></svg>
+      Member ranking
+    </h2>
+    <a class="link" href="/members" hx-get="/members" hx-target="#page-content" hx-push-url="true">
+      Adjust XP <svg class="icon" width="15" height="15"><use href="/static/img/icons.svg#arrow-right"/></svg>
+    </a>
+  </div>
+
+  <div class="tabs">
+    {% for t_key, t_label in [('total', 'Overall'), ('chat', 'Chat'), ('voice', 'Voice')] %}
+    <a href="/leaderboard?track={{ t_key }}" hx-get="/leaderboard?track={{ t_key }}" hx-target="#page-content" hx-push-url="true"
+       class="{{ 'selected' if track == t_key else '' }}">{{ t_label }}</a>
+    {% endfor %}
+  </div>
+
+  {% if rows %}
+    {% for row in rows %}
+    {% set rank_idx = offset + loop.index0 %}
+    <a class="row rank" href="/members?id={{ row.user_id }}" hx-get="/members?id={{ row.user_id }}" hx-target="#page-content" hx-push-url="true">
+      <span class="place {{ 'p' ~ rank_idx if rank_idx < 3 else '' }}">{{ rank_idx + 1 }}</span>
+      {% if row.avatar %}
+        <img class="face" src="{{ row.avatar }}" alt="">
+      {% else %}
+        <span class="face tone{{ row.tone }}">{{ row.name[:1]|upper }}</span>
+      {% endif %}
+      <strong class="grow">{{ row.name }}</strong>
+      <span class="badge muted">Lv {{ row.level }}</span>
+      <b>{{ row.xp|num }} XP</b>
+    </a>
+    {% endfor %}
+  {% else %}
+    <div class="empty">No XP recorded yet.</div>
+  {% endif %}
+
+  <div class="actions">
+    {% if page_num > 1 %}
+    <a class="soft" href="/leaderboard?track={{ track }}&p={{ page_num - 1 }}"
+       hx-get="/leaderboard?track={{ track }}&p={{ page_num - 1 }}" hx-target="#page-content" hx-push-url="true">
+      <svg class="icon" width="15" height="15"><use href="/static/img/icons.svg#arrow-left"/></svg>
+      Previous
+    </a>
+    {% endif %}
+    <small>Page {{ page_num }} of {{ total_pages }}</small>
+    {% if page_num < total_pages %}
+    <a class="soft" href="/leaderboard?track={{ track }}&p={{ page_num + 1 }}"
+       hx-get="/leaderboard?track={{ track }}&p={{ page_num + 1 }}" hx-target="#page-content" hx-push-url="true">
+      Next
+      <svg class="icon" width="15" height="15"><use href="/static/img/icons.svg#arrow-right"/></svg>
+    </a>
+    {% endif %}
+  </div>
+</section>

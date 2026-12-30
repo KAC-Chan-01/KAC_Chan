@@ -1,0 +1,73 @@
+<div class="two">
+  <section class="panel">
+    <div class="heading">
+      <h2>
+        <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#activity"/></svg>
+        System status
+      </h2>
+    </div>
+    {% set subsystems = [
+      ('bot', 'Discord', 'bot'),
+      ('db', 'MongoDB', 'database'),
+      ('clock', 'Clock', 'clock-3'),
+      ('voice', 'Voice engine', 'mic'),
+      ('persona', 'Presence', 'radio')
+    ] %}
+    {% for key, label, icon in subsystems %}
+    {% set st = shell.status.get(key, {'state': 'stopped', 'detail': 'Unavailable'}) %}
+    {% set is_warn = st.state in ['system_fallback', 'down', 'degraded', 'unconfigured', 'stopped'] or (key == 'bot' and not shell.connected) %}
+    <div class="row">
+      <svg class="icon" width="17" height="17"><use href="/static/img/icons.svg#{{ icon }}"/></svg>
+      <div class="grow">
+        <strong>{{ label }}</strong>
+        <small>{{ st.detail }}</small>
+      </div>
+      <span class="badge {{ 'gold' if is_warn else 'mint' }}">
+        {{ 'Offline' if (key == 'bot' and not shell.connected) else (st.state|state_label) }}
+      </span>
+    </div>
+    {% endfor %}
+  </section>
+
+  <section class="panel">
+    <div class="heading">
+      <h2>
+        <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#server"/></svg>
+        Runtime
+      </h2>
+    </div>
+    <div class="row">
+      <div class="grow">
+        <strong>Discord latency</strong>
+        <small x-text="latency !== null ? (latency + ' ms') : 'Unavailable'">{{ (shell.latency|string + ' ms') if shell.latency is not none else 'Unavailable' }}</small>
+      </div>
+    </div>
+    <div class="row">
+      <div class="grow">
+        <strong>Server ID</strong>
+        <small>{{ shell.guild_id or 'Not configured' }}</small>
+      </div>
+    </div>
+    <div class="row">
+      <div class="grow">
+        <strong>Voice XP</strong>
+        <small>{{ shell.voice.active_sessions or 0 }} active · {{ shell.voice.pending_flushes or 0 }} pending saves</small>
+      </div>
+    </div>
+    <div class="row">
+      <div class="grow">
+        <strong>Honeypot channels</strong>
+        <small>{{ shell.honeypot_count }}</small>
+      </div>
+    </div>
+    <div class="row">
+      <div class="grow">
+        <strong>Mode</strong>
+        <small>{{ 'Live · Bot bridge + MongoDB' if shell.connected else 'MongoDB direct · Bot service offline' }}</small>
+      </div>
+    </div>
+    <a class="link" href="/history" hx-get="/history" hx-target="#page-content" hx-push-url="true" style="margin-top:14px;">
+      Activity log <svg class="icon" width="15" height="15"><use href="/static/img/icons.svg#arrow-right"/></svg>
+    </a>
+  </section>
+</div>

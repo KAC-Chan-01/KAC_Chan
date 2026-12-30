@@ -325,13 +325,6 @@ def _extract_dominant_color(img_bytes: bytes | None) -> str | None:
         buf.close()
 
 
-def _fade_accent_hex(prefs: dict) -> str | None:
-    """Discord's Accent Color field is bg_color. Also support accent-only clients."""
-    if prefs.get("bg_blend_mode") != "fade":
-        return None
-    return _normalize_hex(prefs.get("bg_color")) or _normalize_hex(prefs.get("accent_color"))
-
-
 def _resolve_palette(
     prefs: dict,
     active_bg_bytes: bytes | None = None,
@@ -341,7 +334,7 @@ def _resolve_palette(
 ) -> dict:
     """Resolve card colour palette using priority: manual -> active bg -> avatar -> deep purple."""
     theme_name = prefs.get("theme", "auto")
-    bg_override = _fade_accent_hex(prefs) or prefs.get("bg_color")
+    bg_override = prefs.get("bg_color")
     accent_override = prefs.get("accent_color")
 
     # 1. Manually selected custom card colour or explicit preset theme
@@ -967,7 +960,6 @@ async def save_card_prefs(
     show_joined: bool | None = None,
     show_birthday: bool | None = None,
     show_avatar_decoration: bool | None = None,
-    clear_colors: bool = False,
 ) -> tuple[bool, str]:
     db = get_db()
     if db is None:
@@ -982,8 +974,6 @@ async def save_card_prefs(
         ("panel_text_color", panel_text_color, "#ffffff"),
         ("panel_bar_color", panel_bar_color, "#ffffff"),
     ):
-        if clear_colors and val is None:
-            prefs[key] = None
         if val is not None:
             norm = _normalize_hex(val)
             if not norm:
@@ -1538,14 +1528,7 @@ def _render_card_sync(
         blend_mode = "overlay"
 
     bg_top_rgb = _hex_to_rgb(palette["bg"])
-    fade_hex = _fade_accent_hex(prefs)
-    fade_rgba = _hex_to_rgba(fade_hex) if fade_hex else None
-    if fade_rgba is not None:
-        bg_alpha = fade_rgba[3]
-    elif prefs.get("theme") == "custom" and prefs.get("bg_color"):
-        bg_alpha = _hex_to_rgba(palette["bg"])[3]
-    else:
-        bg_alpha = 255
+    bg_alpha = _hex_to_rgba(palette["bg"])[3] if (prefs.get("theme") == "custom" and prefs.get("bg_color")) else 255
     bg_bot_rgb = _hex_to_rgb(palette["bottom_bg"])
 
     # Derive foreground colours independently from background alpha while preserving contrast
@@ -1586,17 +1569,9 @@ def _render_card_sync(
                 finally:
                     bg_buf.close()
 
-            if fade_rgba is not None:
-                # Write the exact RGBA once. Neither the theme gradient nor grain
-                # should darken a user-selected colour after the image fades out.
-                card_surface.paste(fade_rgba, (0, 0, bw, bh))
-                if fitted_bg is not None:
-                    _apply_fine_grain_inplace(fitted_bg, opacity=0.04)
-
             if has_bg and fitted_bg is not None and blend_mode == "fade":
-                # The mask only affects the image. Over an accent of opacity A,
-                # image coverage F yields F + (1 - F) * A, never F * A.
-                if fade_rgba is None and bg_alpha > 0:
+                # Fade Mode: accent colour layer underneath, isolated alpha-masked background image above
+                if bg_alpha > 0:
                     _composite_vertical_gradient_inplace(
                         card_surface,
                         bg_top_rgb,
@@ -1652,8 +1627,8 @@ def _render_card_sync(
                         if blurred_small is not None:
                             blurred_small.close()
                         scrim_small.close()
-            elif fade_rgba is None:
-                # No image or explicit Fade colour: keep the default theme gradient.
+            else:
+                # No background image: both modes render the accent gradient respecting its alpha
                 if bg_alpha > 0:
                     _composite_vertical_gradient_inplace(
                         card_surface,
@@ -1669,7 +1644,7 @@ def _render_card_sync(
                 fitted_bg = None
 
             # Alpha-preserving matte grain (never adds pixels to transparent regions or increases alpha)
-            if fade_rgba is None and (has_bg or bg_alpha > 0):
+            if has_bg or bg_alpha > 0:
                 _apply_fine_grain_inplace(card_surface, opacity=0.04)
 
             # 2. Composite card surface cleanly using cropped body mask
@@ -2219,9 +2194,8 @@ class RankCardColorsModal(discord.ui.Modal, title="Custom Rank Card Colors"):
     def __init__(self, parent_view: "RankCardSetView"):
         super().__init__()
         self.parent_view = parent_view
-        accent = _fade_accent_hex(parent_view.draft) or _normalize_hex(parent_view.draft.get("bg_color"))
-        if accent:
-            self.bg_input.default = accent
+        if parent_view.draft.get("bg_color"):
+            self.bg_input.default = _normalize_hex(parent_view.draft["bg_color"]) or parent_view.draft["bg_color"]
         if parent_view.draft.get("panel_icon_color"):
             self.icon_input.default = _normalize_hex(parent_view.draft["panel_icon_color"]) or parent_view.draft["panel_icon_color"]
         if parent_view.draft.get("panel_text_color"):
@@ -2252,8 +2226,6 @@ class RankCardColorsModal(discord.ui.Modal, title="Custom Rank Card Colors"):
             else:
                 self.parent_view.draft[key] = None
 
-        if self.parent_view.draft.get("bg_blend_mode") == "fade" and not self.parent_view.draft.get("bg_color"):
-            self.parent_view.draft["accent_color"] = None
         self.parent_view.draft["theme"] = "custom"
         self.parent_view._render()
         await interaction.response.edit_message(view=self.parent_view)
@@ -2274,7 +2246,7 @@ class RankCardSetView(OwnedLayoutView):
         if blend_mode not in BG_BLEND_MODES:
             blend_mode = "overlay"
         blend_label = "Fade" if blend_mode == "fade" else "Overlay"
-        bg = _fade_accent_hex(self.draft) or _normalize_hex(self.draft.get("bg_color")) or "Theme Default"
+        bg = _normalize_hex(self.draft.get("bg_color")) or "Theme Default"
         icon_c = _normalize_hex(self.draft.get("panel_icon_color")) or "#ffffffff"
         text_c = _normalize_hex(self.draft.get("panel_text_color")) or "#ffffffff"
         bar_c = _normalize_hex(self.draft.get("panel_bar_color")) or "#ffffffff"
@@ -2437,7 +2409,6 @@ class RankCardSetView(OwnedLayoutView):
                     panel_bar_color=self.draft.get("panel_bar_color"),
                     show_birthday=self.draft.get("show_birthday"),
                     show_avatar_decoration=self.draft.get("show_avatar_decoration"),
-                    clear_colors=True,
                 )
                 saved_theme = _THEME_LABELS.get(self.draft.get("theme", "auto"), "Auto (From Banner / Avatar)")
                 saved_blend = "Fade" if self.draft.get("bg_blend_mode") == "fade" else "Overlay"

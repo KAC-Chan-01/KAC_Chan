@@ -1,0 +1,6 @@
+<div class="tabs">
+  {% for slug, label in [('levels', 'Rates'), ('curves', 'Curves'), ('boosts', 'Multipliers'), ('rewards', 'Rewards'), ('leaderboard', 'Leaderboard')] %}
+  <a href="/{{ slug }}" hx-get="/{{ slug }}" hx-target="#page-content" hx-push-url="true"
+     class="{{ 'selected' if page == slug else '' }}">{{ label }}</a>
+  {% endfor %}
+</div>

@@ -1,0 +1,185 @@
+{% if not person %}
+  <div class="panel empty">No members available yet. Start the Discord bot service to sync guild members.</div>
+{% else %}
+<section class="panel" x-data="{ query: '' }">
+  <div class="heading">
+    <h2>
+      <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#users"/></svg>
+      Member
+    </h2>
+  </div>
+  <div class="pair">
+    <label class="field">Search by name or ID
+      <input type="search" x-model="query" placeholder="Find member…">
+    </label>
+    <label class="field">Selected member
+      <select name="id" hx-get="/cards" hx-target="#page-content" hx-push-url="true">
+        {% for p in people_list %}
+        <option value="{{ p.id }}" {{ 'selected' if p.id == selected_id else '' }}
+                x-show="!query || '{{ (p.name ~ ' ' ~ p.username ~ ' ' ~ p.id)|lower|replace("'", "") }}'.includes(query.toLowerCase())">
+          {{ p.name }} · @{{ p.username }}
+        </option>
+        {% endfor %}
+      </select>
+    </label>
+  </div>
+  <div class="row">
+    {% if person.avatar %}
+      <img class="face" src="{{ person.avatar }}" alt="">
+    {% else %}
+      <span class="face tone0">{{ person.name[:1]|upper }}</span>
+    {% endif %}
+    <div class="grow">
+      <strong>{{ person.name }}</strong>
+      <small>{{ person.id }}</small>
+    </div>
+    <a class="link" href="/members?id={{ person.id }}" hx-get="/members?id={{ person.id }}" hx-target="#page-content" hx-push-url="true">
+      Manage member <svg class="icon" width="15" height="15"><use href="/static/img/icons.svg#arrow-right"/></svg>
+    </a>
+  </div>
+</section>
+
+<div class="two">
+  <section class="panel" x-data="{ theme: '{{ detail.prefs.theme or 'auto' }}' }">
+    <div class="heading">
+      <h2>
+        <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#palette"/></svg>
+        Rank card
+      </h2>
+    </div>
+    <form hx-post="/actions/cards/save" hx-target="#page-content" hx-confirm="Update this member’s rank card?">
+      <input type="hidden" name="member" value="{{ person.id }}">
+      <label class="field">Theme
+        <select name="theme" x-model="theme" required>
+          {% for t in ['auto', 'deep_purple', 'midnight', 'sakura', 'paper', 'custom'] %}
+          <option value="{{ t }}">{{ t|state_label }}</option>
+          {% endfor %}
+        </select>
+      </label>
+
+      <div x-show="theme === 'custom'" x-cloak>
+        <p class="hint">Use #RRGGBB or #RRGGBBAA. Leave blank for default colours.</p>
+        {% for key, lbl in [('accent_color','Accent'),('bg_color','Background'),('panel_icon_color','Icons'),('panel_text_color','Text'),('panel_bar_color','Progress bars')] %}
+        <label class="field">{{ lbl }}
+          <input name="{{ key }}" type="text" maxlength="9" placeholder="#FFFFFF00"
+                 pattern="#?[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?" value="{{ detail.prefs[key] or '' }}">
+        </label>
+        {% endfor %}
+      </div>
+
+      <label class="field">Background blend
+        <select name="bg_blend_mode" required>
+          <option value="fade" {{ 'selected' if detail.prefs.bg_blend_mode == 'fade' else '' }}>Fade</option>
+          <option value="overlay" {{ 'selected' if detail.prefs.bg_blend_mode == 'overlay' else '' }}>Overlay</option>
+        </select>
+      </label>
+
+      <div class="row">
+        <div class="grow"><strong>Show public birthday</strong></div>
+        <label class="switch">
+          <input type="checkbox" name="show_birthday" value="1" role="switch" {{ 'checked' if detail.prefs.show_birthday else '' }}>
+          <span></span>
+        </label>
+      </div>
+
+      <div class="row">
+        <div class="grow"><strong>Avatar decoration</strong></div>
+        <label class="switch">
+          <input type="checkbox" name="show_avatar_decoration" value="1" role="switch" {{ 'checked' if detail.prefs.show_avatar_decoration else '' }}>
+          <span></span>
+        </label>
+      </div>
+
+      <div class="actions">
+        <button type="submit" class="primary">
+          <svg class="icon" width="16" height="16"><use href="/static/img/icons.svg#check"/></svg>
+          Save card
+        </button>
+      </div>
+    </form>
+
+    <form hx-post="/actions/cards/save" hx-target="#page-content"
+          hx-confirm="Reset all preferences and remove the custom background?">
+      <input type="hidden" name="member" value="{{ person.id }}">
+      <input type="hidden" name="reset" value="1">
+      <div class="actions">
+        <button type="submit" class="danger">
+          <svg class="icon" width="16" height="16"><use href="/static/img/icons.svg#trash-2"/></svg>
+          Reset card
+        </button>
+      </div>
+    </form>
+  </section>
+
+  <div class="stack">
+    <section class="panel" x-data="{ viewMode: 'all' }">
+      <div class="heading">
+        <h2>
+          <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#eye"/></svg>
+          Preview saved cards
+        </h2>
+      </div>
+      <label class="field">Rank layout
+        <select x-model="viewMode">
+          {% if display_mode == 'overall' %}
+            <option value="all">Overall</option>
+          {% else %}
+            <option value="all">All</option>
+            <option value="chat">Chat</option>
+            <option value="voice">Voice</option>
+          {% endif %}
+        </select>
+      </label>
+      <div class="actions">
+        <button type="button" class="soft" @click="openCardPreview('rank', '{{ person.id }}', viewMode)">
+          <svg class="icon" width="16" height="16"><use href="/static/img/icons.svg#id-card"/></svg>
+          Rank card
+        </button>
+        <button type="button" class="soft" @click="openCardPreview('birthday', '{{ person.id }}')">
+          <svg class="icon" width="16" height="16"><use href="/static/img/icons.svg#cake"/></svg>
+          Birthday card
+        </button>
+      </div>
+      <p class="hint">Previews render live via the bot service and stay in your browser. Birthday previews use saved wishes.</p>
+    </section>
+
+    <section class="panel">
+      <div class="heading">
+        <h2>
+          <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#image"/></svg>
+          Custom background
+        </h2>
+      </div>
+      <p class="hint">
+        {% if detail.prefs.bg_size %}
+          Custom image · {{ (detail.prefs.bg_size / 1024)|round|int }} KB
+        {% else %}
+          Using Discord banner or avatar colour.
+        {% endif %}
+      </p>
+      <form hx-post="/actions/cards/upload" hx-target="#page-content" hx-encoding="multipart/form-data"
+            hx-confirm="Replace this member’s background?">
+        <input type="hidden" name="member" value="{{ person.id }}">
+        <label class="field">PNG, JPG or WebP · Up to 5 MB
+          <input type="file" name="image" accept="image/png,image/jpeg,image/webp" required>
+        </label>
+        <div class="actions">
+          <button type="submit" class="primary">
+            <svg class="icon" width="16" height="16"><use href="/static/img/icons.svg#check"/></svg>
+            Upload background
+          </button>
+        </div>
+      </form>
+      <form hx-post="/actions/cards/clear-bg" hx-target="#page-content" hx-confirm="Remove the saved background?">
+        <input type="hidden" name="member" value="{{ person.id }}">
+        <div class="actions">
+          <button type="submit" class="danger">
+            <svg class="icon" width="16" height="16"><use href="/static/img/icons.svg#trash-2"/></svg>
+            Remove background
+          </button>
+        </div>
+      </form>
+    </section>
+  </div>
+</div>
+{% endif %}

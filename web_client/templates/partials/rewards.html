@@ -1,0 +1,110 @@
+{% include "partials/leveling_tabs.html" %}
+
+<div class="two">
+  <div class="stack">
+    <section class="panel">
+      <div class="heading">
+        <h2>
+          <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#gift"/></svg>
+          Role assignment
+        </h2>
+      </div>
+      <form hx-post="/actions/rewards/settings" hx-target="#page-content">
+        <div class="row">
+          <div class="grow"><strong>Enable rewards</strong></div>
+          <label class="switch">
+            <input type="checkbox" name="enabled" value="1" role="switch" aria-label="Enable rewards" {{ 'checked' if xp.rewards.enabled else '' }}>
+            <span></span>
+          </label>
+        </div>
+        <label class="field">Role policy
+          <select name="mode" required>
+            <option value="stackable" {{ 'selected' if xp.rewards.mode == 'stackable' else '' }}>Stackable · Keep every earned role</option>
+            <option value="progressive" {{ 'selected' if xp.rewards.mode == 'progressive' else '' }}>Progressive · Highest per track</option>
+          </select>
+        </label>
+        <div class="actions">
+          <button type="submit" class="primary">
+            <svg class="icon" width="16" height="16"><use href="/static/img/icons.svg#check"/></svg>
+            Save changes
+          </button>
+        </div>
+      </form>
+    </section>
+
+    <section class="panel">
+      <div class="heading">
+        <h2>
+          <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#refresh-cw"/></svg>
+          Sync members
+        </h2>
+      </div>
+      <p class="hint">Apply the saved rules to current members. Progressive mode may remove lower reward roles. Removed rules no longer manage previously granted roles.</p>
+      <form hx-post="/actions/rewards/sync" hx-target="#page-content"
+            hx-confirm="Update Discord roles for every current member?">
+        <div class="actions">
+          <button type="submit" class="soft">
+            <svg class="icon" width="16" height="16"><use href="/static/img/icons.svg#arrow-right"/></svg>
+            Sync rewards
+          </button>
+        </div>
+      </form>
+    </section>
+  </div>
+
+  <section class="panel">
+    <div class="heading">
+      <h2>
+        <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#medal"/></svg>
+        Level milestones
+      </h2>
+    </div>
+
+    {% for item in xp.rewards.roles %}
+    <div class="row">
+      <div class="grow">
+        <strong>{{ role_map.get(item.role_id, item.role_id) }}</strong>
+        <small>{{ item.category|state_label }} · Level {{ item.level }}</small>
+      </div>
+      <form hx-post="/actions/rewards/milestone" hx-target="#page-content" hx-confirm="Remove this reward rule?">
+        <input type="hidden" name="track" value="{{ item.category }}">
+        <input type="hidden" name="level" value="{{ item.level }}">
+        <input type="hidden" name="remove" value="1">
+        <button type="submit" class="ghost dangerText" aria-label="Remove">
+          <svg class="icon" width="16" height="16"><use href="/static/img/icons.svg#trash-2"/></svg>
+        </button>
+      </form>
+    </div>
+    {% endfor %}
+
+    <form hx-post="/actions/rewards/milestone" hx-target="#page-content"
+          hx-confirm="Save this milestone and replace any matching rule?">
+      <div class="pair">
+        <label class="field">Track
+          <select name="track" required>
+            <option value="total">Overall</option>
+            <option value="chat">Chat</option>
+            <option value="voice">Voice</option>
+          </select>
+        </label>
+        <label class="field">Level
+          <input name="level" type="number" min="1" max="100000" value="5" required>
+        </label>
+      </div>
+      <label class="field">Assign role
+        <select name="role" required>
+          {% for r in dir.assignable_roles %}
+          <option value="{{ r.id }}">{{ r.name }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <p class="hint">A matching level or role on this track replaces its previous rule.</p>
+      <div class="actions">
+        <button type="submit" class="primary">
+          <svg class="icon" width="16" height="16"><use href="/static/img/icons.svg#check"/></svg>
+          Save milestone
+        </button>
+      </div>
+    </form>
+  </section>
+</div>

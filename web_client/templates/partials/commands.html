@@ -1,0 +1,59 @@
+<section class="panel">
+  <div class="heading">
+    <h2>
+      <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#hash"/></svg>
+      Allowed command channels
+    </h2>
+  </div>
+  <p class="hint">Restrict normal users to specific text channels for bot commands. Leave empty to allow commands in every channel. Administrators always bypass this restriction.</p>
+  <form hx-post="/actions/commands/channels" hx-target="#page-content"
+        hx-confirm="Update allowed command channels for normal users?">
+    <details class="multi">
+      <summary>
+        Allowed text channels <b>{{ allowed_channels|length }}</b>
+        <svg class="icon" width="15" height="15"><use href="/static/img/icons.svg#chevron-down"/></svg>
+      </summary>
+      <div>
+        {% if dir.text_channels %}
+          {% for ch in dir.text_channels %}
+          <label>
+            <input type="checkbox" name="allowed_channels" value="{{ ch.id }}" {{ 'checked' if ch.id in allowed_channels else '' }}>
+            # {{ ch.name }}
+          </label>
+          {% endfor %}
+        {% else %}
+          <div class="empty">Start bot service to list Discord channels.</div>
+        {% endif %}
+      </div>
+    </details>
+    <div class="actions">
+      <button type="submit" class="primary">
+        <svg class="icon" width="16" height="16"><use href="/static/img/icons.svg#check"/></svg>
+        Save channel restrictions
+      </button>
+    </div>
+  </form>
+</section>
+
+<div class="two">
+  {% for group_name, cmds in cmd_groups.items() %}
+  <section class="panel">
+    <div class="heading">
+      <h2>
+        <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#command"/></svg>
+        {{ group_name }}
+      </h2>
+      <span class="badge muted">{{ cmds|length }}</span>
+    </div>
+    {% for cmd_name, desc in cmds %}
+    <div class="row">
+      <div class="grow">
+        <strong>/{{ cmd_name }}</strong>
+        {% if desc %}<small>{{ desc }}</small>{% endif %}
+      </div>
+      <span class="badge mint">Active</span>
+    </div>
+    {% endfor %}
+  </section>
+  {% endfor %}
+</div>

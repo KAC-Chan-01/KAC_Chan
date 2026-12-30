@@ -1,0 +1,62 @@
+<div class="two">
+  <section class="panel">
+    <div class="heading">
+      <h2>
+        <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#radio"/></svg>
+        Presence rotation
+      </h2>
+    </div>
+    {% set pstat = shell.status.get('persona', {'state': 'stopped', 'detail': 'Unavailable'}) %}
+    <div class="row">
+      <div class="grow">
+        <strong>Current status</strong>
+        <small>{{ pstat.detail }}</small>
+      </div>
+      <span class="badge {{ 'mint' if pstat.state == 'live' else 'gold' }}">{{ pstat.state|state_label }}</span>
+    </div>
+
+    <form hx-post="/actions/persona/save" hx-target="#page-content">
+      <label class="field">Change activity every (minutes)
+        <input name="minutes" type="number" min="1" max="1440" value="{{ persona.minutes }}" required>
+      </label>
+      <p class="hint">One activity per line, up to 128 characters each. Empty lists use the built-in fallback.</p>
+      <label class="field">Online
+        <textarea name="online" rows="3">{{ persona.online|join('\n') }}</textarea>
+      </label>
+      <label class="field">Idle
+        <textarea name="idle" rows="3">{{ persona.idle|join('\n') }}</textarea>
+      </label>
+      <label class="field">Do not disturb
+        <textarea name="dnd" rows="3">{{ persona.dnd|join('\n') }}</textarea>
+      </label>
+      <label class="field">Streaming · Stored only, excluded from rotation
+        <textarea name="streaming" rows="3">{{ persona.streaming|join('\n') }}</textarea>
+      </label>
+      <div class="actions">
+        <button type="submit" class="primary">
+          <svg class="icon" width="16" height="16"><use href="/static/img/icons.svg#check"/></svg>
+          Save changes
+        </button>
+      </div>
+    </form>
+  </section>
+
+  <section class="panel">
+    <div class="heading">
+      <h2>
+        <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#sparkles"/></svg>
+        Change now
+      </h2>
+    </div>
+    <p class="hint">Pick a different activity from the saved lists and update the bot’s Discord status immediately.</p>
+    <form hx-post="/actions/persona/rotate" hx-target="#page-content"
+          hx-confirm="Update the bot’s visible presence now?">
+      <div class="actions">
+        <button type="submit" class="soft">
+          <svg class="icon" width="16" height="16"><use href="/static/img/icons.svg#arrow-right"/></svg>
+          Rotate presence
+        </button>
+      </div>
+    </form>
+  </section>
+</div>

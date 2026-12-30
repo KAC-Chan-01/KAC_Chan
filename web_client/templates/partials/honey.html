@@ -1,0 +1,107 @@
+<div class="two">
+  <div class="stack">
+    <section class="panel">
+      <div class="heading">
+        <h2>
+          <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#shield-check"/></svg>
+          Monitored channels
+        </h2>
+      </div>
+      <p class="hint">The bot enforces escalating softbans/timed-bans on non-exempt members who post in monitored channels. Administrators are exempt.</p>
+
+      {% if honey.entries %}
+        {% for entry in honey.entries %}
+        <div class="row">
+          <div class="grow">
+            <strong># {{ entry.name }}</strong>
+            {% if entry.category %}<small>{{ entry.category }}</small>{% endif %}
+          </div>
+          <form hx-post="/actions/honey/untrack" hx-target="#page-content"
+                hx-confirm="Stop monitoring this channel? The channel stays in Discord.">
+            <input type="hidden" name="channel" value="{{ entry.id }}">
+            <button type="submit" class="ghost dangerText" aria-label="Stop monitoring" title="Stop monitoring">
+              <svg class="icon" width="16" height="16"><use href="/static/img/icons.svg#trash-2"/></svg>
+            </button>
+          </form>
+        </div>
+        {% endfor %}
+      {% else %}
+        <div class="empty">No monitored channels.</div>
+      {% endif %}
+
+      <form hx-post="/actions/honey/create" hx-target="#page-content"
+            hx-confirm="Create a live honeypot channel under the selected category?">
+        <label class="field">Category
+          <select name="category" required>
+            {% for cat in dir.categories %}
+            <option value="{{ cat.id }}">{{ cat.name }}</option>
+            {% endfor %}
+          </select>
+        </label>
+        <p class="hint">The new channel inherits its category permissions. Check who can see and post in it.</p>
+        <div class="actions">
+          <button type="submit" class="soft">
+            <svg class="icon" width="16" height="16"><use href="/static/img/icons.svg#arrow-right"/></svg>
+            Create honeypot
+          </button>
+        </div>
+      </form>
+    </section>
+
+    <section class="panel">
+      <div class="heading">
+        <h2>
+          <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#history"/></svg>
+          Recent honeypot logs
+        </h2>
+      </div>
+      {% if honey.logs %}
+        <div class="scroll">
+          {% for log in honey.logs %}
+          <div class="row">
+            <svg class="icon" width="17" height="17"><use href="/static/img/icons.svg#shield-alert"/></svg>
+            <div class="grow">
+              <strong>{{ log.action|state_label }}</strong>
+              <small>{{ log.detail }}{% if log.detail and log.time %} · {% endif %}{{ log.time }}</small>
+            </div>
+          </div>
+          {% endfor %}
+        </div>
+      {% else %}
+        <div class="empty">No honeypot events logged yet.</div>
+      {% endif %}
+    </section>
+  </div>
+
+  <section class="panel">
+    <div class="heading">
+      <h2>
+        <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#settings"/></svg>
+        Logging and names
+      </h2>
+    </div>
+    <form hx-post="/actions/honey/config" hx-target="#page-content">
+      <label class="field">Private log channel
+        <select name="channel">
+          <option value="">Console only</option>
+          {% for ch in dir.text_channels %}
+          <option value="{{ ch.id }}" {{ 'selected' if ch.id == honey.channel else '' }}># {{ ch.name }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <p class="hint">Choose an admin-only channel for honeypot moderation reports.</p>
+      <label class="field">Channel names · One per line
+        <textarea name="pool" rows="9" {{ 'readonly' if honey.override else 'required' }}>{{ honey.pool|join('\n') }}</textarea>
+      </label>
+      {% if honey.override %}
+        <p class="hint">HONEYPOT_CHANNEL_NAMES overrides this list in the environment.</p>
+      {% endif %}
+      <div class="actions">
+        <button type="submit" class="primary">
+          <svg class="icon" width="16" height="16"><use href="/static/img/icons.svg#check"/></svg>
+          Save changes
+        </button>
+      </div>
+    </form>
+  </section>
+</div>

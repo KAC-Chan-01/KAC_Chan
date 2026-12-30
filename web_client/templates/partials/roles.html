@@ -1,0 +1,139 @@
+<div class="tabs">
+  <a href="/roles?kind=basic_roles" hx-get="/roles?kind=basic_roles" hx-target="#page-content" hx-push-url="true"
+     class="{{ 'selected' if kind == 'basic_roles' else '' }}">Basic roles</a>
+  <a href="/roles?kind=anniv_roles" hx-get="/roles?kind=anniv_roles" hx-target="#page-content" hx-push-url="true"
+     class="{{ 'selected' if kind == 'anniv_roles' else '' }}">Anniversary roles</a>
+</div>
+
+<div class="two">
+  <div class="stack">
+    <section class="panel">
+      <div class="heading">
+        <h2>
+          <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#sliders-horizontal"/></svg>
+          Menu settings
+        </h2>
+        <span class="badge mint">{{ menu.state|state_label }}</span>
+      </div>
+      <form hx-post="/actions/roles/config" hx-target="#page-content">
+        <input type="hidden" name="kind" value="{{ kind }}">
+        <label class="field">Post in
+          <select name="channel" required>
+            {% for ch in dir.text_channels %}
+            <option value="{{ ch.id }}" {{ 'selected' if ch.id == menu.channel_id else '' }}># {{ ch.name }}</option>
+            {% endfor %}
+          </select>
+        </label>
+        <label class="field">Panel message
+          <textarea name="message" rows="6" maxlength="4000" required>{{ menu.message }}</textarea>
+        </label>
+        <label class="field">Accent colour
+          <input name="color" type="color" value="{{ menu.color }}">
+        </label>
+        <div class="actions">
+          <button type="submit" class="primary">
+            <svg class="icon" width="16" height="16"><use href="/static/img/icons.svg#check"/></svg>
+            Save menu
+          </button>
+        </div>
+      </form>
+    </section>
+
+    <section class="panel">
+      <div class="heading">
+        <h2>
+          <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#send"/></svg>
+          Publish menu
+        </h2>
+      </div>
+      {% if kind == 'basic_roles' %}
+        <p class="hint">Members can choose multiple roles from the dropdown.</p>
+      {% else %}
+        <p class="hint">Members choose one role. A separate remove button will also be posted.</p>
+      {% endif %}
+      <p class="hint">Publishing sends a new Discord message using saved settings. Older posts are left in place.</p>
+      <form hx-post="/actions/roles/publish" hx-target="#page-content"
+            hx-confirm="Post this saved menu to the configured channel?">
+        <input type="hidden" name="kind" value="{{ kind }}">
+        <div class="actions">
+          <button type="submit" class="soft">
+            <svg class="icon" width="16" height="16"><use href="/static/img/icons.svg#arrow-right"/></svg>
+            Publish to Discord
+          </button>
+        </div>
+      </form>
+    </section>
+  </div>
+
+  <section class="panel" x-data="{ editRoleId: '', editDesc: '', editEmoji: '' }">
+    <div class="heading">
+      <h2>
+        <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#tags"/></svg>
+        Menu roles
+      </h2>
+      <span class="badge muted">{{ menu.items|length }} / 25</span>
+    </div>
+
+    {% if menu.items %}
+      {% for item in menu.items %}
+      <div class="row">
+        <div class="grow">
+          <strong>{{ item.emoji }} {{ item.label }}</strong>
+          {% if item.description %}<small>{{ item.description }}</small>{% endif %}
+        </div>
+        <button type="button" class="ghost" aria-label="Edit role"
+                @click="editRoleId = '{{ item.role_id }}'; editDesc = {{ item.description|tojson }}; editEmoji = {{ item.emoji|tojson }}">
+          <svg class="icon" width="16" height="16"><use href="/static/img/icons.svg#pencil"/></svg>
+        </button>
+        <form hx-post="/actions/roles/item" hx-target="#page-content" hx-confirm="Remove this role from the menu?">
+          <input type="hidden" name="kind" value="{{ kind }}">
+          <input type="hidden" name="role" value="{{ item.role_id }}">
+          <input type="hidden" name="remove" value="1">
+          <button type="submit" class="ghost dangerText" aria-label="Remove">
+            <svg class="icon" width="16" height="16"><use href="/static/img/icons.svg#trash-2"/></svg>
+          </button>
+        </form>
+      </div>
+      {% endfor %}
+    {% else %}
+      <div class="empty">Add your first role.</div>
+    {% endif %}
+
+    <form hx-post="/actions/roles/item" hx-target="#page-content">
+      <input type="hidden" name="kind" value="{{ kind }}">
+      <label class="field">Assignable role
+        <select name="role" x-model="editRoleId" required>
+          <option value="">Select role…</option>
+          {% for r in dir.assignable_roles %}
+          <option value="{{ r.id }}">{{ r.name }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <label class="field">Description
+        <input name="description" type="text" maxlength="100" x-model="editDesc">
+      </label>
+      <label class="field">Emoji or custom Discord emoji
+        <input name="emoji" type="text" maxlength="64" x-model="editEmoji">
+      </label>
+      <p class="hint">Only roles the bot can assign are shown. Saving an existing role updates it.</p>
+      <div class="actions">
+        <button type="submit" class="primary">
+          <svg class="icon" width="16" height="16"><use href="/static/img/icons.svg#check"/></svg>
+          Add or update role
+        </button>
+      </div>
+    </form>
+
+    {% if menu.items %}
+    <form hx-post="/actions/roles/clear" hx-target="#page-content" hx-confirm="Clear every option from this menu?">
+      <input type="hidden" name="kind" value="{{ kind }}">
+      <div class="actions">
+        <button type="submit" class="danger">
+          <svg class="icon" width="16" height="16"><use href="/static/img/icons.svg#trash-2"/></svg>
+          Clear role list
+        </button>
+      </div>
+    </form>
+    {% endif %}
+  </section>
+</div>
