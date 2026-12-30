@@ -5,6 +5,8 @@ import ctypes
 import gc
 import hashlib
 import io
+import logging
+from datetime import date
 import math
 import os
 import re
@@ -34,6 +36,8 @@ from bot_functions.ui import ACCENT_PRIMARY, OwnedLayoutView, v2_card
 # ==============================================================================
 # CANVAS & DESIGN CONSTANTS (1400 x 1120px, 5:4 aspect ratio, 2x supersampled)
 # ==============================================================================
+
+_log = logging.getLogger(__name__)
 
 CARD_WIDTH = 1400
 CARD_HEIGHT = 1120
@@ -174,6 +178,7 @@ DEFAULT_CARD_PREFS = {
     "panel_track_color": None,
     "panel_fill_color": None,
     "panel_border_color": None,
+    "rank_pill_color": None,
     "bar_style": "rounded",
     "show_messages": True,
     "show_voice": True,
@@ -186,6 +191,10 @@ DEFAULT_CARD_PREFS = {
     "bg_dominant_color": None,
 }
 
+_CARD_COLOR_KEYS = tuple(
+    key for key in DEFAULT_CARD_PREFS if key.endswith("_color") and key != "bg_dominant_color"
+)
+
 HEX_RE = re.compile(r"^#?([0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
 
 
@@ -194,7 +203,7 @@ HEX_RE = re.compile(r"^#?([0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
 # ==============================================================================
 
 def _normalize_hex(val: str | None) -> str | None:
-    if not val:
+    if not isinstance(val, str) or not val:
         return None
     m = HEX_RE.match(val.strip())
     if not m:
@@ -263,7 +272,7 @@ def _extract_dominant_color_from_image(img: Image.Image) -> str | None:
     rgba = None
     try:
         rgba = img.convert("RGBA").resize((64, 64), Image.Resampling.BILINEAR)
-        pixels = list(rgba.getdata())
+        pixels = rgba.get_flattened_data() if hasattr(rgba, 'get_flattened_data') else list(rgba.getdata())
     except Exception:
         return None
     finally:
@@ -342,8 +351,8 @@ def _resolve_palette(
 ) -> dict:
     """Resolve card colour palette using priority: manual -> active bg -> avatar -> deep purple."""
     theme_name = prefs.get("theme", "auto")
-    bg_override = prefs.get("bg_color")
-    accent_override = prefs.get("accent_color")
+    bg_override = _normalize_hex(prefs.get("bg_color"))
+    accent_override = _normalize_hex(prefs.get("accent_color"))
 
     # 1. Manually selected custom card colour or explicit preset theme
     if bg_override:
@@ -563,8 +572,21 @@ def _build_char_runs(text: str, primary_font, size: int):
     return items
 
 
+def _font_runs(items):
+    run = []
+    active = None
+    for ch, font in items:
+        if run and active is not font:
+            yield "".join(run), active
+            run = []
+        active = font
+        run.append(ch)
+    if run:
+        yield "".join(run), active
+
+
 def _measure_runs(draw: ImageDraw.ImageDraw, items) -> float:
-    return sum(draw.textlength(ch, font=f) for ch, f in items)
+    return sum(draw.textlength(text, font=font) for text, font in _font_runs(items))
 
 
 def _draw_centered_text_auto(
@@ -605,20 +627,9 @@ def _draw_centered_text_auto(
     x = int(round(cx - total_w / 2))
     y = int(round(cy - text_h / 2 - bbox[1]))
 
-    run_chars = []
-    run_font = None
-    for ch, f in items:
-        if f is run_font:
-            run_chars.append(ch)
-        else:
-            if run_chars and run_font is not None:
-                seg = "".join(run_chars)
-                draw.text((x, y), seg, font=run_font, fill=fill)
-                x += int(round(draw.textlength(seg, font=run_font)))
-            run_chars = [ch]
-            run_font = f
-    if run_chars and run_font is not None:
-        draw.text((x, y), "".join(run_chars), font=run_font, fill=fill)
+    for segment, font in _font_runs(items):
+        draw.text((x, y), segment, font=font, fill=fill)
+        x += int(round(draw.textlength(segment, font=font)))
 
 
 # ==============================================================================
@@ -832,7 +843,7 @@ def get_rank_cache_stats() -> dict:
 
 
 def _bg_full_path(filename: str | None) -> Path | None:
-    if not filename or Path(filename).name != filename:
+    if not isinstance(filename, str) or filename in ("", ".", "..") or Path(filename).name != filename:
         return None
     return BG_STORAGE_DIR / filename
 
@@ -927,7 +938,7 @@ async def _fetch_asset_cached(
 
     existing_task = _inflight_downloads.get(cache_key)
     if existing_task is not None:
-        return await existing_task
+        return await asyncio.shield(existing_task)
 
     async def _download() -> tuple[bytes | None, str | None]:
         data: bytes | None = None
@@ -964,7 +975,7 @@ async def _fetch_asset_cached(
 
     task = asyncio.create_task(_download())
     _inflight_downloads[cache_key] = task
-    return await task
+    return await asyncio.shield(task)
 
 
 # ==============================================================================
@@ -988,7 +999,9 @@ async def get_card_prefs(user_id: int) -> dict:
     if doc:
         for key in DEFAULT_CARD_PREFS:
             if key in doc:
-                prefs[key] = doc[key]
+                prefs[key] = _normalize_hex(doc[key]) if key.endswith("_color") else doc[key]
+        if not isinstance(prefs["theme"], str) or prefs["theme"] not in _THEME_LABELS:
+            prefs["theme"] = "auto"
         # Existing users without a saved blend mode keep Overlay to preserve prior appearance
         if doc.get("bg_blend_mode") not in BG_BLEND_MODES:
             prefs["bg_blend_mode"] = "overlay"
@@ -1014,13 +1027,13 @@ async def save_card_prefs(
     show_joined: bool | None = None,
     show_birthday: bool | None = None,
     show_avatar_decoration: bool | None = None,
+    rank_pill_color: str | None = None,
 ) -> tuple[bool, str]:
     db = get_db()
     if db is None:
         return False, "MongoDB is not connected."
 
-    prefs = await get_card_prefs(user_id)
-
+    prefs = {}
     for key, val, label in (
         ("accent_color", accent_color, "#bf8af5"),
         ("bg_color", bg_color, "#351747"),
@@ -1031,29 +1044,24 @@ async def save_card_prefs(
         ("panel_track_color", panel_track_color, "#ffffff29"),
         ("panel_fill_color", panel_fill_color, "#00000024"),
         ("panel_border_color", panel_border_color, "#ffffff5a"),
+        ("rank_pill_color", rank_pill_color, "#bf8af59b"),
     ):
-        if val is not None:
+        # An empty modal field clears the override. Omitted arguments preserve it.
+        if val == "":
+            prefs[key] = None
+        elif val is not None:
             norm = _normalize_hex(val)
             if not norm:
-                return False, f"Invalid `{key}`. Use a 6- or 8-digit hex code like `{label}` or `{label}80`."
+                return False, f"Invalid `{key}`. Use a 6- or 8-digit hex code like `{label[:7]}` or `{label[:7]}80`."
             prefs[key] = norm
 
     if theme is not None:
+        if theme not in _THEME_LABELS:
+            return False, "Unknown rank card theme."
         prefs["theme"] = theme
         if theme != "custom":
-            for clear_key, passed_val in (
-                ("accent_color", accent_color),
-                ("bg_color", bg_color),
-                ("panel_icon_color", panel_icon_color),
-                ("panel_text_color", panel_text_color),
-                ("panel_numbers_color", panel_numbers_color),
-                ("panel_bar_color", panel_bar_color),
-                ("panel_track_color", panel_track_color),
-                ("panel_fill_color", panel_fill_color),
-                ("panel_border_color", panel_border_color),
-            ):
-                if passed_val is None:
-                    prefs[clear_key] = None
+            for key in _CARD_COLOR_KEYS:
+                prefs.setdefault(key, None)
 
     if bg_blend_mode is not None:
         mode = bg_blend_mode.strip().lower()
@@ -1074,10 +1082,12 @@ async def save_card_prefs(
     if show_avatar_decoration is not None:
         prefs["show_avatar_decoration"] = show_avatar_decoration
 
-    update_fields = {"type": "card", "user_id": user_id, **prefs}
+    update = {"$set": {"type": "card", "user_id": user_id, **prefs}}
+    if "bg_blend_mode" not in prefs:
+        update["$setOnInsert"] = {"bg_blend_mode": DEFAULT_CARD_PREFS["bg_blend_mode"]}
     await db[COLLECTION_NAME].update_one(
         {"_id": _card_doc_id(user_id)},
-        {"$set": update_fields},
+        update,
         upsert=True,
     )
     return True, "Updated your rank card settings! Run `/rank` to preview."
@@ -1110,13 +1120,26 @@ def _compress_background_sync(raw_bytes: bytes) -> tuple[bytes, str | None]:
         src_buf.close()
 
 
+# A bounded set of locks serializes competing background writes without retaining users.
+_background_locks = tuple(asyncio.Lock() for _ in range(64))
+
+
+def _background_lock(user_id: int) -> asyncio.Lock:
+    return _background_locks[(user_id ^ (user_id >> 22)) % len(_background_locks)]
+
+
 async def save_card_background(user_id: int, attachment: discord.Attachment | None) -> tuple[bool, str]:
+    async with _background_lock(user_id):
+        return await _save_card_background(user_id, attachment)
+
+
+async def _save_card_background(user_id: int, attachment: discord.Attachment | None) -> tuple[bool, str]:
     db = get_db()
     if db is None:
         return False, "MongoDB is not connected."
 
-    prefs = await get_card_prefs(user_id)
-    old_bg_file = prefs.get("bg_file")
+    old_bg_file = (await get_card_prefs(user_id)).get("bg_file")
+    prefs = {}
 
     if attachment is None:
         prefs["bg_file"] = None
@@ -1127,6 +1150,7 @@ async def save_card_background(user_id: int, attachment: discord.Attachment | No
             {"_id": _card_doc_id(user_id)},
             {
                 "$set": {"type": "card", "user_id": user_id, **prefs},
+                "$setOnInsert": {"bg_blend_mode": DEFAULT_CARD_PREFS["bg_blend_mode"]},
                 "$unset": {"bg_jpeg": ""},
             },
             upsert=True,
@@ -1140,7 +1164,7 @@ async def save_card_background(user_id: int, attachment: discord.Attachment | No
 
     ctype = (attachment.content_type or "").lower()
     fname = attachment.filename.lower()
-    if not (ctype.startswith("image/") or fname.endswith((".png", ".jpg", ".jpeg", ".webp"))):
+    if not (ctype.startswith("image/") or fname.endswith((".png", ".apng", ".jpg", ".jpeg", ".webp"))):
         return False, "Please upload a valid PNG, JPG, or WebP image."
 
     raw: bytes | None = None
@@ -1151,6 +1175,8 @@ async def save_card_background(user_id: int, attachment: discord.Attachment | No
     db_saved = False
     try:
         raw = await attachment.read()
+        if len(raw) > MAX_BG_UPLOAD_BYTES:
+            return False, "Image is too large. Please upload an image under **5 MB**."
         async with _image_semaphore:
             compressed, dominant_color = await _run_image_job(_compress_background_sync, raw)
         raw = None  # Release original upload buffer immediately before writing to disk
@@ -1165,12 +1191,14 @@ async def save_card_background(user_id: int, attachment: discord.Attachment | No
             {"_id": _card_doc_id(user_id)},
             {
                 "$set": {"type": "card", "user_id": user_id, **prefs},
+                "$setOnInsert": {"bg_blend_mode": DEFAULT_CARD_PREFS["bg_blend_mode"]},
                 "$unset": {"bg_jpeg": ""},
             },
             upsert=True,
         )
         db_saved = True
         _bg_cache.delete_prefix(f"{user_id}:")
+        _bg_pending_delete.discard(new_bg_file)
         _bg_cache.set(f"{user_id}:{new_bg_file}", compressed, dominant_color)
         if old_bg_file and old_bg_file != new_bg_file:
             await asyncio.to_thread(_delete_bg_file_safe, old_bg_file)
@@ -1178,13 +1206,19 @@ async def save_card_background(user_id: int, attachment: discord.Attachment | No
     except Exception as e:
         if not db_saved and new_bg_file and new_bg_file != old_bg_file:
             await asyncio.to_thread(_delete_bg_file_safe, new_bg_file)
-        return False, f"Could not process that image: `{e}`"
+        _log.warning("Rank background upload failed (%s)", type(e).__name__)
+        return False, "Could not save that background. Check the image and try again."
     finally:
         raw = None
         compressed = None
 
 
 async def reset_card_prefs(user_id: int) -> tuple[bool, str]:
+    async with _background_lock(user_id):
+        return await _reset_card_prefs(user_id)
+
+
+async def _reset_card_prefs(user_id: int) -> tuple[bool, str]:
     db = get_db()
     if db is None:
         return False, "MongoDB is not connected."
@@ -1196,7 +1230,7 @@ async def reset_card_prefs(user_id: int) -> tuple[bool, str]:
     await db[COLLECTION_NAME].delete_one({"_id": _card_doc_id(user_id)})
     _bg_cache.delete_prefix(f"{user_id}:")
     await asyncio.to_thread(_delete_bg_file_safe, old_bg_file)
-    return True, "Reset your rank card back to the default **Deep Purple** theme."
+    return True, "Reset your rank card back to the default **Auto** theme."
 
 
 # ==============================================================================
@@ -1433,14 +1467,15 @@ _RANK_PILL_UNRANKED_FG = (228, 232, 240, 255)
 def _rank_pill_colors(
     rank: int | None,
     accent_rgb: tuple[int, int, int],
+    pill_rgba: tuple[int, int, int, int] | None = None,
 ) -> tuple[tuple[int, int, int, int], tuple[int, int, int, int]]:
     """Return matte (bg_rgba, text_rgba) for a Rank pill, independent of card background alpha."""
     if rank is None or rank <= 0:
         return _RANK_PILL_UNRANKED_BG, _RANK_PILL_UNRANKED_FG
     if rank in _RANK_PILL_TOP3:
         return _RANK_PILL_TOP3[rank]
-    ar, ag, ab = int(accent_rgb[0]), int(accent_rgb[1]), int(accent_rgb[2])
-    bg = (ar, ag, ab, 155)
+    bg = pill_rgba if pill_rgba is not None else (*accent_rgb, 155)
+    ar, ag, ab = bg[:3]
     lum = 0.299 * ar + 0.587 * ag + 0.114 * ab
     fg = (20, 24, 32, 255) if lum >= 170 else (255, 255, 255, 255)
     return bg, fg
@@ -1454,10 +1489,11 @@ def _draw_rank_pill(
     s: int,
     rank: int | None,
     accent_rgb: tuple[int, int, int],
+    pill_rgba: tuple[int, int, int, int] | None = None,
 ) -> None:
     """Draw a compact matte rounded Rank pill beside the panel heading without overlapping the level number."""
     label = f"#{rank:,}" if (rank is not None and rank > 0) else "Unranked"
-    bg_rgba, fg_rgba = _rank_pill_colors(rank, accent_rgb)
+    bg_rgba, fg_rgba = _rank_pill_colors(rank, accent_rgb, pill_rgba)
 
     probe = ImageDraw.Draw(target)
     gap_left = int(round(14 * s))
@@ -1468,7 +1504,7 @@ def _draw_rank_pill(
         gap_left = int(round(8 * s))
         gap_right = int(round(8 * s))
         avail_w = level_start_x - heading_end_x - gap_left - gap_right
-    if avail_w <= 0:
+    if avail_w < 12 * s:
         return
 
     # 70-75% of 30px panel heading -> default 22px (73.3%), semibold (weight 600), adaptive down to 13px
@@ -1500,9 +1536,9 @@ def _draw_rank_pill(
             chosen_h = int(round(24 * s))
             chosen_tw = probe.textlength(label, font=chosen_font)
 
-    pill_w = max(int(round(chosen_tw + chosen_pad_x * 2)), chosen_h)
+    pill_w = min(avail_w, max(int(round(chosen_tw + chosen_pad_x * 2)), chosen_h))
     pill_h = chosen_h
-    pill_r = pill_h // 2
+    pill_r = min(pill_w, pill_h) // 2
 
     x0 = heading_end_x + gap_left
     max_x0 = level_start_x - gap_right - pill_w
@@ -1520,7 +1556,14 @@ def _draw_rank_pill(
     try:
         od = ImageDraw.Draw(overlay)
         od.rounded_rectangle((0, 0, pill_w - 1, pill_h - 1), radius=pill_r, fill=bg_rgba)
-        od.text((tx, ty), label, font=chosen_font, fill=fg_rgba)
+        if chosen_tw <= pill_w - 2 * chosen_pad_x + 1:
+            od.text((tx, ty), label, font=chosen_font, fill=fg_rgba)
+        else:
+            inner_w = max(1, pill_w - min(2 * chosen_pad_x, pill_w // 3))
+            with Image.new("RGBA", (math.ceil(chosen_tw), pill_h)) as line:
+                ImageDraw.Draw(line).text((0, ty), label, font=chosen_font, fill=fg_rgba)
+                with line.resize((inner_w, pill_h), Image.Resampling.LANCZOS) as fitted_line:
+                    overlay.alpha_composite(fitted_line, ((pill_w - inner_w) // 2, 0))
         target.alpha_composite(overlay, (x0, y0))
     finally:
         overlay.close()
@@ -1552,6 +1595,7 @@ def _draw_stat_panel(
     panel_fill_rgba: tuple[int, int, int, int] | None = None,
     panel_border_rgba: tuple[int, int, int, int] | None = None,
     panel_track_rgba: tuple[int, int, int, int] | None = None,
+    pill_rgba: tuple[int, int, int, int] | None = None,
 ) -> None:
     rad = PANEL_RADIUS * s
     pad_x = PANEL_PAD_X * s
@@ -1607,7 +1651,6 @@ def _draw_stat_panel(
         f_head = _load_font(30 * s, weight="bold")
         f_lvl = _load_font(36 * s, weight="bold")
         f_label = _load_font(26 * s, weight="semibold")
-        f_val = _load_font(26 * s, weight="semibold")
 
         numbers_rgba = _to_rgba(numbers_rgb if numbers_rgb is not None else primary_rgb, 255)
         head_rgba = _to_rgba(primary_rgb, 255)
@@ -1659,24 +1702,36 @@ def _draw_stat_panel(
                 s=s,
                 rank=rank,
                 accent_rgb=fill_bar_rgba[:3],
+                pill_rgba=pill_rgba,
             )
 
         fdraw.line([(ix0, sep1_y), (ix1, sep1_y)], fill=sep_rgba, width=sep_w)
 
-        # Row 2: Messages Sent / Time Spent in Voice (value always white)
-        if label_rgba[3] > 0:
-            fdraw.text((ix0, _vy(r2_yc, row2_label, f_label)), row2_label, font=f_label, fill=label_rgba)
-        r2w = int(round(fdraw.textlength(row2_value, font=f_val)))
-        fdraw.text((ix1 - r2w, _vy(r2_yc, row2_value, f_val)), row2_value, font=f_val, fill=numbers_rgba)
+        def draw_value_row(yc: int, label: str, value: str) -> None:
+            if label_rgba[3] > 0:
+                fdraw.text((ix0, _vy(yc, label, f_label)), label, font=f_label, fill=label_rgba)
+            if not numbers_rgba[3]:
+                return
+            available = ix1 - ix0 - math.ceil(fdraw.textlength(label, font=f_label)) - 18 * s
+            if available <= 0:
+                return
+            font = f_label
+            for size in range(26, 13, -1):
+                font = _load_font(size * s, weight="semibold")
+                width = math.ceil(fdraw.textlength(value, font=font))
+                if width <= available:
+                    fdraw.text((ix1 - width, _vy(yc, value, font)), value, font=font, fill=numbers_rgba)
+                    return
+            # Keep the full numeric value even with an unusually wide fallback font.
+            height = 40 * s
+            with Image.new("RGBA", (width, height)) as line:
+                ImageDraw.Draw(line).text((0, _vy(height // 2, value, font)), value, font=font, fill=numbers_rgba)
+                with line.resize((available, height), Image.Resampling.LANCZOS) as fitted:
+                    fg.alpha_composite(fitted, (ix1 - available, yc - height // 2))
 
+        draw_value_row(r2_yc, row2_label, row2_value)
         fdraw.line([(ix0, sep2_y), (ix1, sep2_y)], fill=sep_rgba, width=sep_w)
-
-        # Row 3: Experience (value always white)
-        exp_lbl = "Experience"
-        if label_rgba[3] > 0:
-            fdraw.text((ix0, _vy(r3_yc, exp_lbl, f_label)), exp_lbl, font=f_label, fill=label_rgba)
-        r3w = int(round(fdraw.textlength(row3_value, font=f_val)))
-        fdraw.text((ix1 - r3w, _vy(r3_yc, row3_value, f_val)), row3_value, font=f_val, fill=numbers_rgba)
+        draw_value_row(r3_yc, "Experience", row3_value)
 
         panel.alpha_composite(fg)
 
@@ -1930,12 +1985,16 @@ def _render_card_sync(
         panel_fill_rgba = None
         panel_border_rgba = None
         panel_track_rgba = None
+        pill_rgba = None
         if prefs.get("theme") == "custom":
             custom_icon_rgba = _hex_to_rgba(_normalize_hex(prefs.get("panel_icon_color")) or "#ffffffff")
             custom_text_rgba = _hex_to_rgba(_normalize_hex(prefs.get("panel_text_color")) or "#ffffffff")
             custom_numbers_rgba = _hex_to_rgba(_normalize_hex(prefs.get("panel_numbers_color")) or "#ffffffff")
             custom_bar_rgba = _hex_to_rgba(_normalize_hex(prefs.get("panel_bar_color")) or "#ffffffff")
             panel_track_rgba = _hex_to_rgba(_normalize_hex(prefs.get("panel_track_color")) or "#ffffff29")
+            pill_hex = _normalize_hex(prefs.get("rank_pill_color"))
+            if pill_hex:
+                pill_rgba = _hex_to_rgba(pill_hex)
             if _normalize_hex(prefs.get("panel_fill_color")):
                 panel_fill_rgba = _hex_to_rgba(_normalize_hex(prefs.get("panel_fill_color")))
             if _normalize_hex(prefs.get("panel_border_color")):
@@ -2020,7 +2079,7 @@ def _render_card_sync(
                 row2_label="Messages & Voice",
                 row2_value=f"{stats['messages']:,}  •  {stats['voice_time']}",
                 row3_value=t_xp_str,
-                pct=t["pct"],
+                pct=100 if t["at_max"] else t["pct"],
                 icon_type="chat",
                 accent_rgb=chat_icon_rgb,
                 border_rgb=border_rgb,
@@ -2042,7 +2101,7 @@ def _render_card_sync(
                 row2_label="Messages Sent",
                 row2_value=f"{stats['messages']:,}",
                 row3_value=c_xp_str,
-                pct=c["pct"],
+                pct=100 if c["at_max"] else c["pct"],
                 icon_type="chat",
                 accent_rgb=chat_icon_rgb,
                 border_rgb=border_rgb,
@@ -2053,6 +2112,7 @@ def _render_card_sync(
                 numbers_rgb=panel_numbers_rgb,
                 rank=stats.get("chat_rank"),
                 show_rank_pill=True,
+                pill_rgba=pill_rgba,
                 panel_fill_rgba=panel_fill_rgba,
                 panel_border_rgba=panel_border_rgba,
                 panel_track_rgba=panel_track_rgba,
@@ -2066,7 +2126,7 @@ def _render_card_sync(
                 row2_label="Time Spent in Voice",
                 row2_value=stats["voice_time"],
                 row3_value=v_xp_str,
-                pct=v["pct"],
+                pct=100 if v["at_max"] else v["pct"],
                 icon_type="voice",
                 accent_rgb=voice_icon_rgb,
                 border_rgb=border_rgb,
@@ -2077,6 +2137,7 @@ def _render_card_sync(
                 numbers_rgb=panel_numbers_rgb,
                 rank=stats.get("voice_rank"),
                 show_rank_pill=True,
+                pill_rgba=pill_rgba,
                 panel_fill_rgba=panel_fill_rgba,
                 panel_border_rgba=panel_border_rgba,
                 panel_track_rgba=panel_track_rgba,
@@ -2089,7 +2150,7 @@ def _render_card_sync(
                 row2_label="Messages Sent",
                 row2_value=f"{stats['messages']:,}",
                 row3_value=c_xp_str,
-                pct=c["pct"],
+                pct=100 if c["at_max"] else c["pct"],
                 icon_type="chat",
                 accent_rgb=chat_icon_rgb,
                 border_rgb=border_rgb,
@@ -2100,6 +2161,7 @@ def _render_card_sync(
                 numbers_rgb=panel_numbers_rgb,
                 rank=stats.get("chat_rank"),
                 show_rank_pill=True,
+                pill_rgba=pill_rgba,
                 panel_fill_rgba=panel_fill_rgba,
                 panel_border_rgba=panel_border_rgba,
                 panel_track_rgba=panel_track_rgba,
@@ -2111,7 +2173,7 @@ def _render_card_sync(
                 row2_label="Time Spent in Voice",
                 row2_value=stats["voice_time"],
                 row3_value=v_xp_str,
-                pct=v["pct"],
+                pct=100 if v["at_max"] else v["pct"],
                 icon_type="voice",
                 accent_rgb=voice_icon_rgb,
                 border_rgb=border_rgb,
@@ -2122,6 +2184,7 @@ def _render_card_sync(
                 numbers_rgb=panel_numbers_rgb,
                 rank=stats.get("voice_rank"),
                 show_rank_pill=True,
+                pill_rgba=pill_rgba,
                 panel_fill_rgba=panel_fill_rgba,
                 panel_border_rgba=panel_border_rgba,
                 panel_track_rgba=panel_track_rgba,
@@ -2162,9 +2225,9 @@ async def _load_custom_background(user_id: int, prefs: dict, db) -> tuple[bytes 
         try:
             data = await asyncio.to_thread(_read_bg_file_sync, bg_file)
         except Exception:
-            _release_bg_ref(bg_file)
             return None, None, None
-        _release_bg_ref(bg_file)
+        finally:
+            _release_bg_ref(bg_file)
 
         if data:
             if not dominant_color:
@@ -2172,7 +2235,7 @@ async def _load_custom_background(user_id: int, prefs: dict, db) -> tuple[bytes 
                     dominant_color = await _run_image_job(_extract_dominant_color, data)
                 if dominant_color:
                     await db[COLLECTION_NAME].update_one(
-                        {"_id": _card_doc_id(user_id)},
+                        {"_id": _card_doc_id(user_id), "bg_file": bg_file},
                         {"$set": {"bg_dominant_color": dominant_color}},
                     )
                     prefs["bg_dominant_color"] = dominant_color
@@ -2180,12 +2243,20 @@ async def _load_custom_background(user_id: int, prefs: dict, db) -> tuple[bytes 
             return data, dominant_color, bg_file
         return None, None, None
 
+    async with _background_lock(user_id):
+        return await _migrate_legacy_background(user_id, prefs, db)
+
+
+async def _migrate_legacy_background(user_id: int, prefs: dict, db) -> tuple[bytes | None, str | None, str | None]:
     # Seamless one-time migration for legacy docs that still store raw bg_jpeg bytes in MongoDB
     legacy = await db[COLLECTION_NAME].find_one(
-        {"_id": _card_doc_id(user_id), "bg_jpeg": {"$type": "binData"}},
-        projection={"bg_jpeg": 1},
+        {"_id": _card_doc_id(user_id)},
+        projection={"bg_jpeg": 1, "bg_file": 1, "bg_dominant_color": 1},
     )
-    if not legacy or not legacy.get("bg_jpeg"):
+    if legacy and legacy.get("bg_file"):
+        prefs.update({key: legacy.get(key) for key in ("bg_file", "bg_dominant_color")})
+        return await _load_custom_background(user_id, prefs, db)
+    if not legacy or not isinstance(legacy.get("bg_jpeg"), (bytes, bytearray)) or not legacy["bg_jpeg"]:
         return None, None, None
 
     legacy_bytes: bytes = bytes(legacy["bg_jpeg"])
@@ -2195,7 +2266,7 @@ async def _load_custom_background(user_id: int, prefs: dict, db) -> tuple[bytes 
         async with _image_semaphore:
             dominant_color = await _run_image_job(_extract_dominant_color, legacy_bytes)
         await db[COLLECTION_NAME].update_one(
-            {"_id": _card_doc_id(user_id)},
+            {"_id": _card_doc_id(user_id), "bg_jpeg": {"$type": "binData"}, "bg_file": None},
             {
                 "$set": {
                     "bg_file": new_bg_file,
@@ -2214,6 +2285,19 @@ async def _load_custom_background(user_id: int, prefs: dict, db) -> tuple[bytes 
         return legacy_bytes, dominant_color, new_bg_file
     except Exception:
         return legacy_bytes, None, None
+
+
+def _birthday_label(entry: dict | None) -> str | None:
+    if not isinstance(entry, dict) or entry.get("privacy", False):
+        return None
+    try:
+        month, day = int(entry["month"]), int(entry["day"])
+        year = int(entry["year"]) if entry.get("year") else None
+        date(year if year is not None else 2000, month, day)
+    except (KeyError, TypeError, ValueError, OverflowError):
+        return None
+    suffix = "th" if 11 <= day <= 13 else {1: "st", 2: "nd", 3: "rd"}.get(day % 10, "th")
+    return f"{day}{suffix} {MONTH_FULL[month]}" + (f" {year}" if year else "")
 
 
 async def generate_rank_card_file(
@@ -2240,30 +2324,30 @@ async def generate_rank_card_file(
     c_prog = get_progress("chat", chat_xp)
     v_prog = get_progress("voice", voice_xp)
 
-    # Pull birthday from existing "birthday" collection if saved & not private
-    # Format: <Ordinal Date> <Full Month> [<Full Year if added>]
+    prefs = await get_card_prefs(member.id)
     bday_str = None
-    bday_doc = await db["birthday"].find_one({"_id": "users"})
-    if bday_doc:
-        entry = bday_doc.get("entries", {}).get(str(member.id))
-        if entry and not entry.get("privacy", False):
-            mo = int(entry.get("month", 0))
-            dy = int(entry.get("day", 0))
-            if 1 <= mo <= 12 and 1 <= dy <= 31:
-                if 11 <= (dy % 100) <= 13:
-                    suffix = "th"
-                else:
-                    suffix = {1: "st", 2: "nd", 3: "rd"}.get(dy % 10, "th")
-                yr = entry.get("year")
-                bday_str = f"{dy}{suffix} {MONTH_FULL[mo]}" + (f" {int(yr)}" if yr else "")
+    if prefs.get("show_birthday", True):
+        birthday = await db["birthday"].find_one(
+            {"_id": "users"}, projection={f"entries.{member.id}": 1, "_id": 0}
+        )
+        entries = (birthday or {}).get("entries")
+        if isinstance(entries, dict):
+            bday_str = _birthday_label(entries.get(str(member.id)))
+
+    if get_display_mode() == "overall" or view in ("total", "overall"):
+        effective_view = "total"
+    elif view in ("chat", "voice"):
+        effective_view = view
+    else:
+        effective_view = "chat_voice"
 
     chat_rank: int | None = None
     voice_rank: int | None = None
-    if view == "chat":
+    if effective_view == "chat":
         chat_rank = await get_leaderboard_rank("chat", chat_xp, guild=member.guild)
-    elif view == "voice":
+    elif effective_view == "voice":
         voice_rank = await get_leaderboard_rank("voice", voice_xp, guild=member.guild)
-    elif view != "total":
+    elif effective_view == "chat_voice":
         chat_rank, voice_rank = await asyncio.gather(
             get_leaderboard_rank("chat", chat_xp, guild=member.guild),
             get_leaderboard_rank("voice", voice_xp, guild=member.guild),
@@ -2280,7 +2364,6 @@ async def generate_rank_card_file(
         "birthday": bday_str,
     }
 
-    prefs = await get_card_prefs(member.id)
     need_auto_color = (prefs.get("theme", "auto") == "auto") and not prefs.get("bg_color")
 
     avatar_bytes: bytes | None = None
@@ -2323,7 +2406,9 @@ async def generate_rank_card_file(
                     extract_color=need_auto_color,
                 )
 
+        fetch_attempted = False
         if not active_bg_bytes and bot is not None:
+            fetch_attempted = True
             try:
                 fetched_user = await bot.fetch_user(member.id)
                 if fetched_user.banner is not None:
@@ -2342,7 +2427,7 @@ async def generate_rank_card_file(
         if prefs.get("show_avatar_decoration", True):
             deco_asset = getattr(member, "guild_avatar_decoration", None) or getattr(member, "avatar_decoration", None)
             if deco_asset is None and bot is not None:
-                if fetched_user is None:
+                if not fetch_attempted:
                     try:
                         fetched_user = await bot.fetch_user(member.id)
                     except Exception:
@@ -2357,16 +2442,6 @@ async def generate_rank_card_file(
                     format_name="png",
                     extract_color=False,
                 )
-
-        display_mode = get_display_mode()
-        if display_mode == "overall":
-            effective_view = "total"
-        elif view in ("auto", "all", "total"):
-            effective_view = "chat_voice"
-        elif view in ("chat", "voice"):
-            effective_view = view
-        else:
-            effective_view = "chat_voice"
 
         display_name = getattr(member, "nick", None) or member.display_name or member.name
 
@@ -2407,134 +2482,72 @@ _THEME_LABELS = {
     "custom": "Custom Colors",
 }
 
-_STAT_PILL_OPTIONS = [
-    ("Birthday", "show_birthday"),
-]
 
-
-class RankCardColorsModal(discord.ui.Modal, title="Custom Rank Card Colors"):
-    bg_input = discord.ui.TextInput(
-        label="Accent Color (#RRGGBB or #RRGGBBAA)",
-        placeholder="#351747 or #351747cc",
-        required=False,
-        max_length=9,
-    )
-    icon_input = discord.ui.TextInput(
-        label="Icon Color (#RRGGBB or #RRGGBBAA)",
-        placeholder="#ffffffff",
-        required=False,
-        max_length=9,
-    )
-    text_input = discord.ui.TextInput(
-        label="Text Color (#RRGGBB or #RRGGBBAA)",
-        placeholder="#ffffffff",
-        required=False,
-        max_length=9,
-    )
-    numbers_input = discord.ui.TextInput(
-        label="Numbers Color (#RRGGBB or #RRGGBBAA)",
-        placeholder="#ffffffff",
-        required=False,
-        max_length=9,
-    )
-    bar_input = discord.ui.TextInput(
-        label="XP Bar Color (#RRGGBB or #RRGGBBAA)",
-        placeholder="#ffffffff",
-        required=False,
-        max_length=9,
-    )
+class _CardColorModal(discord.ui.Modal):
+    """Validate a complete modal before applying any of its inputs to the draft."""
 
     def __init__(self, parent_view: "RankCardSetView"):
         super().__init__()
         self.parent_view = parent_view
-        if parent_view.draft.get("bg_color"):
-            self.bg_input.default = _normalize_hex(parent_view.draft["bg_color"]) or parent_view.draft["bg_color"]
-        self.icon_input.default = _normalize_hex(parent_view.draft.get("panel_icon_color")) or "#ffffffff"
-        self.text_input.default = _normalize_hex(parent_view.draft.get("panel_text_color")) or "#ffffffff"
-        self.numbers_input.default = _normalize_hex(parent_view.draft.get("panel_numbers_color")) or "#ffffffff"
-        self.bar_input.default = _normalize_hex(parent_view.draft.get("panel_bar_color")) or "#ffffffff"
+        self.revision = parent_view.revision
+        self.fields: dict[str, tuple[str, discord.ui.TextInput]] = {}
+
+    def _color_field(
+        self, key: str, label: str, placeholder: str, fallback: str | None = None,
+        *, description: str | None = None,
+    ) -> discord.ui.TextInput:
+        field = discord.ui.TextInput(
+            default=_normalize_hex(self.parent_view.draft.get(key)) or fallback,
+            placeholder=placeholder, required=False, max_length=9,
+        )
+        self.fields[key] = (label, field)
+        self.add_item(discord.ui.Label(text=label, component=field, description=description))
+        return field
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
-        fields = (
-            ("bg_color", self.bg_input.value.strip(), "accent color", "#351747"),
-            ("panel_icon_color", self.icon_input.value.strip(), "icon color", "#ffffff"),
-            ("panel_text_color", self.text_input.value.strip(), "text color", "#ffffff"),
-            ("panel_numbers_color", self.numbers_input.value.strip(), "numbers color", "#ffffff"),
-            ("panel_bar_color", self.bar_input.value.strip(), "XP bar color", "#ffffff"),
-        )
-        for key, raw, label, example in fields:
-            if raw:
-                norm = _normalize_hex(raw)
-                if not norm:
-                    await interaction.response.send_message(
-                        view=v2_card(
-                            f"❌ Invalid {label}. Use a 6- or 8-digit hex code like `{example}` or `{example}80`.",
-                            accent=discord.Color.red(),
-                        ),
-                        ephemeral=True,
-                    )
-                    return
-                self.parent_view.draft[key] = norm
-            else:
-                self.parent_view.draft[key] = None
+        if not await self.parent_view.accepts_edit(interaction, self.revision):
+            return
+        changes = {}
+        for key, (label, field) in self.fields.items():
+            raw = field.value.strip()
+            normalized = _normalize_hex(raw)
+            if raw and normalized is None:
+                await interaction.response.send_message(
+                    view=v2_card(
+                        f"❌ Invalid {label}. Use a 6- or 8-digit hex code like `#B699FF` or `#B699FF99`.",
+                        accent=discord.Color.red(),
+                    ),
+                    ephemeral=True,
+                )
+                return
+            changes[key] = normalized
 
+        self.parent_view.draft.update(changes)
         self.parent_view.draft["theme"] = "custom"
         self.parent_view._render()
         await interaction.response.edit_message(view=self.parent_view)
 
 
-class RankCardPanelColorsModal(discord.ui.Modal, title="Panel & XP Track Colors"):
-    track_input = discord.ui.TextInput(
-        label="XP Track Color (#RRGGBB or #RRGGBBAA)",
-        placeholder="#ffffff29",
-        required=False,
-        max_length=9,
-    )
-    fill_input = discord.ui.TextInput(
-        label="Panel Fill Color (#RRGGBB or #RRGGBBAA)",
-        placeholder="#00000024",
-        required=False,
-        max_length=9,
-    )
-    border_input = discord.ui.TextInput(
-        label="Panel Border Color (#RRGGBB or #RRGGBBAA)",
-        placeholder="#ffffff5a",
-        required=False,
-        max_length=9,
-    )
-
+class RankCardColorsModal(_CardColorModal, title="Custom Rank Card Colors"):
     def __init__(self, parent_view: "RankCardSetView"):
-        super().__init__()
-        self.parent_view = parent_view
-        self.track_input.default = _normalize_hex(parent_view.draft.get("panel_track_color")) or "#ffffff29"
-        self.fill_input.default = _normalize_hex(parent_view.draft.get("panel_fill_color")) or "#00000024"
-        self.border_input.default = _normalize_hex(parent_view.draft.get("panel_border_color")) or "#ffffff5a"
+        super().__init__(parent_view)
+        self.bg_input = self._color_field("bg_color", "Accent Color", "#351747 or #351747cc")
+        self.icon_input = self._color_field("panel_icon_color", "Icon Color", "#ffffffff", "#ffffffff")
+        self.text_input = self._color_field("panel_text_color", "Text Color", "#ffffffff", "#ffffffff")
+        self.numbers_input = self._color_field("panel_numbers_color", "Numbers Color", "#ffffffff", "#ffffffff")
+        self.bar_input = self._color_field("panel_bar_color", "XP Bar Color", "#ffffffff", "#ffffffff")
 
-    async def on_submit(self, interaction: discord.Interaction) -> None:
-        fields = (
-            ("panel_track_color", self.track_input.value.strip(), "XP track color", "#ffffff29"),
-            ("panel_fill_color", self.fill_input.value.strip(), "panel fill color", "#00000024"),
-            ("panel_border_color", self.border_input.value.strip(), "panel border color", "#ffffff5a"),
+
+class RankCardPanelColorsModal(_CardColorModal, title="Panel, XP Track & Rank Pill Colors"):
+    def __init__(self, parent_view: "RankCardSetView"):
+        super().__init__(parent_view)
+        self.track_input = self._color_field("panel_track_color", "XP Track Color", "#ffffff29", "#ffffff29")
+        self.fill_input = self._color_field("panel_fill_color", "Panel Fill Color", "Blank for the default gradient")
+        self.border_input = self._color_field("panel_border_color", "Panel Border Color", "Blank for the theme border")
+        self.pill_input = self._color_field(
+            "rank_pill_color", "Rank pill color (#4+)", "#B699FF or #B699FF99", "",
+            description="Applies to Chat and Voice. Leave blank to follow the XP bar.",
         )
-        for key, raw, label, example in fields:
-            if raw:
-                norm = _normalize_hex(raw)
-                if not norm:
-                    await interaction.response.send_message(
-                        view=v2_card(
-                            f"❌ Invalid {label}. Use a 6- or 8-digit hex code like `{example}`.",
-                            accent=discord.Color.red(),
-                        ),
-                        ephemeral=True,
-                    )
-                    return
-                self.parent_view.draft[key] = norm
-            else:
-                self.parent_view.draft[key] = None
-
-        self.parent_view.draft["theme"] = "custom"
-        self.parent_view._render()
-        await interaction.response.edit_message(view=self.parent_view)
 
 
 class RankCardSetView(OwnedLayoutView):
@@ -2543,9 +2556,25 @@ class RankCardSetView(OwnedLayoutView):
     def __init__(self, owner_id: int, initial_prefs: dict):
         super().__init__(owner_id=owner_id, timeout=300)
         self.draft = copy.deepcopy(initial_prefs)
+        self.revision = 0
+        self._saving = False
         self._render()
 
+    async def accepts_edit(self, interaction: discord.Interaction, revision: int) -> bool:
+        if self.is_finished() or not self.draft:
+            message = "This panel has closed. Run `/rankcard set` again."
+        elif self._saving:
+            message = "Your rank card is being saved. Please wait."
+        elif revision != self.revision:
+            message = "These settings changed. Open the current panel and try again."
+        else:
+            return True
+        await interaction.response.send_message(message, ephemeral=True)
+        return False
+
     def _render(self) -> None:
+        self.revision += 1
+        revision = self.revision
         self.clear_items()
         theme = self.draft.get("theme", "auto")
         blend_mode = self.draft.get("bg_blend_mode", "fade")
@@ -2559,7 +2588,8 @@ class RankCardSetView(OwnedLayoutView):
         bar_c = _normalize_hex(self.draft.get("panel_bar_color")) or "#ffffffff"
         track_c = _normalize_hex(self.draft.get("panel_track_color")) or "#ffffff29"
         fill_c = _normalize_hex(self.draft.get("panel_fill_color")) or "Default"
-        border_c = _normalize_hex(self.draft.get("panel_border_color")) or "#ffffff5a"
+        border_c = _normalize_hex(self.draft.get("panel_border_color")) or "Default"
+        pill_c = _normalize_hex(self.draft.get("rank_pill_color")) or "Follows XP bar"
         show_bday = bool(self.draft.get("show_birthday", True))
         show_deco = bool(self.draft.get("show_avatar_decoration", True))
 
@@ -2572,8 +2602,12 @@ class RankCardSetView(OwnedLayoutView):
         if theme == "custom":
             summary_lines.append(
                 f"**Custom Colors:** Accent `{bg}` • Icon `{icon_c}` • Text `{text_c}` • Numbers `{nums_c}` • XP Bar `{bar_c}`\n"
-                f"**Panel & Track:** XP Track `{track_c}` • Panel Fill `{fill_c}` • Panel Border `{border_c}`"
+                f"**Panel & Track:** XP Track `{track_c}` • Panel Fill `{fill_c}` • Panel Border `{border_c}`\n"
+                f"**Rank Pill (#4+):** `{pill_c}`\n"
+                "-# Change the pill under **Edit Panel & Track Colors**. The top three and Unranked keep their colors."
             )
+        else:
+            summary_lines.append("-# Select **Custom Colors** to edit the rank pill, panels and XP bar.")
         summary_lines.append("-# Use `/rankcard bg` to upload or remove a custom background image.")
 
         container = discord.ui.Container(accent_color=ACCENT_PRIMARY)
@@ -2598,21 +2632,10 @@ class RankCardSetView(OwnedLayoutView):
         )
 
         async def on_theme(interaction: discord.Interaction) -> None:
+            if not await self.accepts_edit(interaction, revision):
+                return
             chosen = theme_select.values[0]
             self.draft["theme"] = chosen
-            if chosen != "custom":
-                for clear_key in (
-                    "accent_color",
-                    "bg_color",
-                    "panel_icon_color",
-                    "panel_text_color",
-                    "panel_numbers_color",
-                    "panel_bar_color",
-                    "panel_track_color",
-                    "panel_fill_color",
-                    "panel_border_color",
-                ):
-                    self.draft[clear_key] = None
             self._render()
             await interaction.response.edit_message(view=self)
 
@@ -2641,6 +2664,8 @@ class RankCardSetView(OwnedLayoutView):
         )
 
         async def on_blend(interaction: discord.Interaction) -> None:
+            if not await self.accepts_edit(interaction, revision):
+                return
             self.draft["bg_blend_mode"] = blend_select.values[0]
             self._render()
             await interaction.response.edit_message(view=self)
@@ -2660,6 +2685,8 @@ class RankCardSetView(OwnedLayoutView):
         )
 
         async def on_bday(interaction: discord.Interaction) -> None:
+            if not await self.accepts_edit(interaction, revision):
+                return
             self.draft["show_birthday"] = (bday_select.values[0] == "show")
             self._render()
             await interaction.response.edit_message(view=self)
@@ -2679,6 +2706,8 @@ class RankCardSetView(OwnedLayoutView):
         )
 
         async def on_deco(interaction: discord.Interaction) -> None:
+            if not await self.accepts_edit(interaction, revision):
+                return
             self.draft["show_avatar_decoration"] = (deco_select.values[0] == "show")
             self._render()
             await interaction.response.edit_message(view=self)
@@ -2698,9 +2727,13 @@ class RankCardSetView(OwnedLayoutView):
             )
 
             async def on_colors(interaction: discord.Interaction) -> None:
+                if not await self.accepts_edit(interaction, revision):
+                    return
                 await interaction.response.send_modal(RankCardColorsModal(self))
 
             async def on_panel_colors(interaction: discord.Interaction) -> None:
+                if not await self.accepts_edit(interaction, revision):
+                    return
                 await interaction.response.send_modal(RankCardPanelColorsModal(self))
 
             color_btn.callback = on_colors
@@ -2724,6 +2757,8 @@ class RankCardSetView(OwnedLayoutView):
         save_btn = discord.ui.Button(label="Confirm & Save", style=discord.ButtonStyle.success)
 
         async def on_exit(interaction: discord.Interaction) -> None:
+            if not await self.accepts_edit(interaction, revision):
+                return
             self.draft.clear()
             self.stop()
             await interaction.response.edit_message(
@@ -2731,48 +2766,50 @@ class RankCardSetView(OwnedLayoutView):
             )
 
         async def on_save(interaction: discord.Interaction) -> None:
-            if self._locked:
-                await interaction.response.defer()
+            if not await self.accepts_edit(interaction, revision):
                 return
-            self._locked = True
+            self._saving = True
+            draft = self.draft.copy()
             try:
-                ok, msg = await save_card_prefs(
-                    self.owner_id,
-                    theme=self.draft.get("theme"),
-                    bg_blend_mode=self.draft.get("bg_blend_mode"),
-                    accent_color=self.draft.get("accent_color"),
-                    bg_color=self.draft.get("bg_color"),
-                    panel_icon_color=self.draft.get("panel_icon_color"),
-                    panel_text_color=self.draft.get("panel_text_color"),
-                    panel_numbers_color=self.draft.get("panel_numbers_color"),
-                    panel_bar_color=self.draft.get("panel_bar_color"),
-                    panel_track_color=self.draft.get("panel_track_color"),
-                    panel_fill_color=self.draft.get("panel_fill_color"),
-                    panel_border_color=self.draft.get("panel_border_color"),
-                    show_birthday=self.draft.get("show_birthday"),
-                    show_avatar_decoration=self.draft.get("show_avatar_decoration"),
+                await interaction.response.defer()
+                # A preset must never inherit custom overrides from a previous draft.
+                colors = {}
+                if draft.get("theme") == "custom":
+                    colors = {key: draft.get(key) or "" for key in _CARD_COLOR_KEYS}
+                try:
+                    ok, msg = await save_card_prefs(
+                        self.owner_id,
+                        theme=draft.get("theme"),
+                        bg_blend_mode=draft.get("bg_blend_mode"),
+                        show_birthday=draft.get("show_birthday"),
+                        show_avatar_decoration=draft.get("show_avatar_decoration"),
+                        **colors,
+                    )
+                except Exception:
+                    _log.exception("Could not save rank card settings")
+                    ok, msg = False, "Could not save your settings. Please try again."
+                if not ok:
+                    await interaction.followup.send(msg, ephemeral=True)
+                    return
+
+                saved_theme = _THEME_LABELS.get(draft.get("theme"), "Auto")
+                saved_blend = "Fade" if draft.get("bg_blend_mode") == "fade" else "Overlay"
+                saved_bday = "Visible" if draft.get("show_birthday", True) else "Hidden"
+                saved_deco = "Visible" if draft.get("show_avatar_decoration", True) else "Hidden"
+                pill = draft.get("rank_pill_color") or "Follows XP bar"
+                pill_line = f"Rank Pill (#4+): `{pill}`\n" if draft.get("theme") == "custom" else ""
+                summary = (
+                    "✅ **Saved your rank card settings!**\n"
+                    f"Theme: **{saved_theme}** • Blend Mode: **{saved_blend}** • Birthday: **{saved_bday}** • Avatar Decoration: **{saved_deco}**\n"
+                    f"{pill_line}-# Run `/rank` to preview your updated card."
                 )
-                saved_theme = _THEME_LABELS.get(self.draft.get("theme", "auto"), "Auto (From Banner / Avatar)")
-                saved_blend = "Fade" if self.draft.get("bg_blend_mode") == "fade" else "Overlay"
-                saved_bday = "Visible" if self.draft.get("show_birthday", True) else "Hidden"
-                saved_deco = "Visible" if self.draft.get("show_avatar_decoration", True) else "Hidden"
+                await interaction.edit_original_response(
+                    view=v2_card(summary, title="### 🖼️ Rank Card Saved", accent=discord.Color.green())
+                )
                 self.draft.clear()
                 self.stop()
-                if ok:
-                    summary = (
-                        f"✅ **Saved your rank card settings!**\n"
-                        f"Theme: **{saved_theme}** • Blend Mode: **{saved_blend}** • Birthday: **{saved_bday}** • Avatar Decoration: **{saved_deco}**\n"
-                        f"-# Run `/rank` to preview your updated card."
-                    )
-                    await interaction.response.edit_message(
-                        view=v2_card(summary, title="### 🖼️ Rank Card Saved", accent=discord.Color.green())
-                    )
-                else:
-                    await interaction.response.edit_message(
-                        view=v2_card(f"❌ {msg}", accent=discord.Color.red())
-                    )
             finally:
-                self._locked = False
+                self._saving = False
 
         exit_btn.callback = on_exit
         save_btn.callback = on_save
