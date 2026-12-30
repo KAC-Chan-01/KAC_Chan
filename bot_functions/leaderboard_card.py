@@ -118,11 +118,52 @@ MAX_NET_CONCURRENCY = 4
 _nameplate_cache = _AssetCache(LB_NAMEPLATE_CACHE_BYTES, LB_CACHE_TTL_SECONDS)
 _inflight_nameplates: dict[str, asyncio.Task[tuple[bytes | None, str]]] = {}
 _nameplate_meta_cache: dict[int, tuple[float, str, str | None, str]] = {}  # uid -> (expires_at, asset, palette, source)
+_nameplate_session: aiohttp.ClientSession | None = None
 _net_semaphore = asyncio.Semaphore(MAX_NET_CONCURRENCY)
 _medium_font_cache: dict[int, ImageFont.FreeTypeFont | ImageFont.ImageFont] = {}
 _grain_tile_cache: Image.Image | None = None
 
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _get_nameplate_session() -> aiohttp.ClientSession:
+    global _nameplate_session
+    if _nameplate_session is None or _nameplate_session.closed:
+        timeout = aiohttp.ClientTimeout(total=DOWNLOAD_TIMEOUT_SECONDS)
+        connector = aiohttp.TCPConnector(limit=MAX_NET_CONCURRENCY, ttl_dns_cache=300)
+        _nameplate_session = aiohttp.ClientSession(timeout=timeout, connector=connector)
+    return _nameplate_session
+
+
+async def close_nameplate_session() -> None:
+    """Close the shared nameplate HTTP session cleanly on bot shutdown."""
+    global _nameplate_session
+    if _nameplate_session is not None and not _nameplate_session.closed:
+        await _nameplate_session.close()
+    _nameplate_session = None
+
+
+def _put_nameplate_meta(uid: int, expires_at: float, asset: str, pal: str | None, source: str) -> None:
+    """Store resolved nameplate metadata with TTL purge and strict 512-entry bound."""
+    _nameplate_meta_cache[uid] = (expires_at, asset, pal, source)
+    if len(_nameplate_meta_cache) > 512:
+        now = time.monotonic()
+        for k in [k for k, v in _nameplate_meta_cache.items() if v[0] <= now]:
+            _nameplate_meta_cache.pop(k, None)
+        if len(_nameplate_meta_cache) > 512:
+            oldest = sorted(_nameplate_meta_cache.items(), key=lambda kv: kv[1][0])[:128]
+            for k, _ in oldest:
+                _nameplate_meta_cache.pop(k, None)
+
+
+def purge_leaderboard_caches() -> int:
+    """Evict expired nameplate bytes and metadata entries during idle periods."""
+    removed = _nameplate_cache.purge_expired()
+    now = time.monotonic()
+    expired_meta = [k for k, v in _nameplate_meta_cache.items() if v[0] <= now]
+    for k in expired_meta:
+        _nameplate_meta_cache.pop(k, None)
+    return removed + len(expired_meta)
 
 
 def _np_log(msg: str) -> None:
@@ -914,45 +955,44 @@ async def _fetch_nameplate_bytes(asset_path: str, uid: int | None = None) -> byt
     async def _download() -> tuple[bytes | None, str]:
         try:
             async with _net_semaphore:
-                timeout = aiohttp.ClientTimeout(total=DOWNLOAD_TIMEOUT_SECONDS)
-                async with aiohttp.ClientSession(timeout=timeout) as session:
-                    async with session.get(url) as resp:
-                        status = resp.status
-                        ctype = (resp.headers.get("Content-Type") or "").lower()
-                        if status != 200:
-                            msg = f"http_status={status} content_type={ctype!r}"
+                session = _get_nameplate_session()
+                async with session.get(url) as resp:
+                    status = resp.status
+                    ctype = (resp.headers.get("Content-Type") or "").lower()
+                    if status != 200:
+                        msg = f"http_status={status} content_type={ctype!r}"
+                        _np_log(f"uid={uid} asset={asset_path!r} url={url} download=FAILED ({msg})")
+                        return None, msg
+                    if not any(t in ctype for t in ("image/png", "image/webp", "image/jpeg")):
+                        msg = f"unsupported_content_type={ctype!r} http_status={status}"
+                        _np_log(f"uid={uid} asset={asset_path!r} url={url} download=FAILED ({msg})")
+                        return None, msg
+                    chunks: list[bytes] = []
+                    total = 0
+                    async for chunk in resp.content.iter_chunked(32768):
+                        total += len(chunk)
+                        if total > MAX_ASSET_DOWNLOAD_BYTES:
+                            msg = f"exceeds_byte_limit>{MAX_ASSET_DOWNLOAD_BYTES}"
                             _np_log(f"uid={uid} asset={asset_path!r} url={url} download=FAILED ({msg})")
                             return None, msg
-                        if not any(t in ctype for t in ("image/png", "image/webp", "image/jpeg")):
-                            msg = f"unsupported_content_type={ctype!r} http_status={status}"
-                            _np_log(f"uid={uid} asset={asset_path!r} url={url} download=FAILED ({msg})")
-                            return None, msg
-                        chunks: list[bytes] = []
-                        total = 0
-                        async for chunk in resp.content.iter_chunked(32768):
-                            total += len(chunk)
-                            if total > MAX_ASSET_DOWNLOAD_BYTES:
-                                msg = f"exceeds_byte_limit>{MAX_ASSET_DOWNLOAD_BYTES}"
-                                _np_log(f"uid={uid} asset={asset_path!r} url={url} download=FAILED ({msg})")
-                                return None, msg
-                            chunks.append(chunk)
-                        data = b"".join(chunks)
-                        if not data:
-                            _np_log(f"uid={uid} asset={asset_path!r} url={url} download=FAILED (empty_body)")
-                            return None, "empty_body"
-                        ok, decode_info = _verify_image_bytes(data)
-                        if not ok:
-                            _np_log(
-                                f"uid={uid} asset={asset_path!r} url={url} "
-                                f"http={status} ctype={ctype!r} bytes={len(data)} decode=FAILED ({decode_info})"
-                            )
-                            return None, decode_info
-                        _nameplate_cache.set(cache_key, data)
+                        chunks.append(chunk)
+                    data = b"".join(chunks)
+                    if not data:
+                        _np_log(f"uid={uid} asset={asset_path!r} url={url} download=FAILED (empty_body)")
+                        return None, "empty_body"
+                    ok, decode_info = _verify_image_bytes(data)
+                    if not ok:
                         _np_log(
                             f"uid={uid} asset={asset_path!r} url={url} "
-                            f"http={status} ctype={ctype!r} bytes={len(data)} decode={decode_info}"
+                            f"http={status} ctype={ctype!r} bytes={len(data)} decode=FAILED ({decode_info})"
                         )
-                        return data, decode_info
+                        return None, decode_info
+                    _nameplate_cache.set(cache_key, data)
+                    _np_log(
+                        f"uid={uid} asset={asset_path!r} url={url} "
+                        f"http={status} ctype={ctype!r} bytes={len(data)} decode={decode_info}"
+                    )
+                    return data, decode_info
         except Exception as exc:
             msg = f"exception={type(exc).__name__}: {exc}"
             _np_log(f"uid={uid} asset={asset_path!r} url={url} download=ERROR ({msg})")
@@ -1032,13 +1072,13 @@ async def _resolve_nameplate_metadata(
 
     asset, pal = _extract_nameplate_info(member)
     if asset:
-        _nameplate_meta_cache[uid] = (now + LB_CACHE_TTL_SECONDS, asset, pal, "cached_member")
+        _put_nameplate_meta(uid, now + LB_CACHE_TTL_SECONDS, asset, pal, "cached_member")
         return asset, pal, "cached_member"
 
     if user is not None and user is not member:
         asset, pal = _extract_nameplate_info(user)
         if asset:
-            _nameplate_meta_cache[uid] = (now + LB_CACHE_TTL_SECONDS, asset, pal, "cached_user")
+            _put_nameplate_meta(uid, now + LB_CACHE_TTL_SECONDS, asset, pal, "cached_user")
             return asset, pal, "cached_user"
 
     # Also check bot.get_user(uid) separately even if cached member exists
@@ -1047,18 +1087,13 @@ async def _resolve_nameplate_metadata(
         if global_user is not None and global_user is not member and global_user is not user:
             asset, pal = _extract_nameplate_info(global_user)
             if asset:
-                _nameplate_meta_cache[uid] = (now + LB_CACHE_TTL_SECONDS, asset, pal, "cached_bot_user")
+                _put_nameplate_meta(uid, now + LB_CACHE_TTL_SECONDS, asset, pal, "cached_bot_user")
                 return asset, pal, "cached_bot_user"
 
     # Fresh official Discord Bot REST API fallback when cached objects lack collectibles
     asset, pal, src = await _fetch_raw_nameplate_rest(bot, guild.id, uid)
     if asset:
-        _nameplate_meta_cache[uid] = (now + LB_CACHE_TTL_SECONDS, asset, pal, src)
-        if len(_nameplate_meta_cache) > 512:
-            # Simple bound eviction of oldest entries
-            oldest = sorted(_nameplate_meta_cache.items(), key=lambda kv: kv[1][0])[:128]
-            for k, _ in oldest:
-                _nameplate_meta_cache.pop(k, None)
+        _put_nameplate_meta(uid, now + LB_CACHE_TTL_SECONDS, asset, pal, src)
         return asset, pal, src
 
     return None, None, src

@@ -160,23 +160,36 @@ def _fetch_internet_timestamp() -> tuple[float, str]:
     raise RuntimeError("All NTP and HTTPS time sources failed.")
 
 
+_ntp_sync_lock: asyncio.Lock | None = None
+
+
+def _get_ntp_lock() -> asyncio.Lock:
+    global _ntp_sync_lock
+    if _ntp_sync_lock is None:
+        _ntp_sync_lock = asyncio.Lock()
+    return _ntp_sync_lock
+
+
 async def sync_ntp_time() -> bool:
     """Sync time offset against internet NTP (with HTTPS fallback) without blocking the bot."""
     global _ntp_offset, _last_ntp_sync
-    try:
-        net_time, source = await asyncio.to_thread(_fetch_internet_timestamp)
-        _ntp_offset = net_time - time.time()
-        _last_ntp_sync = time.time()
-        now_ist = datetime.fromtimestamp(time.time() + _ntp_offset, tz=IST)
-        clk_state = ClockState.SYNCED_NTP if source.startswith("NTP") else ClockState.SYNCED_HTTPS
-        transition("clock", clk_state, source)
-        print(f"[BDAY] Synced IST time via {source}: {now_ist.strftime('%Y-%m-%d %H:%M:%S IST')}")
-        return True
-    except Exception as e:
-        transition("clock", ClockState.SYSTEM_FALLBACK, "local system clock")
-        print(f"[BDAY] Internet time sync failed (using system clock in IST): {e}")
-        _last_ntp_sync = time.time()
-        return False
+    async with _get_ntp_lock():
+        if _last_ntp_sync != 0.0 and (time.time() - _last_ntp_sync) < NTP_RESYNC_SECONDS:
+            return True
+        try:
+            net_time, source = await asyncio.to_thread(_fetch_internet_timestamp)
+            _ntp_offset = net_time - time.time()
+            _last_ntp_sync = time.time()
+            now_ist = datetime.fromtimestamp(time.time() + _ntp_offset, tz=IST)
+            clk_state = ClockState.SYNCED_NTP if source.startswith("NTP") else ClockState.SYNCED_HTTPS
+            transition("clock", clk_state, source)
+            print(f"[BDAY] Synced IST time via {source}: {now_ist.strftime('%Y-%m-%d %H:%M:%S IST')}")
+            return True
+        except Exception as e:
+            transition("clock", ClockState.SYSTEM_FALLBACK, "local system clock")
+            print(f"[BDAY] Internet time sync failed (using system clock in IST): {e}")
+            _last_ntp_sync = time.time()
+            return False
 
 
 async def get_utc_now() -> datetime:
@@ -1510,13 +1523,16 @@ async def birthday_check_loop(client: discord.Client):
 
         if png_bytes:
             for ch in channels:
+                card_file = discord.File(io.BytesIO(png_bytes), filename=f"birthday_{uid_str}.png")
                 try:
                     await ch.send(
                         content=f"{EMOJI_BIRTHDAY} Happy Birthday {mention}!",
-                        file=discord.File(io.BytesIO(png_bytes), filename=f"birthday_{uid_str}.png"),
+                        file=card_file,
                     )
                 except Exception as e:
                     print(f"[BDAY] Failed to send birthday card for {uid_str} in {ch.id}: {e}")
+                finally:
+                    card_file.close()
         else:
             avatar_url = member.display_avatar.url if member and member.display_avatar else None
             announce_view = v2_card(

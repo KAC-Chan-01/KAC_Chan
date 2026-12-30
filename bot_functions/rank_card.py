@@ -1,11 +1,14 @@
 import asyncio
 import colorsys
 import copy
+import ctypes
+import gc
 import hashlib
 import io
 import math
 import os
 import re
+import sys
 import time
 import unicodedata
 from collections import OrderedDict
@@ -708,11 +711,15 @@ class _AssetCache:
         self._entries: OrderedDict[str, tuple[bytes, str | None, float]] = OrderedDict()
         self._total_bytes = 0
 
-    def _purge_expired(self, now: float) -> None:
+    def _purge_expired(self, now: float) -> int:
         expired = [k for k, (_, _, exp) in self._entries.items() if exp <= now]
         for k in expired:
             data, _, _ = self._entries.pop(k)
             self._total_bytes -= len(data)
+        return len(expired)
+
+    def purge_expired(self) -> int:
+        return self._purge_expired(time.monotonic())
 
     def get(self, key: str) -> tuple[bytes, str | None] | None:
         now = time.monotonic()
@@ -770,9 +777,47 @@ _bg_in_use: dict[str, int] = {}
 _bg_pending_delete: set[str] = set()
 
 
+_libc = None
+if sys.platform.startswith("linux"):
+    try:
+        _libc = ctypes.CDLL("libc.so.6")
+    except OSError:
+        _libc = None
+
+
+def _trim_memory() -> None:
+    """Reclaim freed Pillow buffers and ask glibc on Linux to return unused heap pages to the OS."""
+    gc.collect()
+    if _libc is not None:
+        try:
+            _libc.malloc_trim(0)
+        except Exception:
+            pass
+
+
+def _run_and_trim(func, *args):
+    try:
+        return func(*args)
+    finally:
+        _trim_memory()
+
+
 async def _run_image_job(func, *args):
     loop = asyncio.get_running_loop()
-    return await loop.run_in_executor(_render_executor, func, *args)
+    return await loop.run_in_executor(_render_executor, _run_and_trim, func, *args)
+
+
+def purge_rank_caches() -> int:
+    """Actively evict expired background and asset cache entries during idle periods."""
+    removed = _bg_cache.purge_expired() + _asset_cache.purge_expired()
+    if removed > 0:
+        _trim_memory()
+    return removed
+
+
+def shutdown_render_executor() -> None:
+    """Shut down the dedicated Pillow worker thread cleanly on bot exit."""
+    _render_executor.shutdown(wait=False, cancel_futures=True)
 
 
 def get_rank_cache_stats() -> dict:

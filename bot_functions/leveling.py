@@ -1,6 +1,7 @@
 import ast
 import bisect
 import copy
+import hashlib
 import io
 import math
 import operator
@@ -89,13 +90,14 @@ _rewards_cache: dict = copy.deepcopy(DEFAULT_REWARDS)
 _curve_table_cache: dict[str, list[int]] = {}
 
 _chat_cooldowns: dict[int, float] = {}
-_last_messages: dict[int, tuple[str, float]] = {}
+_last_messages: dict[int, tuple[bytes, float]] = {}
 
 # Voice tracking: user_id -> {"last_tick_ms": int, "guild_id": int, "channel_id": int}
 _voice_sessions: dict[int, dict] = {}
 # Pending voice deltas waiting to flush to MongoDB: user_id -> {"ms": int, "role_ids": list[int], "guild_id": int}
 _voice_pending: dict[int, dict] = {}
 _voice_tick_counter: int = 0
+_cache_prune_ticks: int = 0
 _voice_client: discord.Client | None = None
 
 
@@ -517,15 +519,18 @@ async def handle_chat_xp(message: discord.Message) -> None:
     now_ts = time.time()
     user_id = message.author.id
 
-    # 5-minute duplicate guard
+    # 5-minute duplicate guard (stores compact 16-byte hash instead of full message text)
     norm_text = content.lower()
     if chat_cfg.get("duplicate_guard", True) and norm_text:
+        msg_hash = hashlib.blake2b(norm_text.encode("utf-8", errors="ignore"), digest_size=16).digest()
         last = _last_messages.get(user_id)
-        if last and last[0] == norm_text and (now_ts - last[1]) < DUPLICATE_WINDOW_SEC:
+        if last and last[0] == msg_hash and (now_ts - last[1]) < DUPLICATE_WINDOW_SEC:
             return
-        _last_messages[user_id] = (norm_text, now_ts)
-        if len(_last_messages) > 20_000:
-            _last_messages.clear()
+        _last_messages[user_id] = (msg_hash, now_ts)
+        if len(_last_messages) > 1_000:
+            cutoff = now_ts - DUPLICATE_WINDOW_SEC
+            for k in [uid for uid, (_, ts) in _last_messages.items() if ts < cutoff]:
+                _last_messages.pop(k, None)
 
     # Cooldown check
     cooldown = int(chat_cfg.get("cooldown_sec", 60))
@@ -533,7 +538,7 @@ async def handle_chat_xp(message: discord.Message) -> None:
     if (now_ts - last_award) < cooldown:
         return
     _chat_cooldowns[user_id] = now_ts
-    if len(_chat_cooldowns) > 2_000:
+    if len(_chat_cooldowns) > 500:
         cutoff = now_ts - max(cooldown, 300)
         for k in [uid for uid, ts in _chat_cooldowns.items() if ts < cutoff]:
             _chat_cooldowns.pop(k, None)
@@ -723,13 +728,39 @@ async def flush_all_voice_sessions() -> int:
         flushed += 1
     if voice_xp_loop.is_running():
         voice_xp_loop.cancel()
+    if retention_cleanup_loop.is_running():
+        retention_cleanup_loop.cancel()
     transition("voice", VoiceEngineState.STOPPED, f"flushed {flushed} session(s)")
     return flushed
 
 
+def _prune_runtime_caches() -> None:
+    """Periodically evict expired chat guards and idle image/nameplate caches."""
+    now_ts = time.time()
+    chat_cfg = _config_cache.get("chat", DEFAULT_CONFIG["chat"])
+    cooldown_cutoff = now_ts - max(int(chat_cfg.get("cooldown_sec", 60)), 300)
+    for k in [uid for uid, ts in _chat_cooldowns.items() if ts < cooldown_cutoff]:
+        _chat_cooldowns.pop(k, None)
+
+    dup_cutoff = now_ts - DUPLICATE_WINDOW_SEC
+    for k in [uid for uid, (_, ts) in _last_messages.items() if ts < dup_cutoff]:
+        _last_messages.pop(k, None)
+
+    try:
+        from bot_functions.rank_card import purge_rank_caches
+        purge_rank_caches()
+    except Exception:
+        pass
+    try:
+        from bot_functions.leaderboard_card import purge_leaderboard_caches
+        purge_leaderboard_caches()
+    except Exception:
+        pass
+
+
 @tasks.loop(seconds=VOICE_TICK_SECONDS)
 async def voice_xp_loop():
-    global _voice_tick_counter
+    global _voice_tick_counter, _cache_prune_ticks
     if _voice_client is None:
         return
 
@@ -755,6 +786,11 @@ async def voice_xp_loop():
         _voice_tick_counter = 0
         for uid in list(_voice_pending.keys()):
             await _flush_voice_user(uid)
+
+    _cache_prune_ticks += 1
+    if _cache_prune_ticks >= 20:  # Every ~5 minutes (20 x 15s)
+        _cache_prune_ticks = 0
+        _prune_runtime_caches()
 
     _sync_voice_engine_state()
 

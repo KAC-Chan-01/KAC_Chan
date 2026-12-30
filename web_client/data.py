@@ -198,7 +198,12 @@ HEX_RE = re.compile(r"^#?([0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
 # ACTIVITY LOGGING
 # ==============================================================================
 
+_activity_write_count = 0
+_ACTIVITY_MAX_DOCS = 500
+
+
 async def record_activity(op: str, detail: str = "") -> None:
+    global _activity_write_count
     db = get_db()
     if db is None:
         return
@@ -209,6 +214,12 @@ async def record_activity(op: str, detail: str = "") -> None:
             "detail": detail,
             "when": time.time(),
         })
+        _activity_write_count += 1
+        if _activity_write_count >= 50:
+            _activity_write_count = 0
+            old = await db["web_activity"].find({}, {"_id": 1}).sort("when", -1).skip(_ACTIVITY_MAX_DOCS).to_list(length=500)
+            if old:
+                await db["web_activity"].delete_many({"_id": {"$in": [d["_id"] for d in old]}})
     except Exception:
         pass
 

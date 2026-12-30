@@ -152,6 +152,16 @@ async def _graceful_close():
             print(f"[SHUTDOWN] Flushed {flushed} pending voice XP session(s) to MongoDB.")
     except Exception as e:
         print(f"[SHUTDOWN] Voice XP flush error: {e}")
+    try:
+        from bot_functions.leaderboard_card import close_nameplate_session
+        await close_nameplate_session()
+    except Exception:
+        pass
+    try:
+        from bot_functions.rank_card import shutdown_render_executor
+        shutdown_render_executor()
+    except Exception:
+        pass
     await close_db()
     await _orig_close()
 
@@ -457,11 +467,14 @@ async def birthday_test(interaction: discord.Interaction, user: discord.Member):
     if not ok:
         return await interaction.followup.send(view=v2_error(fallback_text), ephemeral=True)
     if card_file is not None:
-        await interaction.followup.send(
-            content=f"{EMOJI_BIRTHDAY} Birthday Wish Card preview for {user.mention}:",
-            file=card_file,
-            ephemeral=True,
-        )
+        try:
+            await interaction.followup.send(
+                content=f"{EMOJI_BIRTHDAY} Birthday Wish Card preview for {user.mention}:",
+                file=card_file,
+                ephemeral=True,
+            )
+        finally:
+            card_file.close()
     else:
         view = v2_card(fallback_text, title=f"### {EMOJI_BIRTHDAY} Birthday Message Preview", accent=ACCENT_BIRTHDAY)
         await interaction.followup.send(view=view, ephemeral=True)

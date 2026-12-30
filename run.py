@@ -23,15 +23,19 @@ UPDATER_SERVICE = "kac-chan-updater.service"
 PIP_FLAGS = ["--break-system-packages"] if sys.platform != "win32" and sys.prefix == sys.base_prefix else []
 
 
-def run_cmd(*args: str, cwd: Path | None = None) -> tuple[int, str]:
-    result = subprocess.run(
-        list(args),
-        cwd=cwd or REPO_DIR,
-        capture_output=True,
-        text=True,
-    )
-    output = (result.stdout or result.stderr).strip()
-    return result.returncode, output
+def run_cmd(*args: str, cwd: Path | None = None, timeout: int = 120) -> tuple[int, str]:
+    try:
+        result = subprocess.run(
+            list(args),
+            cwd=cwd or REPO_DIR,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        output = (result.stdout or result.stderr).strip()
+        return result.returncode, output
+    except subprocess.TimeoutExpired:
+        return 124, f"Command timed out after {timeout}s: {' '.join(args)}"
 
 
 def get_commit(ref: str) -> str | None:
