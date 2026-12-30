@@ -626,6 +626,16 @@ async def action_save_honey(request: Request, channel: str = Form(""), pool: str
     return await _render_page(request, "honey", "partials/honey.html", await _honey_context(), toast=(msg, not ok))
 
 
+@app.post("/actions/honey/messages", response_class=HTMLResponse)
+async def action_save_honey_messages(
+    request: Request,
+    ban_dm_message: str = Form(""),
+    info_button_message: str = Form(""),
+):
+    ok, msg = await data.save_honeypot_messages(ban_dm_message, info_button_message)
+    return await _render_page(request, "honey", "partials/honey.html", await _honey_context(), toast=(msg, not ok))
+
+
 # ==============================================================================
 # 12. BOT PRESENCE (PERSONA)
 # ==============================================================================

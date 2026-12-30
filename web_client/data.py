@@ -1069,11 +1069,36 @@ async def clear_member_card_bg(user_id: str) -> tuple[bool, str]:
 # HONEYPOT, PERSONA, BOT CONFIG
 # ==============================================================================
 
+DEFAULT_HONEYPOT_BAN_DM = (
+    "You have been banned from **{server}** for sending a message in **#{channel}**, "
+    "a honeypot channel meant to catch spammers and bots."
+)
+
+DEFAULT_HONEYPOT_INFO_TEXT = (
+    "This is a **Honeypot anti-spam trap channel** designed to catch compromised accounts "
+    "and automated scam/spam bots before they can flood the rest of the server.\n\n"
+    "**Why it exists:**\n"
+    "- Spam bots blindly post scam links across every visible channel. "
+    "Posting here instantly flags and removes them while purging their messages from the last 7 days.\n"
+    "- **1st offence:** Instant softban (banned, messages purged, then immediately unbanned).\n"
+    "- **Repeat offences:** Escalating timed bans (`offence - 1` days) with automatic unban.\n\n"
+    "**Don't worry:** Pressing this button is completely safe — just **do not type or send any messages** in this channel."
+)
+
+
 async def get_honeypot_bundle(channels: list[dict[str, Any]]) -> dict[str, Any]:
     db = get_db()
     env_override = bool(os.getenv("HONEYPOT_CHANNEL_NAMES", "").strip())
     if db is None:
-        return {"entries": [], "channel": "", "pool": [], "override": env_override, "logs": []}
+        return {
+            "entries": [],
+            "channel": "",
+            "pool": [],
+            "override": env_override,
+            "logs": [],
+            "ban_dm_message": DEFAULT_HONEYPOT_BAN_DM,
+            "info_button_message": DEFAULT_HONEYPOT_INFO_TEXT,
+        }
 
     col = db["honeypot"]
     cfg = await col.find_one({"_id": "config"}) or {}
@@ -1092,11 +1117,21 @@ async def get_honeypot_bundle(channels: list[dict[str, Any]]) -> dict[str, Any]:
     logs = []
     async for log in db["honeypot_logs"].find({}).sort("timestamp", -1).limit(20):
         ts = float(log.get("timestamp", 0))
-        parts = [p for p in (log.get("user_label"), f"#{log['channel']}" if log.get("channel") else "", log.get("detail")) if p]
+        ch_clean = str(log.get("channel") or "").replace("`", "")
+        parts = [p for p in (log.get("user_label"), ch_clean, log.get("detail")) if p]
+        raw_roles = log.get("roles")
+        role_names = (
+            [str(r.get("name") or r.get("id") or "") for r in raw_roles if isinstance(r, dict) and (r.get("name") or r.get("id"))]
+            if isinstance(raw_roles, list)
+            else None
+        )
         logs.append({
             "action": log.get("action") or log.get("event") or "event",
             "detail": " · ".join(parts) or log.get("summary") or log.get("reason") or "",
             "time": log.get("timestamp_ist") or (datetime.fromtimestamp(ts, tz=IST).strftime("%d %b, %I:%M %p") if ts else ""),
+            "message_content": log.get("message_content") or "",
+            "roles": role_names,
+            "offence_num": log.get("offence_num"),
         })
 
     return {
@@ -1105,6 +1140,8 @@ async def get_honeypot_bundle(channels: list[dict[str, Any]]) -> dict[str, Any]:
         "pool": list(cfg.get("name_pool") or []),
         "override": env_override,
         "logs": logs,
+        "ban_dm_message": (cfg.get("ban_dm_message") or "").strip() or DEFAULT_HONEYPOT_BAN_DM,
+        "info_button_message": (cfg.get("info_button_message") or "").strip() or DEFAULT_HONEYPOT_INFO_TEXT,
     }
 
 
@@ -1121,6 +1158,27 @@ async def save_honeypot_config(log_channel_id: str, pool_text: str) -> tuple[boo
     await notify_bot_reload("honeypot")
     await record_activity("honey", "Saved honeypot logging & channel pool")
     return True, "Honeypot settings saved."
+
+
+async def save_honeypot_messages(ban_dm_message: str, info_button_message: str) -> tuple[bool, str]:
+    db = get_db()
+    if db is None:
+        return False, "MongoDB is not connected."
+    cleaned_dm = ban_dm_message.strip() or DEFAULT_HONEYPOT_BAN_DM
+    cleaned_info = info_button_message.strip() or DEFAULT_HONEYPOT_INFO_TEXT
+    await db["honeypot"].update_one(
+        {"_id": "config"},
+        {
+            "$set": {
+                "ban_dm_message": cleaned_dm[:1800],
+                "info_button_message": cleaned_info[:2500],
+            }
+        },
+        upsert=True,
+    )
+    await notify_bot_reload("honeypot")
+    await record_activity("honey", "Updated honeypot DM & info button messages")
+    return True, "Honeypot messages saved."
 
 
 async def get_persona_bundle() -> dict[str, Any]:

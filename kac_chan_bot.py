@@ -42,8 +42,10 @@ from bot_functions.honeypot import (
     ensure_honeypot_sections,
     get_honeypot_count,
     handle_honeypot_channel_delete,
+    handle_honeypot_member_unban,
     handle_honeypot_message,
     list_honeypot_channels,
+    register_honeypot_views,
     start_honeypot_loop,
 )
 from bot_functions.leveling import (
@@ -164,6 +166,7 @@ async def on_ready():
         await sync_ntp_time()
         start_birthday_loop(client)
         start_honeypot_loop(client)
+        register_honeypot_views(client)
         await register_role_views(client)
         await reload_persona_interval()
         start_persona_loop(client)
@@ -198,6 +201,11 @@ async def on_message(message: discord.Message):
 @client.event
 async def on_guild_channel_delete(channel: discord.abc.GuildChannel):
     await handle_honeypot_channel_delete(channel)
+
+
+@client.event
+async def on_member_unban(guild: discord.Guild, user: discord.User):
+    await handle_honeypot_member_unban(guild, user)
 
 
 @client.event

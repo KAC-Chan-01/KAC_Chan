@@ -1731,6 +1731,35 @@ def _render_card_sync(
             finally:
                 deco_buf.close()
 
+        # Resolve custom icon/text/XP bar overrides for the Custom Colors theme;
+        # all predefined/auto themes keep their exact original color scheme.
+        if prefs.get("theme") == "custom":
+            custom_icon_rgba = _hex_to_rgba(_normalize_hex(prefs.get("panel_icon_color")) or "#ffffffff")
+            custom_text_rgba = _hex_to_rgba(_normalize_hex(prefs.get("panel_text_color")) or "#ffffffff")
+            custom_bar_rgba = _hex_to_rgba(_normalize_hex(prefs.get("panel_bar_color")) or "#ffffffff")
+            handle_rgba = custom_text_rgba
+            bday_icon_rgba = custom_icon_rgba
+            bday_text_rgba = custom_text_rgba
+            chat_icon_rgb = voice_icon_rgb = custom_icon_rgba
+            chat_bar_rgb = voice_bar_rgb = custom_bar_rgba
+            panel_head_rgb = custom_text_rgba
+            panel_label_rgb = (
+                custom_text_rgba[0],
+                custom_text_rgba[1],
+                custom_text_rgba[2],
+                int(round(custom_text_rgba[3] * 240 / 255)),
+            )
+            panel_numbers_rgb = (255, 255, 255)
+        else:
+            handle_rgba = (*sec_rgb, 255)
+            bday_icon_rgba = (*sec_rgb, 255)
+            bday_text_rgba = (*sec_rgb, 255)
+            chat_icon_rgb = chat_bar_rgb = chat_rgb
+            voice_icon_rgb = voice_bar_rgb = voice_rgb
+            panel_head_rgb = prim_rgb
+            panel_label_rgb = sec_rgb
+            panel_numbers_rgb = prim_rgb
+
         # 4. Centered Profile Information (Nickname -> @username -> optional Birthday)
         show_bday = bool(prefs.get("show_birthday", True) and stats.get("birthday"))
         if show_bday:
@@ -1751,7 +1780,7 @@ def _render_card_sync(
             pdraw = ImageDraw.Draw(profile_layer)
             text_max_w = (BODY_W - 120) * s
             _draw_centered_text_auto(pdraw, AVATAR_CX * s, nick_yc * s - band_y0, display_name, 60 * s, 36 * s, "bold", (*prim_rgb, 255), text_max_w)
-            _draw_centered_text_auto(pdraw, AVATAR_CX * s, user_yc * s - band_y0, f"@{username}", 32 * s, 22 * s, "semibold", (*sec_rgb, 255), text_max_w)
+            _draw_centered_text_auto(pdraw, AVATAR_CX * s, user_yc * s - band_y0, f"@{username}", 32 * s, 22 * s, "semibold", handle_rgba, text_max_w)
 
             if show_bday:
                 bday_font = _load_font(28 * s, weight="semibold")
@@ -1761,38 +1790,16 @@ def _render_card_sync(
                 tw = pdraw.textlength(bday_text, font=bday_font)
                 total_w = icon_s + gap + tw
                 rx = int(round(AVATAR_CX * s - total_w / 2))
-                _draw_cake_icon(pdraw, rx, BDAY_YC * s - band_y0 - icon_s // 2, icon_s, (*sec_rgb, 255))
+                _draw_cake_icon(pdraw, rx, BDAY_YC * s - band_y0 - icon_s // 2, icon_s, bday_icon_rgba)
                 bb = pdraw.textbbox((0, 0), bday_text, font=bday_font)
                 ty = int(round(BDAY_YC * s - band_y0 - (bb[3] - bb[1]) / 2 - bb[1]))
-                pdraw.text((rx + icon_s + gap, ty), bday_text, font=bday_font, fill=(*sec_rgb, 255))
+                pdraw.text((rx + icon_s + gap, ty), bday_text, font=bday_font, fill=bday_text_rgba)
 
             canvas.alpha_composite(profile_layer, (0, band_y0))
         finally:
             profile_layer.close()
 
         # 5. Statistics Panels (Side-by-side Chat & Voice by default; centered single panel if filtered/overall)
-        # Only Custom Colors theme uses white-default icon/text/XP bar overrides & locked white numbers;
-        # all predefined/auto themes keep their exact original color scheme.
-        if prefs.get("theme") == "custom":
-            custom_icon_rgba = _hex_to_rgba(_normalize_hex(prefs.get("panel_icon_color")) or "#ffffffff")
-            custom_text_rgba = _hex_to_rgba(_normalize_hex(prefs.get("panel_text_color")) or "#ffffffff")
-            custom_bar_rgba = _hex_to_rgba(_normalize_hex(prefs.get("panel_bar_color")) or "#ffffffff")
-            chat_icon_rgb = voice_icon_rgb = custom_icon_rgba
-            chat_bar_rgb = voice_bar_rgb = custom_bar_rgba
-            panel_head_rgb = custom_text_rgba
-            panel_label_rgb = (
-                custom_text_rgba[0],
-                custom_text_rgba[1],
-                custom_text_rgba[2],
-                int(round(custom_text_rgba[3] * 240 / 255)),
-            )
-            panel_numbers_rgb = (255, 255, 255)
-        else:
-            chat_icon_rgb = chat_bar_rgb = chat_rgb
-            voice_icon_rgb = voice_bar_rgb = voice_rgb
-            panel_head_rgb = prim_rgb
-            panel_label_rgb = sec_rgb
-            panel_numbers_rgb = prim_rgb
 
         c = stats["chat"]
         v = stats["voice"]

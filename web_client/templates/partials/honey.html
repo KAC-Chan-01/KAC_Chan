@@ -61,8 +61,16 @@
           <div class="row">
             <svg class="icon" width="17" height="17"><use href="/static/img/icons.svg#shield-alert"/></svg>
             <div class="grow">
-              <strong>{{ log.action|state_label }}</strong>
+              <strong>{{ log.action }}{% if log.offence_num %} · Offence #{{ log.offence_num }}{% endif %}</strong>
               <small>{{ log.detail }}{% if log.detail and log.time %} · {% endif %}{{ log.time }}</small>
+              {% if log.message_content %}
+                <small style="color:#e2e8f5;margin-top:4px;">Sent: {{ log.message_content }}</small>
+              {% endif %}
+              {% if log.roles is not none %}
+                <small style="color:#a8f2e5;margin-top:3px;">
+                  Roles before ban: {% if log.roles %}{% for r in log.roles %}@{{ r }}{{ ', ' if not loop.last else '' }}{% endfor %}{% else %}None{% endif %}
+                </small>
+              {% endif %}
             </div>
           </div>
           {% endfor %}
@@ -73,35 +81,64 @@
     </section>
   </div>
 
-  <section class="panel">
-    <div class="heading">
-      <h2>
-        <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#settings"/></svg>
-        Logging and names
-      </h2>
-    </div>
-    <form hx-post="/actions/honey/config" hx-target="#page-content">
-      <label class="field">Private log channel
-        <select name="channel">
-          <option value="">Console only</option>
-          {% for ch in dir.text_channels %}
-          <option value="{{ ch.id }}" {{ 'selected' if ch.id == honey.channel else '' }}># {{ ch.name }}</option>
-          {% endfor %}
-        </select>
-      </label>
-      <p class="hint">Choose an admin-only channel for honeypot moderation reports.</p>
-      <label class="field">Channel names · One per line
-        <textarea name="pool" rows="9" {{ 'readonly' if honey.override else 'required' }}>{{ honey.pool|join('\n') }}</textarea>
-      </label>
-      {% if honey.override %}
-        <p class="hint">HONEYPOT_CHANNEL_NAMES overrides this list in the environment.</p>
-      {% endif %}
-      <div class="actions">
-        <button type="submit" class="primary">
-          <svg class="icon" width="16" height="16"><use href="/static/img/icons.svg#check"/></svg>
-          Save changes
-        </button>
+  <div class="stack">
+    <section class="panel">
+      <div class="heading">
+        <h2>
+          <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#settings"/></svg>
+          Logging and names
+        </h2>
       </div>
-    </form>
-  </section>
+      <form hx-post="/actions/honey/config" hx-target="#page-content">
+        <label class="field">Private log channel
+          <select name="channel">
+            <option value="">Console only</option>
+            {% for ch in dir.text_channels %}
+            <option value="{{ ch.id }}" {{ 'selected' if ch.id == honey.channel else '' }}># {{ ch.name }}</option>
+            {% endfor %}
+          </select>
+        </label>
+        <p class="hint">Choose an admin-only channel for honeypot moderation reports.</p>
+        <label class="field">Channel names · One per line
+          <textarea name="pool" rows="9" {{ 'readonly' if honey.override else 'required' }}>{{ honey.pool|join('\n') }}</textarea>
+        </label>
+        {% if honey.override %}
+          <p class="hint">HONEYPOT_CHANNEL_NAMES overrides this list in the environment.</p>
+        {% endif %}
+        <div class="actions">
+          <button type="submit" class="primary">
+            <svg class="icon" width="16" height="16"><use href="/static/img/icons.svg#check"/></svg>
+            Save changes
+          </button>
+        </div>
+      </form>
+    </section>
+
+    <section class="panel">
+      <div class="heading">
+        <h2>
+          <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#square-pen"/></svg>
+          Messages
+        </h2>
+      </div>
+      <form hx-post="/actions/honey/messages" hx-target="#page-content">
+        <label class="field">Pre-ban DM message
+          <textarea name="ban_dm_message" rows="4" maxlength="1800">{{ honey.ban_dm_message }}</textarea>
+        </label>
+        <p class="hint">Sent to the user right before banning. Placeholders: <code>{server}</code>, <code>{channel}</code>. The unban status (instant softban or Unix countdown timer) is appended automatically and cannot be edited.</p>
+
+        <label class="field">Info button explanation
+          <textarea name="info_button_message" rows="8" maxlength="2500">{{ honey.info_button_message }}</textarea>
+        </label>
+        <p class="hint">Shown privately when someone clicks the button below the honeypot warning card. The live server ban count is appended automatically. Clear a box and save to restore its default text.</p>
+
+        <div class="actions">
+          <button type="submit" class="primary">
+            <svg class="icon" width="16" height="16"><use href="/static/img/icons.svg#check"/></svg>
+            Save messages
+          </button>
+        </div>
+      </form>
+    </section>
+  </div>
 </div>

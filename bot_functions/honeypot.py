@@ -66,14 +66,35 @@ USER_MESSAGE_TYPES = {
     discord.MessageType.thread_starter_message,
 }
 
+DEFAULT_BAN_DM_MESSAGE = (
+    "You have been banned from **{server}** for sending a message in **#{channel}**, "
+    "a honeypot channel meant to catch spammers and bots."
+)
+
+DEFAULT_INFO_BUTTON_MESSAGE = (
+    "This is a **Honeypot anti-spam trap channel** designed to catch compromised accounts "
+    "and automated scam/spam bots before they can flood the rest of the server.\n\n"
+    "**Why it exists:**\n"
+    "- Spam bots blindly post scam links across every visible channel. "
+    "Posting here instantly flags and removes them while purging their messages from the last 7 days.\n"
+    "- **1st offence:** Instant softban (banned, messages purged, then immediately unbanned).\n"
+    "- **Repeat offences:** Escalating timed bans (`offence - 1` days) with automatic unban.\n\n"
+    "**Don't worry:** Pressing this button is completely safe — just **do not type or send any messages** in this channel."
+)
+
 # In-memory cache of registered honeypot channel IDs (loaded on startup)
 _honeypot_ids: set[int] = set()
 # In-memory guard preventing duplicate concurrent bans for the same (guild_id, user_id)
 _banning_users: set[tuple[int, int]] = set()
+# In-memory guard preventing duplicate manual-unban logs when the bot itself unbans a user
+_bot_unbanning: set[tuple[int, int]] = set()
 # In-memory guard preventing duplicate delete logs when /honeypot config removes a channel
 _deleting_ids: set[int] = set()
 # Cached optional admin-only log channel ID
 _log_channel_id: int | None = None
+# Cached editable message templates (reloaded via ensure_honeypot_sections & live DB read)
+_ban_dm_message: str = DEFAULT_BAN_DM_MESSAGE
+_info_button_message: str = DEFAULT_INFO_BUTTON_MESSAGE
 
 
 def _sanitize_channel_name(raw_name: str) -> str:
@@ -140,7 +161,7 @@ def pick_inconspicuous_name(
 
 async def ensure_honeypot_sections(client: discord.Client | None = None) -> int:
     """Initialize MongoDB honeypot documents and load active channel IDs into memory."""
-    global _log_channel_id
+    global _log_channel_id, _ban_dm_message, _info_button_message
     db = get_db()
     if db is None:
         return 0
@@ -153,6 +174,8 @@ async def ensure_honeypot_sections(client: discord.Client | None = None) -> int:
             "_id": "config",
             "name_pool": initial_pool,
             "log_channel_id": None,
+            "ban_dm_message": DEFAULT_BAN_DM_MESSAGE,
+            "info_button_message": DEFAULT_INFO_BUTTON_MESSAGE,
         }
         await col.insert_one(cfg)
     else:
@@ -161,6 +184,8 @@ async def ensure_honeypot_sections(client: discord.Client | None = None) -> int:
             await col.update_one({"_id": "config"}, {"$set": {"name_pool": list(DEFAULT_NAME_POOL)}})
 
     _log_channel_id = cfg.get("log_channel_id")
+    _ban_dm_message = (cfg.get("ban_dm_message") or "").strip() or DEFAULT_BAN_DM_MESSAGE
+    _info_button_message = (cfg.get("info_button_message") or "").strip() or DEFAULT_INFO_BUTTON_MESSAGE
 
     for doc_id in ("channels", "offences", "pending_unbans"):
         existing = await col.find_one({"_id": doc_id})
@@ -270,12 +295,14 @@ async def handle_honeypot_channel_delete(channel: discord.abc.GuildChannel) -> N
         return
     try:
         await unregister_honeypot_channel(channel.id)
-        await _record_honeypot_log(
-            guild_id=channel.guild.id,
-            action_label="Channel Deleted",
+        await _log_honeypot_event(
+            guild=channel.guild,
+            user_label=None,
+            user_id=None,
             channel_label=f"`#{channel.name}` (`{channel.id}`)",
-            detail="Honeypot channel was deleted and unregistered from monitoring.",
+            action_label="Channel Deleted",
             succeeded=True,
+            detail="Honeypot channel was deleted and unregistered from monitoring.",
         )
         print(
             f"[HONEYPOT] Channel #{channel.name} ({channel.id}) was deleted; "
@@ -378,6 +405,79 @@ async def list_honeypot_channels(guild: discord.Guild) -> discord.ui.LayoutView:
     )
 
 
+def _snapshot_member_roles(member: discord.Member) -> list[dict]:
+    """Capture all non-@everyone roles held by a member (highest to lowest)."""
+    return [
+        {"id": r.id, "name": r.name}
+        for r in reversed(member.roles)
+        if not r.is_default()
+    ]
+
+
+def _format_roles_discord(roles: list[dict] | None) -> str:
+    if not roles:
+        return "None"
+    parts = []
+    for r in roles[:25]:
+        rid = r.get("id")
+        name = r.get("name") or str(rid)
+        parts.append(f"<@&{rid}>" if rid else f"`@{name}`")
+    if len(roles) > 25:
+        parts.append(f"+{len(roles) - 25} more")
+    return ", ".join(parts)
+
+
+def _format_roles_plain(roles: list[dict] | None) -> list[str]:
+    if not roles:
+        return []
+    return [str(r.get("name") or r.get("id") or "") for r in roles if r.get("name") or r.get("id")]
+
+
+def _summarize_trigger_message(message: discord.Message) -> str:
+    """Capture what the user sent in the honeypot channel (text, attachments, stickers, embeds)."""
+    parts: list[str] = []
+    text = (message.content or "").strip()
+    if text:
+        parts.append(text[:800] + ("…" if len(text) > 800 else ""))
+    if message.attachments:
+        att_list = ", ".join(f"{a.filename} ({a.url})" for a in message.attachments[:5])
+        parts.append(f"[Attachments: {att_list}]")
+    if message.stickers:
+        stk_list = ", ".join(s.name for s in message.stickers[:5])
+        parts.append(f"[Stickers: {stk_list}]")
+    if message.embeds:
+        emb_titles = [e.title or e.description[:60] for e in message.embeds[:3] if e.title or e.description]
+        if emb_titles:
+            parts.append(f"[Embeds: {'; '.join(emb_titles)}]")
+        else:
+            parts.append(f"[{len(message.embeds)} embed(s)]")
+    return "\n".join(parts) if parts else "(empty message)"
+
+
+async def _resolve_log_channel(guild: discord.Guild):
+    """Resolve the configured admin log channel from memory or MongoDB."""
+    global _log_channel_id
+    cid = _log_channel_id
+    if not cid:
+        db = get_db()
+        if db is not None:
+            cfg = await db[COLLECTION].find_one({"_id": "config"}, {"log_channel_id": 1}) or {}
+            cid = cfg.get("log_channel_id")
+            _log_channel_id = int(cid) if cid and str(cid).isdigit() else None
+            cid = _log_channel_id
+    if not cid:
+        return None
+    ch = guild.get_channel(int(cid))
+    if ch is None:
+        try:
+            ch = await guild.fetch_channel(int(cid))
+        except Exception:
+            return None
+    if isinstance(ch, (discord.TextChannel, discord.Thread)):
+        return ch
+    return None
+
+
 async def _record_honeypot_log(
     guild_id: int,
     action_label: str,
@@ -388,8 +488,10 @@ async def _record_honeypot_log(
     user_id: int | None = None,
     offence_num: int | None = None,
     timestamp_ist: str | None = None,
+    message_content: str | None = None,
+    roles: list[dict] | None = None,
 ) -> None:
-    """Persist a honeypot event record in MongoDB for paginated /honeypot logs."""
+    """Persist a honeypot event record in MongoDB for paginated /honeypot logs and the Web UI."""
     db = get_db()
     if db is None:
         return
@@ -407,6 +509,8 @@ async def _record_honeypot_log(
         "channel": str(channel_label),
         "offence_num": int(offence_num) if offence_num is not None else None,
         "detail": str(detail),
+        "message_content": str(message_content) if message_content is not None else None,
+        "roles": list(roles) if roles is not None else None,
     }
     try:
         await db[LOGS_COLLECTION].insert_one(doc)
@@ -483,6 +587,14 @@ async def _fetch_honeypot_logs_page(
         entry_lines = [header]
         if meta_parts:
             entry_lines.append(" • ".join(meta_parts))
+        msg_content = str(item.get("message_content") or "").strip()
+        if msg_content:
+            clipped = msg_content[:180] + ("…" if len(msg_content) > 180 else "")
+            entry_lines.append(f"Sent: `{clipped.replace('`', "'")}`")
+        saved_roles = item.get("roles")
+        if isinstance(saved_roles, list):
+            role_names = _format_roles_plain(saved_roles)
+            entry_lines.append(f"Roles before ban: {', '.join('@' + n for n in role_names[:12]) if role_names else 'None'}")
         if detail:
             entry_lines.append(f"-# {detail}")
         blocks.append("\n".join(entry_lines))
@@ -589,16 +701,19 @@ async def build_honeypot_logs_view(
 
 async def _log_honeypot_event(
     guild: discord.Guild,
-    user_label: str,
-    user_id: int,
+    user_label: str | None,
+    user_id: int | None,
     channel_label: str,
     action_label: str,
     succeeded: bool,
     detail: str,
     avatar_url: str | None = None,
     offence_num: int | None = None,
+    message_content: str | None = None,
+    roles: list[dict] | None = None,
+    accent: int | None = None,
 ) -> None:
-    """Log honeypot actions to MongoDB, console, and optional admin-only log channel using Components V2."""
+    """Log honeypot actions to MongoDB, console, and configured admin log channel using Components V2."""
     now_ist = await get_ist_now()
     timestamp = now_ist.strftime("%Y-%m-%d %H:%M:%S IST")
     status = f"SUCCESS ({detail})" if succeeded else f"FAILED ({detail})"
@@ -613,18 +728,19 @@ async def _log_honeypot_event(
         user_id=user_id,
         offence_num=offence_num,
         timestamp_ist=timestamp,
+        message_content=message_content,
+        roles=roles,
     )
 
     offence_str = f" | Offence: #{offence_num}" if offence_num is not None else ""
+    user_console = f"{user_label} ({user_id})" if user_label or user_id else "System"
     print(
         f"[HONEYPOT] [{timestamp}] Action: {action_label}{offence_str} | Status: {status} | "
-        f"User: {user_label} ({user_id}) | Channel: {channel_label}"
+        f"User: {user_console} | Channel: {channel_label}"
     )
 
-    if not _log_channel_id:
-        return
-    log_channel = guild.get_channel(_log_channel_id)
-    if not isinstance(log_channel, discord.TextChannel):
+    log_channel = await _resolve_log_channel(guild)
+    if log_channel is None:
         return
 
     title = (
@@ -632,25 +748,46 @@ async def _log_honeypot_event(
         if succeeded
         else f"## {EMOJI_HONEYPOT} Honeypot — {action_label} Failed"
     )
-    body_lines = [
-        f"**User:** {user_label} (`{user_id}`)",
-        f"**Channel:** {channel_label}",
-        f"**Action:** {action_label}",
-    ]
+    body_lines: list[str] = []
+    if user_label and user_id is not None:
+        body_lines.append(f"**User:** {user_label} (`{user_id}`) <@{user_id}>")
+    elif user_label:
+        body_lines.append(f"**User:** {user_label}")
+    elif user_id is not None:
+        body_lines.append(f"**User:** <@{user_id}> (`{user_id}`)")
+    body_lines.append(f"**Channel:** {channel_label}")
+    body_lines.append(f"**Action:** {action_label}")
     if offence_num is not None:
         body_lines.append(f"**Offence:** #{offence_num}")
     body_lines.append(f"**Result:** {status}")
+    if message_content is not None:
+        safe_msg = message_content.replace("```", "'''")
+        if len(safe_msg) > 900:
+            safe_msg = safe_msg[:897] + "…"
+        body_lines.append(f"**Message Sent:**\n```\n{safe_msg}\n```")
+    if roles is not None:
+        body_lines.append(f"**Roles Before Ban:** {_format_roles_discord(roles)}")
+
+    if accent is None:
+        if not succeeded:
+            accent = ACCENT_WARNING
+        elif "unban" in action_label.lower():
+            accent = ACCENT_SUCCESS
+        elif "channel" in action_label.lower():
+            accent = ACCENT_PRIMARY
+        else:
+            accent = ACCENT_DANGER
 
     view = v2_card(
         "\n".join(body_lines),
         title=title,
         footer=timestamp,
-        accent=ACCENT_DANGER if succeeded else ACCENT_WARNING,
+        accent=accent,
         thumbnail_url=avatar_url,
     )
 
     try:
-        await log_channel.send(view=view)
+        await log_channel.send(view=view, allowed_mentions=discord.AllowedMentions.none())
     except Exception as e:
         print(f"[HONEYPOT] Failed to send admin log message to {_log_channel_id}: {e}")
 
@@ -668,7 +805,7 @@ def is_exempt_from_honeypot(guild: discord.Guild, member: discord.Member) -> boo
     return False
 
 
-async def _record_offence(guild_id: int, member: discord.Member) -> int:
+async def _record_offence(guild_id: int, member: discord.Member, roles: list[dict] | None = None) -> int:
     """Atomically increment and return the user's honeypot offence count for this guild."""
     db = get_db()
     if db is None:
@@ -686,6 +823,7 @@ async def _record_offence(guild_id: int, member: discord.Member) -> int:
                 f"entries.{key}.user_id": member.id,
                 f"entries.{key}.username": str(member),
                 f"entries.{key}.last_offence_at": now_ist.strftime("%Y-%m-%d %H:%M:%S IST"),
+                f"entries.{key}.last_roles": list(roles or []),
             },
         },
         upsert=True,
@@ -694,13 +832,21 @@ async def _record_offence(guild_id: int, member: discord.Member) -> int:
     return int(doc.get("entries", {}).get(key, {}).get("count", 1))
 
 
-async def _schedule_unban(guild_id: int, member: discord.Member, offence_count: int, ban_days: int) -> None:
-    """Persist a scheduled timed unban in MongoDB so it survives bot restarts."""
+async def _schedule_unban(
+    guild_id: int,
+    member: discord.Member,
+    offence_count: int,
+    ban_days: int,
+    roles: list[dict] | None = None,
+    unban_at: float | None = None,
+) -> None:
+    """Persist a scheduled timed unban (with pre-ban roles) in MongoDB so it survives bot restarts."""
     db = get_db()
     if db is None:
         return
 
-    unban_at = time.time() + (ban_days * 86400)
+    if unban_at is None:
+        unban_at = time.time() + (ban_days * 86400)
     unban_dt_utc = datetime.fromtimestamp(unban_at, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
     key = f"{guild_id}:{member.id}"
     await db[COLLECTION].update_one(
@@ -715,11 +861,70 @@ async def _schedule_unban(guild_id: int, member: discord.Member, offence_count: 
                     "ban_days": ban_days,
                     "unban_at": unban_at,
                     "unban_at_utc": unban_dt_utc,
+                    "roles": list(roles or []),
                 }
             }
         },
         upsert=True,
     )
+
+
+async def _get_honeypot_message(field: str, fallback: str) -> str:
+    """Read an editable honeypot message template from MongoDB with cached fallback."""
+    db = get_db()
+    if db is not None:
+        try:
+            cfg = await db[COLLECTION].find_one({"_id": "config"}, projection={field: 1}) or {}
+            raw = (cfg.get(field) or "").strip()
+            if raw:
+                return raw
+        except Exception:
+            pass
+    return fallback
+
+
+async def _send_honeypot_ban_dm(
+    guild: discord.Guild,
+    member: discord.Member,
+    channel_name: str,
+    offence_count: int,
+    ban_days: int,
+    unban_at: float | None = None,
+) -> bool:
+    """Send a pre-ban DM explaining the honeypot ban and unban status (instant or Unix countdown)."""
+    if ban_days <= 0:
+        status_line = (
+            "**Unban Status:** Unbanned instantly (1st offence softban).\n"
+            "Your recent messages were purged, and you can rejoin the server immediately with an invite link."
+        )
+    else:
+        unban_ts = int(unban_at if unban_at is not None else time.time() + (ban_days * 86400))
+        day_label = "1 day" if ban_days == 1 else f"{ban_days} days"
+        status_line = (
+            f"**Unban Status:** Timed ban (**{day_label}**) — you will be automatically unbanned "
+            f"**<t:{unban_ts}:R>** (<t:{unban_ts}:f>)."
+        )
+
+    custom_intro = await _get_honeypot_message("ban_dm_message", _ban_dm_message or DEFAULT_BAN_DM_MESSAGE)
+    rendered_intro = (
+        custom_intro
+        .replace("{server}", guild.name)
+        .replace("{channel}", channel_name)
+    )
+    body = f"{rendered_intro}\n\n{status_line}"
+    card = v2_card(
+        body,
+        title=f"{EMOJI_HONEYPOT} Honeypot Ban Notice",
+        footer=f"{guild.name} • Offence #{offence_count}",
+        accent=ACCENT_DANGER,
+    )
+    try:
+        await member.send(view=card)
+        return True
+    except (discord.Forbidden, discord.HTTPException):
+        return False
+    except Exception:
+        return False
 
 
 async def handle_honeypot_message(message: discord.Message) -> bool:
@@ -757,6 +962,8 @@ async def handle_honeypot_message(message: discord.Message) -> bool:
     _banning_users.add(lock_key)
     avatar_url = member.display_avatar.url if member.display_avatar else None
     ch_label = f"`#{message.channel.name}` (`{message.channel.id}`)"
+    trigger_msg = _summarize_trigger_message(message)
+    pre_ban_roles = _snapshot_member_roles(member)
     try:
         bot_member = guild.me
         if bot_member is None or not bot_member.guild_permissions.ban_members:
@@ -769,6 +976,7 @@ async def handle_honeypot_message(message: discord.Message) -> bool:
                 succeeded=False,
                 detail="Bot lacks Ban Members permission",
                 avatar_url=avatar_url,
+                message_content=trigger_msg,
             )
             return True
 
@@ -782,48 +990,99 @@ async def handle_honeypot_message(message: discord.Message) -> bool:
                 succeeded=False,
                 detail="Member has an equal or higher role than the bot",
                 avatar_url=avatar_url,
+                message_content=trigger_msg,
             )
             return True
 
-        offence_count = await _record_offence(guild.id, member)
+        offence_count = await _record_offence(guild.id, member, roles=pre_ban_roles)
         ban_days = max(0, offence_count - 1)
 
         if ban_days == 0:
-            # 1st offence: ban with full message purge (7 days max) then unban immediately
+            # 1st offence: notify via DM before ban, then softban (ban + 7d purge + instant unban)
+            await _send_honeypot_ban_dm(
+                guild,
+                member,
+                message.channel.name,
+                offence_count,
+                ban_days=0,
+            )
             await guild.ban(
                 member,
                 reason=f"{SOFTBAN_REASON} (Offence #1 — softban)",
                 delete_message_seconds=DELETE_MESSAGE_SECONDS,
             )
-            try:
-                await guild.unban(
-                    member,
-                    reason=f"{SOFTBAN_REASON} (Offence #1 — instant unban)",
-                )
-                detail = "Banned, purged server messages, and unbanned instantly"
-            except Exception as unban_err:
-                detail = f"Banned and purged messages, but instant unban failed: {unban_err}"
-
             await _log_honeypot_event(
                 guild,
                 str(member),
                 member.id,
                 ch_label,
-                "Softban (Instant Unban)",
+                "Softban (Banned)",
                 succeeded=True,
-                detail=detail,
+                detail="Banned and purged last 7 days of server messages (instant unban follows)",
                 avatar_url=avatar_url,
                 offence_num=offence_count,
+                message_content=trigger_msg,
+                roles=pre_ban_roles,
             )
+            _bot_unbanning.add(lock_key)
+            try:
+                await guild.unban(
+                    member,
+                    reason=f"{SOFTBAN_REASON} (Offence #1 — instant unban)",
+                )
+                await _log_honeypot_event(
+                    guild,
+                    str(member),
+                    member.id,
+                    ch_label,
+                    "Unban (Softban Complete)",
+                    succeeded=True,
+                    detail="Unbanned immediately after softban message purge",
+                    avatar_url=avatar_url,
+                    offence_num=offence_count,
+                    roles=pre_ban_roles,
+                    accent=ACCENT_SUCCESS,
+                )
+            except Exception as unban_err:
+                await _log_honeypot_event(
+                    guild,
+                    str(member),
+                    member.id,
+                    ch_label,
+                    "Unban (Softban)",
+                    succeeded=False,
+                    detail=f"Instant unban failed: {unban_err}",
+                    avatar_url=avatar_url,
+                    offence_num=offence_count,
+                    roles=pre_ban_roles,
+                )
+            finally:
+                _bot_unbanning.discard(lock_key)
         else:
-            # 2nd+ offence: ban with full message purge for (offence_count - 1) days
+            # 2nd+ offence: notify via DM with exact unban timestamp before ban, then timed ban
             day_label = "1 day" if ban_days == 1 else f"{ban_days} days"
+            unban_at = time.time() + (ban_days * 86400)
+            await _send_honeypot_ban_dm(
+                guild,
+                member,
+                message.channel.name,
+                offence_count,
+                ban_days=ban_days,
+                unban_at=unban_at,
+            )
             await guild.ban(
                 member,
                 reason=f"{SOFTBAN_REASON} (Offence #{offence_count} — {day_label} ban)",
                 delete_message_seconds=DELETE_MESSAGE_SECONDS,
             )
-            await _schedule_unban(guild.id, member, offence_count, ban_days)
+            await _schedule_unban(
+                guild.id,
+                member,
+                offence_count,
+                ban_days,
+                roles=pre_ban_roles,
+                unban_at=unban_at,
+            )
             await _log_honeypot_event(
                 guild,
                 str(member),
@@ -834,6 +1093,8 @@ async def handle_honeypot_message(message: discord.Message) -> bool:
                 detail=f"Banned for {day_label} with server message purge; auto-unban scheduled",
                 avatar_url=avatar_url,
                 offence_num=offence_count,
+                message_content=trigger_msg,
+                roles=pre_ban_roles,
             )
     except discord.NotFound:
         await _log_honeypot_event(
@@ -885,18 +1146,80 @@ async def handle_honeypot_message(message: discord.Message) -> bool:
     return True
 
 
+async def _get_honeypot_ban_stats(guild_id: int) -> tuple[int, int]:
+    """Return (total_bans_triggered, unique_accounts_caught) for a guild from MongoDB."""
+    db = get_db()
+    if db is None:
+        return 0, 0
+    doc = await db[COLLECTION].find_one({"_id": "offences"}) or {}
+    entries = doc.get("entries") or {}
+    total_bans = 0
+    unique_users = 0
+    for item in entries.values():
+        if not isinstance(item, dict):
+            continue
+        if int(item.get("guild_id") or 0) != guild_id:
+            continue
+        cnt = int(item.get("count") or 0)
+        if cnt > 0:
+            total_bans += cnt
+            unique_users += 1
+    return total_bans, unique_users
+
+
+class HoneypotInfoView(discord.ui.View):
+    """Persistent button shown below the Honeypot Warning Card explaining the trap & live ban count."""
+
+    def __init__(self) -> None:
+        super().__init__(timeout=None)
+
+    @discord.ui.button(
+        label="What is this channel?",
+        emoji=EMOJI_HONEYPOT,
+        style=discord.ButtonStyle.secondary,
+        custom_id="kac:honeypot:info",
+    )
+    async def show_info(self, interaction: discord.Interaction, _button: discord.ui.Button) -> None:
+        guild = interaction.guild
+        total_bans, unique_users = await _get_honeypot_ban_stats(guild.id) if guild else (0, 0)
+        ban_word = "ban" if total_bans == 1 else "bans"
+        acct_word = "account" if unique_users == 1 else "accounts"
+
+        info_intro = await _get_honeypot_message(
+            "info_button_message",
+            _info_button_message or DEFAULT_INFO_BUTTON_MESSAGE,
+        )
+        body = (
+            f"{info_intro}\n\n"
+            f"**Caught on this server so far:** **{total_bans:,}** {ban_word} triggered across **{unique_users:,}** unique {acct_word}."
+        )
+        view = v2_card(
+            body,
+            title=f"## {EMOJI_HONEYPOT} What is a Honeypot Channel?",
+            footer="Only you can see this message • Stay safe and don't post here",
+            accent=ACCENT_WARNING,
+        )
+        await interaction.response.send_message(view=view, ephemeral=True)
+
+
+def register_honeypot_views(client: discord.Client) -> None:
+    """Register persistent Honeypot button views on bot startup."""
+    client.add_view(HoneypotInfoView())
+
+
 async def _post_honeypot_warning(channel: discord.TextChannel) -> tuple[bool, str]:
-    """Post the Honeypot Warning Card PNG inside the channel, falling back to text on error."""
+    """Post the Honeypot Warning Card PNG with persistent info button inside the channel."""
     from bot_functions.honeypot_card import FALLBACK_WARNING_TEXT, get_honeypot_warning_card_file
 
+    info_view = HoneypotInfoView()
     try:
         card_file = await get_honeypot_warning_card_file()
-        await channel.send(file=card_file)
+        await channel.send(file=card_file, view=info_view)
         return True, "image"
     except Exception as e:
         print(f"[HONEYPOT] Failed to render/send warning card in #{channel.name} ({channel.id}): {e}")
         try:
-            await channel.send(FALLBACK_WARNING_TEXT)
+            await channel.send(FALLBACK_WARNING_TEXT, view=info_view)
             return True, "text_fallback"
         except Exception as text_err:
             print(f"[HONEYPOT] Failed to send fallback warning text in #{channel.name} ({channel.id}): {text_err}")
@@ -956,14 +1279,14 @@ async def create_honeypot_channel(
 
     admin_member = guild.get_member(admin_user_id)
     admin_label = str(admin_member) if admin_member else f"Admin {admin_user_id}"
-    await _record_honeypot_log(
-        guild_id=guild.id,
-        action_label="Channel Created",
-        channel_label=f"`#{channel.name}` (`{channel.id}`)",
-        detail=f"Created in category '{live_category.name}' (warning: {warn_mode if warn_ok else 'failed'}).",
-        succeeded=True,
+    await _log_honeypot_event(
+        guild=guild,
         user_label=admin_label,
         user_id=admin_user_id,
+        channel_label=f"`#{channel.name}` (`{channel.id}`)",
+        action_label="Channel Created",
+        succeeded=True,
+        detail=f"Created in category '{live_category.name}' (warning: {warn_mode if warn_ok else 'failed'}).",
     )
 
     ch_perms = channel.permissions_for(bot_member)
@@ -1075,14 +1398,14 @@ async def reconcile_honeypot_categories(
                 except discord.NotFound:
                     pass
                 await unregister_honeypot_channel(ch_id)
-                await _record_honeypot_log(
-                    guild_id=guild.id,
-                    action_label="Channel Removed",
-                    channel_label=f"`#{ch_name}` (`{ch_id}`)",
-                    detail=f"Removed from category '{cat_name}' via /honeypot config.",
-                    succeeded=True,
+                await _log_honeypot_event(
+                    guild=guild,
                     user_label=admin_label,
                     user_id=admin_user_id,
+                    channel_label=f"`#{ch_name}` (`{ch_id}`)",
+                    action_label="Channel Removed",
+                    succeeded=True,
+                    detail=f"Removed from category '{cat_name}' via /honeypot config.",
                 )
                 removed_lines.append(f"- **{cat_name}** → `#{ch_name}` deleted")
             except discord.Forbidden:
@@ -1203,12 +1526,15 @@ async def _process_pending_unbans(client: discord.Client, col) -> None:
         username = str(item.get("username") or f"User {user_id}")
         ban_days = int(item.get("ban_days", 1))
         offence_count = item.get("offence_count")
+        saved_roles = item.get("roles") if isinstance(item.get("roles"), list) else []
 
         guild = client.get_guild(guild_id)
         if guild is None:
             continue
 
         day_label = "1 day" if ban_days == 1 else f"{ban_days} days"
+        lock_key = (guild_id, user_id)
+        _bot_unbanning.add(lock_key)
         try:
             await guild.unban(
                 discord.Object(id=user_id),
@@ -1224,12 +1550,52 @@ async def _process_pending_unbans(client: discord.Client, col) -> None:
                 succeeded=True,
                 detail=f"{day_label} ban expired; user unbanned",
                 offence_num=offence_count,
+                roles=saved_roles,
+                accent=ACCENT_SUCCESS,
             )
         except discord.NotFound:
             # Already unbanned manually by an admin — clear pending entry cleanly
             await col.update_one({"_id": "pending_unbans"}, {"$unset": {f"entries.{key}": ""}})
         except Exception as e:
             print(f"[HONEYPOT] Failed to auto-unban {user_id} in guild {guild_id}: {e}")
+        finally:
+            _bot_unbanning.discard(lock_key)
+
+
+async def handle_honeypot_member_unban(guild: discord.Guild, user: discord.User) -> None:
+    """Log manual unbans of honeypot-banned users to both the dashboard and Discord log channel."""
+    lock_key = (guild.id, user.id)
+    if lock_key in _bot_unbanning:
+        return
+
+    db = get_db()
+    if db is None:
+        return
+    col = db[COLLECTION]
+    key = f"{guild.id}:{user.id}"
+
+    pending_doc = await col.find_one({"_id": "pending_unbans"}, {f"entries.{key}": 1}) or {}
+    pending = (pending_doc.get("entries") or {}).get(key)
+    if not isinstance(pending, dict):
+        return
+
+    await col.update_one({"_id": "pending_unbans"}, {"$unset": {f"entries.{key}": ""}})
+    saved_roles = pending.get("roles") if isinstance(pending.get("roles"), list) else []
+    offence_count = pending.get("offence_count")
+    avatar_url = user.display_avatar.url if user.display_avatar else None
+    await _log_honeypot_event(
+        guild,
+        str(user),
+        user.id,
+        "Honeypot System",
+        "Manual Unban",
+        succeeded=True,
+        detail="User was manually unbanned before timed honeypot ban expired",
+        avatar_url=avatar_url,
+        offence_num=offence_count,
+        roles=saved_roles,
+        accent=ACCENT_SUCCESS,
+    )
 
 
 async def _rotate_honeypot_channel_names(client: discord.Client, col) -> None:
@@ -1271,12 +1637,14 @@ async def _rotate_honeypot_channel_names(client: discord.Client, col) -> None:
                     }
                 },
             )
-            await _record_honeypot_log(
-                guild_id=guild_id,
-                action_label="Channel Rotated",
+            await _log_honeypot_event(
+                guild=guild,
+                user_label=None,
+                user_id=None,
                 channel_label=f"`#{new_name}` (`{cid}`)",
-                detail=f"Daily name rotation: #{old_name} → #{new_name}",
+                action_label="Channel Rotated",
                 succeeded=True,
+                detail=f"Daily name rotation: #{old_name} → #{new_name}",
             )
             print(f"[HONEYPOT] Rotated channel #{old_name} -> #{new_name} ({cid})")
         except discord.HTTPException as e:
