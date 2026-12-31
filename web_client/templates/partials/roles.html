@@ -158,14 +158,14 @@
         <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#tags"/></svg>
         Menu roles
       </h2>
-      <span class="badge muted">{{ menu.items|length }} / 25</span>
+      <span class="badge muted">{{ menu['items']|length }} / 25</span>
     </div>
 
     {% if is_new %}
       <div class="empty">Create and save the menu settings on the left first, then add up to 25 roles here.</div>
     {% else %}
-      {% if menu.items %}
-        {% for item in menu.items %}
+      {% if menu['items'] %}
+        {% for item in menu['items'] %}
         <div class="row">
           <div class="grow">
             <strong>{{ item.emoji }} {{ item.label }}</strong>
@@ -227,7 +227,7 @@
         </div>
       </form>
 
-      {% if menu.items %}
+      {% if menu['items'] %}
       <form hx-post="/actions/roles/clear" hx-target="#page-content" hx-confirm="Clear every role from this menu?">
         <input type="hidden" name="menu_id" value="{{ menu.id }}">
         <div class="actions">
