@@ -193,6 +193,7 @@ OP_LABELS = {
     "untrack": "Monitoring stopped",
     "say": "Message sent",
     "botConfig": "Public command channels",
+    "commandToggle": "Slash command",
     "watcher": "Server watcher",
     "watcherClear": "Watcher logs cleared",
 }
@@ -1850,6 +1851,46 @@ async def save_allowed_channels_config(guild_id: str, channel_ids: list[str]) ->
     return True, "Public command channel list cleared — public replies are now allowed in all channels."
 
 
+async def get_disabled_commands_config(guild_id: str) -> set[str]:
+    db = get_db()
+    if db is None or not guild_id:
+        return set()
+    doc = await db["bot_config"].find_one({"_id": "settings"}) or {}
+    raw_map = doc.get("disabled_commands") or {}
+    raw_list = raw_map.get(str(guild_id)) or []
+    return {str(name).strip().lower() for name in raw_list if isinstance(name, str) and name.strip()}
+
+
+async def toggle_slash_command(guild_id: str, command_name: str, enabled: bool) -> tuple[bool, str]:
+    db = get_db()
+    if db is None:
+        return False, "MongoDB is not connected."
+    if not guild_id:
+        return False, "Guild ID is not configured."
+    cmd = (command_name or "").strip().lower()
+    if not cmd:
+        return False, "Command name is required."
+    field = f"disabled_commands.{guild_id}"
+    if enabled:
+        await db["bot_config"].update_one(
+            {"_id": "settings"},
+            {"$pull": {field: cmd}},
+            upsert=True,
+        )
+    else:
+        await db["bot_config"].update_one(
+            {"_id": "settings"},
+            {"$addToSet": {field: cmd}},
+            upsert=True,
+        )
+    await notify_bot_reload("bot_config")
+    state_word = "enabled" if enabled else "disabled"
+    await record_activity("commandToggle", f"/{cmd} {state_word}")
+    if enabled:
+        return True, f"/{cmd} enabled."
+    return True, f"/{cmd} turned off — users will see a private notice if they run it."
+
+
 # ==============================================================================
 # SERVER WATCHER DATA & MUTATIONS
 # ==============================================================================
@@ -1862,8 +1903,27 @@ WATCHER_EVENT_OPTIONS: list[tuple[str, str]] = [
     ("vc_move", "VC Switch"),
     ("msg_delete", "Message Delete"),
     ("msg_edit", "Message Edit"),
+    ("msg_purge", "Message Purge (Bulk Delete)"),
+    ("member_join", "Member Join"),
+    ("member_leave", "Member Leave"),
+    ("member_name_update", "Nickname / Username Change"),
     ("dp_change", "DP / Avatar Change (512×512)"),
     ("role_mod", "Role Modification (Added / Removed)"),
+    ("member_ban", "Member Ban"),
+    ("member_unban", "Member Unban"),
+    ("member_timeout", "Member Timeout"),
+    ("member_untimeout", "Timeout Removed"),
+    ("channel_create", "Channel Created"),
+    ("channel_update", "Channel Updated"),
+    ("channel_delete", "Channel Deleted"),
+    ("thread_create", "Thread Created"),
+    ("thread_update", "Thread Updated"),
+    ("thread_delete", "Thread Deleted"),
+    ("role_create", "Role Created"),
+    ("role_update", "Role Updated"),
+    ("role_delete", "Role Deleted"),
+    ("guild_update", "Server Settings Updated"),
+    ("emoji_update", "Server Emojis Updated"),
 ]
 
 WATCHER_EVENT_LABELS: dict[str, str] = {
@@ -1901,11 +1961,28 @@ async def get_watcher_bundle(event_filter: str = "all", limit: int = 500) -> dic
     if event_filter == "vc":
         query["event"] = {"$in": ["vc_join", "vc_left", "vc_move"]}
     elif event_filter == "msg":
-        query["event"] = {"$in": ["msg_delete", "msg_edit"]}
+        query["event"] = {"$in": ["msg_delete", "msg_edit", "msg_purge"]}
+    elif event_filter == "members":
+        query["event"] = {"$in": ["member_join", "member_leave", "member_name_update"]}
+    elif event_filter == "mod":
+        query["event"] = {"$in": ["member_ban", "member_unban", "member_timeout", "member_untimeout"]}
     elif event_filter == "dp":
         query["event"] = "dp_change"
     elif event_filter == "roles":
-        query["event"] = {"$in": ["role_mod", "role_restore"]}
+        query["event"] = {"$in": ["role_mod", "role_restore", "role_create", "role_update", "role_delete"]}
+    elif event_filter == "server":
+        query["event"] = {
+            "$in": [
+                "channel_create",
+                "channel_update",
+                "channel_delete",
+                "thread_create",
+                "thread_update",
+                "thread_delete",
+                "guild_update",
+                "emoji_update",
+            ]
+        }
 
     logs: list[dict[str, Any]] = []
     cursor = db["watcher_logs"].find(query).sort("timestamp", -1).limit(limit)
@@ -1913,11 +1990,17 @@ async def get_watcher_bundle(event_filter: str = "all", limit: int = 500) -> dic
         ts = float(doc.get("timestamp", 0))
         dt_str = datetime.fromtimestamp(ts, tz=IST).strftime("%d %b %Y, %I:%M:%S %p IST") if ts else ""
         ev = str(doc.get("event", ""))
+        subject_name = (
+            doc.get("user_name")
+            or doc.get("role_name")
+            or doc.get("channel_name")
+            or (str(doc["user_id"]) if doc.get("user_id") else "Server")
+        )
         logs.append({
             "event": ev,
             "event_label": WATCHER_EVENT_LABELS.get(ev, ev),
             "action": str(doc.get("action", "")),
-            "user_name": str(doc.get("user_name") or doc.get("user_id", "Unknown")),
+            "user_name": str(subject_name),
             "actor_name": str(doc.get("actor_name") or ""),
             "channel_name": str(doc.get("channel_name") or ""),
             "summary": str(doc.get("summary") or ""),
@@ -1950,6 +2033,8 @@ async def save_watcher_config(
                 "log_channel_id": ch_int,
                 "events": clean_events,
                 "restore_roles_on_rejoin": bool(restore_roles_on_rejoin),
+                "vc_move_migrated": True,
+                "watcher_events_v2": True,
             }
         },
         upsert=True,

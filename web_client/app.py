@@ -842,6 +842,7 @@ async def _commands_context() -> dict[str, Any]:
     shell = await data.get_shell_context()
     directory = await data.get_guild_directory()
     allowed = await data.get_allowed_channels_config(shell["guild_id"])
+    disabled = await data.get_disabled_commands_config(shell["guild_id"])
     groups: dict[str, list[tuple[str, str]]] = {}
     group_map = {
         "xp": "Leveling",
@@ -860,7 +861,12 @@ async def _commands_context() -> dict[str, Any]:
         root = cmd_name.split(" ", 1)[0]
         grp = group_map.get(root, "Utilities")
         groups.setdefault(grp, []).append((cmd_name, desc))
-    return {"cmd_groups": groups, "allowed_channels": allowed, "dir": directory}
+    return {
+        "cmd_groups": groups,
+        "allowed_channels": allowed,
+        "disabled_commands": disabled,
+        "dir": directory,
+    }
 
 
 @app.get("/commands", response_class=HTMLResponse)
@@ -873,6 +879,17 @@ async def action_save_command_channels(request: Request):
     form = await request.form()
     shell = await data.get_shell_context()
     ok, msg = await data.save_allowed_channels_config(shell["guild_id"], form.getlist("allowed_channels"))
+    return await _render_page(request, "commands", "partials/commands.html", await _commands_context(), toast=(msg, not ok))
+
+
+@app.post("/actions/commands/toggle", response_class=HTMLResponse)
+async def action_toggle_command(
+    request: Request,
+    command: str = Form(...),
+    enabled: str = Form(default=""),
+):
+    shell = await data.get_shell_context()
+    ok, msg = await data.toggle_slash_command(shell["guild_id"], command, bool(enabled))
     return await _render_page(request, "commands", "partials/commands.html", await _commands_context(), toast=(msg, not ok))
 
 

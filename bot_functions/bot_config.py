@@ -17,6 +17,9 @@ COLLECTION = "bot_config"
 # In-memory cache: {guild_id: [allowed_channel_id, ...]}
 _allowed_channels_cache: dict[int, list[int]] = {}
 
+# In-memory cache: {guild_id: {qualified_command_name_lower, ...}}
+_disabled_commands_cache: dict[int, set[str]] = {}
+
 # Qualified slash command names whose replies cannot be sent ephemerally and
 # should immediately redirect non-admin users to the configured bot channels.
 NON_EPHEMERAL_COMMANDS: set[str] = set()
@@ -39,13 +42,20 @@ async def ensure_bot_config_sections() -> bool:
         doc = {
             "_id": "settings",
             "allowed_command_channels": {},
+            "disabled_commands": {},
         }
         await col.insert_one(doc)
         print("[BOT_CONFIG] Created default bot_config.settings document in MongoDB.")
     else:
+        updates = {}
         if "allowed_command_channels" not in doc or not isinstance(doc["allowed_command_channels"], dict):
-            await col.update_one({"_id": "settings"}, {"$set": {"allowed_command_channels": {}}})
+            updates["allowed_command_channels"] = {}
             doc["allowed_command_channels"] = {}
+        if "disabled_commands" not in doc or not isinstance(doc["disabled_commands"], dict):
+            updates["disabled_commands"] = {}
+            doc["disabled_commands"] = {}
+        if updates:
+            await col.update_one({"_id": "settings"}, {"$set": updates})
         print("[BOT_CONFIG] Verified bot_config.settings in MongoDB.")
 
     _allowed_channels_cache.clear()
@@ -58,12 +68,39 @@ async def ensure_bot_config_sections() -> bool:
             if clean_ids:
                 _allowed_channels_cache[int(gid_str)] = clean_ids
 
+    _disabled_commands_cache.clear()
+    raw_disabled = doc.get("disabled_commands", {})
+    if isinstance(raw_disabled, dict):
+        for gid_str, cmd_list in raw_disabled.items():
+            if not str(gid_str).isdigit() or not isinstance(cmd_list, list):
+                continue
+            clean_cmds = {
+                str(name).strip().lower()
+                for name in cmd_list
+                if isinstance(name, str) and name.strip()
+            }
+            if clean_cmds:
+                _disabled_commands_cache[int(gid_str)] = clean_cmds
+
     return True
 
 
 def get_allowed_command_channels(guild_id: int) -> list[int]:
     """Return the cached list of allowed text channel IDs for normal user commands (empty = all channels)."""
     return list(_allowed_channels_cache.get(guild_id, []))
+
+
+def get_disabled_commands(guild_id: int) -> set[str]:
+    """Return the cached set of disabled qualified slash command names for a guild."""
+    return set(_disabled_commands_cache.get(guild_id, set()))
+
+
+def is_command_disabled(guild_id: int, command_name: str) -> bool:
+    """Return True if the given qualified slash command is disabled in this guild."""
+    cmd = (command_name or "").strip().lower()
+    if not cmd:
+        return False
+    return cmd in _disabled_commands_cache.get(guild_id, set())
 
 
 async def set_allowed_command_channels(
@@ -207,6 +244,22 @@ async def check_command_channel_allowed(interaction: discord.Interaction) -> boo
     """
     if interaction.guild is None:
         return True
+
+    cmd = interaction.command
+    cmd_name = getattr(cmd, "qualified_name", "").strip().lower() if cmd is not None else ""
+    if cmd_name and is_command_disabled(interaction.guild.id, cmd_name):
+        warning_view = v2_warning(
+            f"`/{cmd_name}` has been turned off by a server administrator.",
+            title="Command Disabled",
+        )
+        try:
+            if not interaction.response.is_done():
+                await interaction.response.send_message(view=warning_view, ephemeral=True)
+            else:
+                await interaction.followup.send(view=warning_view, ephemeral=True)
+        except discord.HTTPException:
+            pass
+        return False
 
     if isinstance(interaction.user, discord.Member) and interaction.user.guild_permissions.administrator:
         return True

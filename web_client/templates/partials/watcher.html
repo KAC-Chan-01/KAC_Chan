@@ -72,8 +72,8 @@
       <span class="badge muted">{{ watcher.logs|length }}</span>
     </div>
 
-    <div class="tabs" style="margin-bottom:12px;">
-      {% for fkey, flabel in [('all','All'), ('vc','VC'), ('msg','Messages'), ('dp','DP'), ('roles','Roles')] %}
+    <div class="tabs" style="margin-bottom:12px; flex-wrap:wrap;">
+      {% for fkey, flabel in [('all','All'), ('vc','VC'), ('msg','Messages'), ('members','Members'), ('mod','Mod'), ('roles','Roles'), ('server','Server'), ('dp','DP')] %}
       <a href="/watcher?f={{ fkey }}" hx-get="/watcher?f={{ fkey }}" hx-target="#page-content" hx-push-url="true"
          class="{{ 'selected' if watcher.filter == fkey else '' }}">{{ flabel }}</a>
       {% endfor %}
@@ -85,11 +85,11 @@
         <div class="row" style="align-items:flex-start;">
           <div class="grow">
             <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:4px;">
-              <span class="badge {{ 'mint' if log.event in ('vc_join', 'role_restore') or (log.event == 'role_mod' and log.action == 'added') else ('gold' if log.event in ('vc_move', 'msg_edit', 'dp_change') else 'pink') }}">
+              <span class="badge {{ 'mint' if log.event in ('vc_join', 'role_restore', 'member_join', 'member_unban', 'member_untimeout', 'channel_create', 'thread_create', 'role_create') or (log.event == 'role_mod' and log.action == 'added') else ('gold' if log.event in ('vc_move', 'msg_edit', 'dp_change', 'member_name_update', 'member_timeout', 'channel_update', 'thread_update', 'role_update', 'guild_update', 'emoji_update') else 'pink') }}">
                 {{ log.event_label }}
               </span>
               <strong>{{ log.user_name }}</strong>
-              {% if log.channel_name %}<small>{{ log.channel_name }}</small>{% endif %}
+              {% if log.channel_name and log.channel_name != log.user_name %}<small>{{ log.channel_name }}</small>{% endif %}
             </div>
 
             {% if log.event == 'msg_delete' %}
@@ -124,7 +124,7 @@
               </small>
 
             {% else %}
-              <small style="display:block; margin-top:2px;">{{ log.summary }}</small>
+              <small style="display:block; white-space:pre-wrap; margin-top:2px;">{{ log.summary }}</small>
             {% endif %}
 
             <small style="display:block; opacity:0.65; margin-top:4px;">{{ log.formatted_time }}</small>

@@ -77,17 +77,7 @@ from bot_functions.rank_card import (
     save_card_background,
     save_card_prefs,
 )
-from bot_functions.server_watcher import (
-    close_watcher_session,
-    ensure_watcher_sections,
-    handle_watcher_member_join,
-    handle_watcher_member_remove,
-    handle_watcher_member_update,
-    handle_watcher_message_delete,
-    handle_watcher_message_edit,
-    handle_watcher_user_update,
-    handle_watcher_voice_state,
-)
+from bot_functions import server_watcher
 from shared_functions.bridge import start_bot_bridge, stop_bot_bridge
 from shared_functions.state import BotState, derive_role_menu_state, get_system_snapshot, transition
 from bot_functions.ui import (
@@ -119,9 +109,13 @@ if not TOKEN or TOKEN == "paste_your_discord_bot_token_here":
 
 # 2. Bot setup
 intents = discord.Intents.default()
-intents.voice_states = True
-intents.message_content = True
+intents.guilds = True
 intents.members = True
+intents.guild_messages = True
+intents.message_content = True
+intents.voice_states = True
+intents.moderation = True
+intents.expressions = True
 
 class KacCommandTree(app_commands.CommandTree):
     async def interaction_check(self, interaction: discord.Interaction) -> bool:
@@ -170,7 +164,7 @@ async def _graceful_close():
     except Exception:
         pass
     try:
-        await close_watcher_session()
+        await server_watcher.teardown(client)
     except Exception:
         pass
     try:
@@ -198,7 +192,7 @@ async def on_ready():
             await ensure_role_sections()
             await ensure_leveling_sections()
             await ensure_honeypot_sections(client)
-            await ensure_watcher_sections()
+            await server_watcher.setup(client)
         await sync_ntp_time()
         start_birthday_loop(client)
         start_honeypot_loop(client)
@@ -247,39 +241,16 @@ async def on_member_unban(guild: discord.Guild, user: discord.User):
 @client.event
 async def on_voice_state_update(member: discord.Member, before: discord.VoiceState, after: discord.VoiceState):
     await handle_voice_state_update(member, before, after)
-    await handle_watcher_voice_state(client, member, before, after)
-
-
-@client.event
-async def on_message_delete(message: discord.Message):
-    await handle_watcher_message_delete(client, message)
-
-
-@client.event
-async def on_message_edit(before: discord.Message, after: discord.Message):
-    await handle_watcher_message_edit(client, before, after)
-
-
-@client.event
-async def on_member_update(before: discord.Member, after: discord.Member):
-    await handle_watcher_member_update(client, before, after)
-
-
-@client.event
-async def on_user_update(before: discord.User, after: discord.User):
-    await handle_watcher_user_update(client, before, after)
 
 
 @client.event
 async def on_member_remove(member: discord.Member):
     await handle_member_leave(member)
-    await handle_watcher_member_remove(member)
 
 
 @client.event
 async def on_member_join(member: discord.Member):
     await handle_member_rejoin(member)
-    await handle_watcher_member_join(client, member)
 
 
 async def _deny_admin(interaction: discord.Interaction) -> None:

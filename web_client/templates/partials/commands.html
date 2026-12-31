@@ -41,21 +41,37 @@
 
 <div class="two">
   {% for group_name, cmds in cmd_groups.items() %}
+  {% set ns = namespace(active=0) %}
+  {% for cmd_name, _ in cmds %}
+    {% if (cmd_name|lower) not in disabled_commands %}
+      {% set ns.active = ns.active + 1 %}
+    {% endif %}
+  {% endfor %}
   <section class="panel">
     <div class="heading">
       <h2>
         <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#command"/></svg>
         {{ group_name }}
       </h2>
-      <span class="badge muted">{{ cmds|length }}</span>
+      <span class="badge {{ 'muted' if ns.active == cmds|length else 'gold' }}">
+        {% if ns.active == cmds|length %}{{ cmds|length }}{% else %}{{ ns.active }}/{{ cmds|length }} active{% endif %}
+      </span>
     </div>
     {% for cmd_name, desc in cmds %}
+    {% set is_enabled = (cmd_name|lower) not in disabled_commands %}
     <div class="row">
       <div class="grow">
         <strong>/{{ cmd_name }}</strong>
         {% if desc %}<small>{{ desc }}</small>{% endif %}
       </div>
-      <span class="badge mint">Active</span>
+      <span class="badge {{ 'mint' if is_enabled else 'pink' }}">{{ 'Active' if is_enabled else 'Disabled' }}</span>
+      <form hx-post="/actions/commands/toggle" hx-target="#page-content" hx-trigger="change">
+        <input type="hidden" name="command" value="{{ cmd_name }}">
+        <label class="switch" title="{{ 'Turn off' if is_enabled else 'Turn on' }} /{{ cmd_name }}">
+          <input type="checkbox" name="enabled" value="1" role="switch" aria-label="Toggle /{{ cmd_name }}" {{ 'checked' if is_enabled else '' }}>
+          <span></span>
+        </label>
+      </form>
     </div>
     {% endfor %}
   </section>
