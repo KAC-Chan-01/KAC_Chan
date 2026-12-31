@@ -110,7 +110,7 @@ Feature-specific emojis (such as custom emojis on Anniversary Role buttons and `
 
 1. **`/say`**: Intentionally sends raw plain text (`channel.send(message, allowed_mentions=AllowedMentions.none())`) so admins can speak naturally as KAC Chan without card chrome.
 2. **Discord Modals** (`discord.ui.Modal`): Native Discord popup form response required for free-text inputs (`/basic roles set`, `/anniversary roles set`, `/rankcard set` color pickers via `_CardColorModal`, and role description modals).
-3. **Server Watcher Event Logs (`bot_functions/server_watcher.py`)**: Uses standard `discord.Embed` with native Discord footer timestamps (`embed.timestamp` + IST footer) and attached 256×256 Before/After DP comparison PNGs (`attachment://dp_change.png`) for compact audit log scannability.
+3. **Server Watcher Event Logs (`bot_functions/server_watcher.py`)**: Uses standard `discord.Embed` with native Discord footer timestamps (`embed.timestamp` + IST footer) and attached 512×512 Before/After DP comparison PNGs (`attachment://dp_change.png`) for compact audit log scannability.
 
 > **Rank Cards (`bot_functions/rank_card.py`)**: Fully on Components V2 (`RankCardSetView`), including `rank_pill_color` (`#4+` pill override) and a **Preview in Kagura Studio** link button (`https://antyesti.github.io/Kagura.Studio/`) when `theme == "custom"`.
 

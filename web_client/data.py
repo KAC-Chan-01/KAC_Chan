@@ -1756,7 +1756,7 @@ WATCHER_EVENT_OPTIONS: list[tuple[str, str]] = [
     ("vc_left", "VC Left"),
     ("msg_delete", "Message Delete"),
     ("msg_edit", "Message Edit"),
-    ("dp_change", "DP / Avatar Change (256×256)"),
+    ("dp_change", "DP / Avatar Change (512×512)"),
     ("role_mod", "Role Modification (Added / Removed)"),
 ]
 

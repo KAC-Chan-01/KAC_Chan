@@ -300,7 +300,7 @@ async def handle_watcher_message_edit(
 
 
 # ==============================================================================
-# 3. DP / AVATAR CHANGE (256x256 BEFORE & AFTER)
+# 3. DP / AVATAR CHANGE (512x512 BEFORE & AFTER)
 # ==============================================================================
 
 async def _fetch_avatar_bytes(url: str) -> bytes | None:
@@ -335,7 +335,7 @@ def _process_dp_change_images(
     before_raw: bytes | None,
     after_raw: bytes | None,
 ) -> tuple[str | None, str | None, bytes | None]:
-    """Create 256x256 PNG copies of before & after avatars and a side-by-side comparison PNG."""
+    """Create 512x512 PNG copies of before & after avatars and a side-by-side comparison PNG."""
     AVATAR_DIR.mkdir(parents=True, exist_ok=True)
     ts_tag = f"{user_id}_{int(time.time() * 1000)}"
     before_img = None
@@ -346,30 +346,30 @@ def _process_dp_change_images(
     combined_bytes = None
 
     try:
-        def _load_256(raw: bytes | None) -> Image.Image:
+        def _load_512(raw: bytes | None) -> Image.Image:
             if raw:
                 with Image.open(io.BytesIO(raw)) as im:
                     converted = im.convert("RGBA")
                     try:
-                        return converted.resize((256, 256), Image.Resampling.LANCZOS)
+                        return converted.resize((512, 512), Image.Resampling.LANCZOS)
                     finally:
                         converted.close()
-            return Image.new("RGBA", (256, 256), (34, 39, 52, 255))
+            return Image.new("RGBA", (512, 512), (34, 39, 52, 255))
 
-        before_img = _load_256(before_raw)
-        after_img = _load_256(after_raw)
+        before_img = _load_512(before_raw)
+        after_img = _load_512(after_raw)
 
         before_file = f"{ts_tag}_before.png"
         after_file = f"{ts_tag}_after.png"
         before_img.save(AVATAR_DIR / before_file, format="PNG", optimize=True)
         after_img.save(AVATAR_DIR / after_file, format="PNG", optimize=True)
 
-        # Side-by-side 256x256 before | after composite for Discord embed
-        canvas = Image.new("RGBA", (536, 280), (24, 28, 38, 255))
-        canvas.paste(before_img, (8, 12), before_img)
-        canvas.paste(after_img, (272, 12), after_img)
+        # Side-by-side 512x512 before | after composite for Discord embed
+        canvas = Image.new("RGBA", (1064, 544), (24, 28, 38, 255))
+        canvas.paste(before_img, (16, 16), before_img)
+        canvas.paste(after_img, (536, 16), after_img)
         draw = ImageDraw.Draw(canvas)
-        draw.line([(268, 12), (268, 268)], fill=(122, 217, 198, 140), width=2)
+        draw.line([(532, 16), (532, 528)], fill=(122, 217, 198, 140), width=2)
 
         buf = io.BytesIO()
         try:
@@ -414,7 +414,7 @@ async def _log_dp_change(
 
     embed = discord.Embed(
         title=f"Avatar Changed ({scope})",
-        description=f"{user.mention} updated their profile picture.\n**Left:** Before (256×256) • **Right:** After (256×256)",
+        description=f"{user.mention} updated their profile picture.\n**Left:** Before (512×512) • **Right:** After (512×512)",
         color=discord.Color.from_str("#C4A7E7"),
         timestamp=datetime.now(timezone.utc),
     )
@@ -456,8 +456,8 @@ async def handle_watcher_user_update(
     await _log_dp_change(
         client,
         after,
-        before.display_avatar.with_size(256).url,
-        after.display_avatar.with_size(256).url,
+        before.display_avatar.with_size(512).url,
+        after.display_avatar.with_size(512).url,
         scope="Global",
     )
 
@@ -495,8 +495,8 @@ async def handle_watcher_member_update(
         await _log_dp_change(
             client,
             after,
-            before.display_avatar.with_size(256).url,
-            after.display_avatar.with_size(256).url,
+            before.display_avatar.with_size(512).url,
+            after.display_avatar.with_size(512).url,
             scope="Server",
         )
 
