@@ -1843,6 +1843,7 @@ WATCHER_AVATAR_DIR = BASE_DIR / "data" / "watcher_avatars"
 WATCHER_EVENT_OPTIONS: list[tuple[str, str]] = [
     ("vc_join", "VC Join"),
     ("vc_left", "VC Left"),
+    ("vc_move", "VC Switch"),
     ("msg_delete", "Message Delete"),
     ("msg_edit", "Message Edit"),
     ("dp_change", "DP / Avatar Change (512×512)"),
@@ -1851,7 +1852,6 @@ WATCHER_EVENT_OPTIONS: list[tuple[str, str]] = [
 
 WATCHER_EVENT_LABELS: dict[str, str] = {
     **dict(WATCHER_EVENT_OPTIONS),
-    "vc_move": "VC Switch",
     "role_restore": "Roles Restored on Rejoin",
 }
 

@@ -10,7 +10,7 @@
   <script>
     tailwind.config = { corePlugins: { preflight: false } };
   </script>
-  <link rel="stylesheet" href="/static/css/kac.css?v=4">
+  <link rel="stylesheet" href="/static/css/kac.css?v=5">
   <script src="https://unpkg.com/htmx.org@2.0.4"></script>
   <script defer src="https://unpkg.com/alpinejs@3.14.8/dist/cdn.min.js"></script>
 </head>
@@ -99,6 +99,36 @@
       <button type="button" class="primary" @click="$refs.aboutDialog.close()">Close</button>
     </div>
   </dialog>
+
+  <!-- Shared Kagura-style Color Picker Popover -->
+  <div id="kcpPicker" popover>
+    <div id="kcpSv" tabindex="0" role="group" aria-label="Saturation and brightness. Use arrow keys.">
+      <span class="kcp-dot"></span>
+    </div>
+    <div class="kcp-line">
+      <input type="range" id="kcpHue" min="0" max="360" aria-label="Hue">
+      <button type="button" id="kcpEye" aria-label="Pick a color from screen" title="Pick color">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="m12 9-8.414 8.414A2 2 0 0 0 3 18.828v1.344a2 2 0 0 1-.586 1.414A2 2 0 0 1 3.828 21h1.344a2 2 0 0 0 1.414-.586L15 12"/><path d="m18 9 .4.4a1 1 0 1 1-3 3l-3.8-3.8a1 1 0 1 1 3-3l.4.4 3.4-3.4a1 1 0 1 1 3 3z"/><path d="m2 22 .414-.414"/></svg>
+      </button>
+    </div>
+    <div class="kcp-line">
+      <span class="kcp-checker kcp-sample"><b></b></span>
+      <label class="kcp-hex-wrap">Hex
+        <input id="kcpHex" type="text" maxlength="7" spellcheck="false" autocomplete="off">
+      </label>
+      <button type="button" id="kcpCopyHex" class="kcp-copy-btn" title="Copy hex code" aria-label="Copy hex code">
+        <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect width="14" height="14" x="8" y="8" rx="2" ry="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/></svg>
+      </button>
+    </div>
+    <div class="kcp-heading">Suggested</div>
+    <div class="kcp-swatches" id="kcpSuggest"></div>
+    <div class="kcp-heading">Recent</div>
+    <div class="kcp-swatches" id="kcpRecent"></div>
+    <div class="kcp-footer">
+      <button type="button" class="soft" id="kcpReset">Reset</button>
+      <button type="button" class="primary" id="kcpDone">Done</button>
+    </div>
+  </div>
 
   <!-- Toast -->
   <div role="status" id="toast" x-show="toastVisible" x-cloak :class="toastError ? 'error' : ''" x-text="toastText"></div>
@@ -231,6 +261,189 @@
         }
       };
     }
+
+    (function initKacColorPicker() {
+      const pop = document.getElementById("kcpPicker");
+      const sv = document.getElementById("kcpSv");
+      const hue = document.getElementById("kcpHue");
+      const hex = document.getElementById("kcpHex");
+      const eye = document.getElementById("kcpEye");
+      const sample = pop ? pop.querySelector(".kcp-sample b") : null;
+      if (!pop || !sv || !hue || !hex) return;
+      if (!window.EyeDropper && eye) eye.hidden = true;
+
+      const SUGGESTED = [
+        "#D6F53D", "#F8BD3C", "#FF883E", "#FF7066", "#F58ABE", "#AE91FF", "#70A6FF", "#59D4EF",
+        "#4FCEC1", "#65D989", "#AAE450", "#94A3B8", "#FFFFFF", "#151515"
+      ];
+      const clamp = (x) => Math.min(1, Math.max(0, x));
+      const byte = (n) => Math.round(n).toString(16).padStart(2, "0").toUpperCase();
+      const hsvToHex = (h, s, v) => {
+        const k = (n) => (n + h / 60) % 6;
+        return "#" + [5, 3, 1].map((n) => byte(255 * v * (1 - s * Math.max(0, Math.min(k(n), 4 - k(n), 1))))).join("");
+      };
+      const parseRgb = (col) => {
+        const c = String(col || "#C59CE6").trim().replace(/^#/, "");
+        const full = /^[0-9a-f]{6}$/i.test(c) ? c : "C59CE6";
+        return [0, 2, 4].map((i) => parseInt(full.slice(i, i + 2), 16) / 255);
+      };
+
+      let h = 270, s = 0.32, v = 0.9, anchor = null, inputEl = null, initialVal = "#C59CE6", defaultVal = "#C59CE6";
+      let recents = [];
+      try {
+        recents = JSON.parse(localStorage.getItem("kacColorSwatches") || "[]").filter((x) => /^#[0-9a-f]{6}$/i.test(x));
+      } catch (_) {}
+
+      function applyToTarget(val) {
+        if (inputEl) inputEl.value = val;
+        if (anchor) {
+          const sw = anchor.querySelector(".kcp-checker b");
+          const lbl = anchor.querySelector(".kcp-hex-label");
+          if (sw) sw.style.background = val;
+          if (lbl) lbl.textContent = val;
+        }
+      }
+
+      function paint(keepHex = false) {
+        const color = hsvToHex(h, s, v);
+        sv.style.setProperty("--hue", hsvToHex(h, 1, 1));
+        const dot = sv.firstElementChild;
+        dot.style.left = (s * 100) + "%";
+        dot.style.top = ((1 - v) * 100) + "%";
+        dot.style.background = color;
+        hue.value = h;
+        hue.style.setProperty("--thumb", hsvToHex(h, 1, 1));
+        if (!keepHex) hex.value = color;
+        hex.classList.remove("invalid");
+        if (sample) sample.style.background = color;
+        pop.querySelectorAll(".kcp-swatches button").forEach((b) => b.classList.toggle("chosen", b.title === color));
+        applyToTarget(color);
+      }
+
+      function fromHex(col, keepHex = false) {
+        const [r, g, b] = parseRgb(col);
+        const m = Math.max(r, g, b), d = m - Math.min(r, g, b);
+        if (d) h = (360 + 60 * (m === r ? (g - b) / d : m === g ? 2 + (b - r) / d : 4 + (r - g) / d)) % 360;
+        s = m ? d / m : 0;
+        v = m;
+        paint(keepHex);
+      }
+
+      function renderSwatches(id, arr) {
+        const box = document.getElementById(id);
+        if (!box) return;
+        box.replaceChildren();
+        if (!arr.length) {
+          box.innerHTML = "<span class='kcp-empty'>Colors you use will appear here.</span>";
+          return;
+        }
+        for (const col of arr) {
+          const b = document.createElement("button");
+          b.type = "button";
+          b.title = col;
+          b.setAttribute("aria-label", col);
+          b.style.setProperty("--c", col);
+          b.onclick = () => fromHex(col);
+          box.append(b);
+        }
+      }
+      renderSwatches("kcpSuggest", SUGGESTED);
+
+      const handleSvPointer = (e) => {
+        const r = sv.getBoundingClientRect();
+        s = clamp((e.clientX - r.left) / r.width);
+        v = 1 - clamp((e.clientY - r.top) / r.height);
+        paint();
+      };
+      sv.onpointerdown = (e) => { sv.setPointerCapture(e.pointerId); handleSvPointer(e); };
+      sv.onpointermove = (e) => { if (sv.hasPointerCapture(e.pointerId)) handleSvPointer(e); };
+      sv.onkeydown = (e) => {
+        if (!e.key.startsWith("Arrow")) return;
+        e.preventDefault();
+        const inc = e.shiftKey ? 0.1 : 0.01;
+        s = clamp(s + inc * ((e.key === "ArrowRight") - (e.key === "ArrowLeft")));
+        v = clamp(v + inc * ((e.key === "ArrowUp") - (e.key === "ArrowDown")));
+        paint();
+      };
+      hue.oninput = () => { h = +hue.value; paint(); };
+      hex.oninput = () => {
+        const raw = hex.value.trim().replace(/^#/, "").toUpperCase();
+        if (/^[A-F0-9]{6}$/.test(raw)) fromHex("#" + raw, true);
+        else hex.classList.add("invalid");
+      };
+      hex.onblur = () => { hex.value = hsvToHex(h, s, v); hex.classList.remove("invalid"); };
+      hex.onkeydown = (e) => { if (e.key === "Enter" && !hex.classList.contains("invalid")) pop.hidePopover(); };
+
+      async function copyText(val) {
+        try { await navigator.clipboard.writeText(val); } catch (_) {}
+        document.body.dispatchEvent(new CustomEvent("showToast", { detail: { message: "Copied " + val, error: false } }));
+      }
+      document.getElementById("kcpCopyHex").onclick = () => copyText(hex.value);
+      document.getElementById("kcpReset").onclick = () => fromHex(defaultVal);
+      document.getElementById("kcpDone").onclick = () => pop.hidePopover();
+      if (eye) {
+        eye.onclick = async () => {
+          if (!window.EyeDropper) return;
+          try {
+            const res = await new EyeDropper().open();
+            fromHex(res.sRGBHex.toUpperCase());
+          } catch (_) {}
+        };
+      }
+
+      function place() {
+        if (!anchor) return;
+        const r = anchor.getBoundingClientRect();
+        const w = pop.offsetWidth || 300;
+        const ht = pop.offsetHeight || 380;
+        const rightSpace = window.innerWidth - r.right - 14;
+        const left = rightSpace >= w ? r.right + 12 : Math.max(10, Math.min(window.innerWidth - w - 10, r.left));
+        const top = Math.max(10, Math.min(window.innerHeight - ht - 10, r.top + r.height / 2 - ht / 2));
+        pop.style.left = left + "px";
+        pop.style.top = top + "px";
+      }
+      window.addEventListener("resize", place);
+
+      pop.addEventListener("beforetoggle", (e) => {
+        if (e.newState === "closed" && anchor) {
+          const val = (inputEl && inputEl.value) || hsvToHex(h, s, v);
+          if (val !== initialVal && /^#[0-9A-F]{6}$/.test(val)) {
+            recents = [val, ...recents.filter((x) => x !== val)].slice(0, 8);
+            try { localStorage.setItem("kacColorSwatches", JSON.stringify(recents)); } catch (_) {}
+          }
+          anchor.classList.remove("open");
+          anchor = null;
+        }
+      });
+
+      document.body.addEventListener("click", (e) => {
+        const trigger = e.target.closest("[data-color-picker]");
+        if (trigger) {
+          e.preventDefault();
+          const targetId = trigger.getAttribute("data-target");
+          const el = targetId ? document.getElementById(targetId) : null;
+          if (!el) return;
+          if (pop.matches(":popover-open")) pop.hidePopover();
+          anchor = trigger;
+          inputEl = el;
+          initialVal = (el.value || "#C59CE6").toUpperCase();
+          defaultVal = (trigger.getAttribute("data-default") || initialVal).toUpperCase();
+          anchor.classList.add("open");
+          renderSwatches("kcpRecent", recents);
+          pop.showPopover();
+          fromHex(initialVal);
+          place();
+          return;
+        }
+        const copyBtn = e.target.closest("[data-copy-color]");
+        if (copyBtn) {
+          e.preventDefault();
+          const targetId = copyBtn.getAttribute("data-copy-color");
+          const el = targetId ? document.getElementById(targetId) : null;
+          if (el && el.value) copyText(el.value.toUpperCase());
+        }
+      });
+    })();
   </script>
 </body>
 </html>

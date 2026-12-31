@@ -27,6 +27,7 @@ WATCHER_ROLES_COL = "watcher_saved_roles"
 ALL_WATCHER_EVENTS = (
     "vc_join",
     "vc_left",
+    "vc_move",
     "msg_delete",
     "msg_edit",
     "dp_change",
@@ -173,7 +174,7 @@ async def handle_watcher_voice_state(
 
     # Switched from one VC to another -> log as a single event tracking From -> To
     if before.channel is not None and after.channel is not None:
-        if _event_enabled("vc_join") or _event_enabled("vc_left"):
+        if _event_enabled("vc_move"):
             from_ch = f"#{before.channel.name}"
             to_ch = f"#{after.channel.name}"
             embed = discord.Embed(

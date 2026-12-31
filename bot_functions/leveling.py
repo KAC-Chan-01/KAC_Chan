@@ -2101,10 +2101,15 @@ async def sync_all_rewards(guild: discord.Guild) -> tuple[bool, str]:
             total_added += len(added)
             total_removed += len(removed)
 
-    summary = (
-        f"Synced level reward roles across **{non_bot_count}** member(s).\n"
-        f"Updated **{updated_members}** member(s) (**+{total_added}** added, **-{total_removed}** removed)."
-    )
+    checked_word = "member" if non_bot_count == 1 else "members"
+    if updated_members == 0:
+        summary = f"Checked **{non_bot_count:,}** {checked_word} — all level reward roles are already up to date."
+    else:
+        updated_word = "member" if updated_members == 1 else "members"
+        summary = (
+            f"Synced level reward roles across **{non_bot_count:,}** {checked_word} — "
+            f"updated **{updated_members:,}** {updated_word} (+{total_added:,} added, -{total_removed:,} removed)."
+        )
     if warnings:
         summary += "\n\n⚠️ **Skipped unmanageable role(s):**\n" + "\n".join(warnings[:10])
     return True, summary

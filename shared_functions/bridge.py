@@ -242,7 +242,8 @@ async def start_bot_bridge(client) -> None:
                     return web.json_response({"ok": False, "message": "Guild not available."})
                 await reload_leveling_cache()
                 ok, msg = await sync_all_rewards(guild)
-                return web.json_response({"ok": ok, "message": msg})
+                clean_msg = " ".join(line.strip() for line in msg.replace("**", "").splitlines() if line.strip())
+                return web.json_response({"ok": ok, "message": clean_msg})
 
             if action == "recalculate_curves":
                 await reload_leveling_cache()
