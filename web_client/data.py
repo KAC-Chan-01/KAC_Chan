@@ -11,6 +11,7 @@ Flat, modular async functions that:
 
 from __future__ import annotations
 
+import asyncio
 import copy
 import hashlib
 import json
@@ -25,6 +26,7 @@ from shared_functions.bridge import (
     call_bot_action,
     fetch_bot_guild,
     fetch_bot_health,
+    invalidate_guild_cache,
     notify_bot_reload,
 )
 from shared_functions.database import get_db
@@ -392,31 +394,68 @@ async def get_shell_context(operator: str = "Admin") -> dict[str, Any]:
     }
 
 
-async def get_guild_directory() -> dict[str, Any]:
+_guild_dir_cache: dict[str, Any] | None = None
+_guild_dir_ts: float = 0.0
+_GUILD_DIR_TTL = 15.0
+
+
+def invalidate_guild_directory_cache() -> None:
+    """Clear both the directory cache and the underlying bridge guild snapshot."""
+    global _guild_dir_cache, _guild_dir_ts
+    _guild_dir_cache = None
+    _guild_dir_ts = 0.0
+    invalidate_guild_cache()
+
+
+async def get_guild_directory(force: bool = False) -> dict[str, Any]:
     """Return channels, roles, and people (from live bot bridge, enriched with DB records)."""
-    live = await fetch_bot_guild()
+    global _guild_dir_cache, _guild_dir_ts
+    now = time.monotonic()
+    if not force and _guild_dir_cache is not None and (now - _guild_dir_ts) < _GUILD_DIR_TTL:
+        return _guild_dir_cache
+
+    db = get_db()
+
+    async def _fetch_db_members():
+        if db is None:
+            return []
+        return [
+            doc
+            async for doc in db["leveling"].find(
+                {"type": "member", "left_at": None},
+                {"user_id": 1, "username": 1, "display_name": 1},
+            )
+        ]
+
+    async def _fetch_bday_users():
+        if db is None:
+            return {}
+        return await db["birthday"].find_one({"_id": "users"}) or {}
+
+    live, db_members, bday_users = await asyncio.gather(
+        fetch_bot_guild(force=force),
+        _fetch_db_members(),
+        _fetch_bday_users(),
+    )
+
     channels = list(live.get("channels", [])) if live else []
     roles = list(live.get("roles", [])) if live else []
     people: dict[str, dict[str, str]] = dict(live.get("people", {})) if live else {}
     live_member_ids: set[str] | None = set(people.keys()) if live and people else None
 
-    # Backfill active user IDs from MongoDB leveling/birthdays for offline fallback
-    db = get_db()
-    if db is not None:
-        async for doc in db["leveling"].find({"type": "member", "left_at": None}, {"user_id": 1, "username": 1, "display_name": 1}):
-            uid = str(doc.get("user_id") or "")
-            if uid and uid not in people:
-                name = doc.get("display_name") or doc.get("username") or f"User {uid[-4:]}"
-                people[uid] = {"id": uid, "name": name, "username": doc.get("username") or uid, "avatar": ""}
+    for doc in db_members:
+        uid = str(doc.get("user_id") or "")
+        if uid and uid not in people:
+            name = doc.get("display_name") or doc.get("username") or f"User {uid[-4:]}"
+            people[uid] = {"id": uid, "name": name, "username": doc.get("username") or uid, "avatar": ""}
 
-        bday_users = await db["birthday"].find_one({"_id": "users"}) or {}
-        for uid, entry in (bday_users.get("entries") or {}).items():
-            uid_str = str(uid)
-            if uid_str not in people:
-                name = (entry.get("username") if isinstance(entry, dict) else None) or f"User {uid_str[-4:]}"
-                people[uid_str] = {"id": uid_str, "name": name, "username": name, "avatar": ""}
+    for uid, entry in (bday_users.get("entries") or {}).items():
+        uid_str = str(uid)
+        if uid_str not in people:
+            name = (entry.get("username") if isinstance(entry, dict) else None) or f"User {uid_str[-4:]}"
+            people[uid_str] = {"id": uid_str, "name": name, "username": name, "avatar": ""}
 
-    return {
+    result = {
         "channels": channels,
         "text_channels": [c for c in channels if c["type"] in ("text", "news")],
         "voice_channels": [c for c in channels if c["type"] in ("voice", "stage_voice")],
@@ -426,6 +465,9 @@ async def get_guild_directory() -> dict[str, Any]:
         "people": people,
         "member_ids": live_member_ids,
     }
+    _guild_dir_cache = result
+    _guild_dir_ts = now
+    return result
 
 
 def _person_for(people: dict[str, dict[str, str]], uid: str) -> dict[str, str]:
@@ -450,10 +492,14 @@ async def get_xp_bundle() -> dict[str, Any]:
         }
 
     col = db["leveling"]
-    cfg = await col.find_one({"_id": "config"}) or copy.deepcopy(DEFAULT_XP_CONFIG)
-    crv = await col.find_one({"_id": "curves"}) or copy.deepcopy(DEFAULT_XP_CURVES)
-    mul = await col.find_one({"_id": "multipliers"}) or copy.deepcopy(DEFAULT_XP_MULTIPLIERS)
-    rew = await col.find_one({"_id": "rewards"}) or copy.deepcopy(DEFAULT_XP_REWARDS)
+    docs = {
+        doc["_id"]: doc
+        async for doc in col.find({"_id": {"$in": ["config", "curves", "multipliers", "rewards"]}})
+    }
+    cfg = docs.get("config") or copy.deepcopy(DEFAULT_XP_CONFIG)
+    crv = docs.get("curves") or copy.deepcopy(DEFAULT_XP_CURVES)
+    mul = docs.get("multipliers") or copy.deepcopy(DEFAULT_XP_MULTIPLIERS)
+    rew = docs.get("rewards") or copy.deepcopy(DEFAULT_XP_REWARDS)
 
     # Normalize nested defaults
     chat = {**DEFAULT_XP_CONFIG["chat"], **(cfg.get("chat") or {})}
@@ -1932,7 +1978,7 @@ WATCHER_EVENT_LABELS: dict[str, str] = {
 }
 
 
-async def get_watcher_bundle(event_filter: str = "all", limit: int = 500) -> dict[str, Any]:
+async def get_watcher_bundle(event_filter: str = "all", limit: int = 200) -> dict[str, Any]:
     default_events = [k for k, _ in WATCHER_EVENT_OPTIONS]
     bundle: dict[str, Any] = {
         "config": {
@@ -1948,14 +1994,6 @@ async def get_watcher_bundle(event_filter: str = "all", limit: int = 500) -> dic
     db = get_db()
     if db is None:
         return bundle
-
-    cfg = await db["watcher_config"].find_one({"_id": "config"}) or {}
-    saved_events = cfg.get("events") if isinstance(cfg.get("events"), list) else default_events
-    bundle["config"] = {
-        "log_channel_id": str(cfg.get("log_channel_id") or ""),
-        "events": [e for e in saved_events if e in default_events],
-        "restore_roles_on_rejoin": bool(cfg.get("restore_roles_on_rejoin", True)),
-    }
 
     query: dict[str, Any] = {}
     if event_filter == "vc":
@@ -1984,9 +2022,25 @@ async def get_watcher_bundle(event_filter: str = "all", limit: int = 500) -> dic
             ]
         }
 
+    async def _fetch_logs():
+        return [doc async for doc in db["watcher_logs"].find(query).sort("timestamp", -1).limit(limit)]
+
+    cfg_raw, raw_logs, saved_roles_count = await asyncio.gather(
+        db["watcher_config"].find_one({"_id": "config"}),
+        _fetch_logs(),
+        db["watcher_saved_roles"].count_documents({}),
+    )
+    cfg = cfg_raw or {}
+    saved_events = cfg.get("events") if isinstance(cfg.get("events"), list) else default_events
+    bundle["config"] = {
+        "log_channel_id": str(cfg.get("log_channel_id") or ""),
+        "events": [e for e in saved_events if e in default_events],
+        "restore_roles_on_rejoin": bool(cfg.get("restore_roles_on_rejoin", True)),
+    }
+    bundle["saved_roles_count"] = saved_roles_count
+
     logs: list[dict[str, Any]] = []
-    cursor = db["watcher_logs"].find(query).sort("timestamp", -1).limit(limit)
-    async for doc in cursor:
+    for doc in raw_logs:
         ts = float(doc.get("timestamp", 0))
         dt_str = datetime.fromtimestamp(ts, tz=IST).strftime("%d %b %Y, %I:%M:%S %p IST") if ts else ""
         ev = str(doc.get("event", ""))
@@ -1996,6 +2050,25 @@ async def get_watcher_bundle(event_filter: str = "all", limit: int = 500) -> dic
             or doc.get("channel_name")
             or (str(doc["user_id"]) if doc.get("user_id") else "Server")
         )
+        before_val = str(doc.get("before") or "")
+        after_val = str(doc.get("after") or "")
+        before_src = ""
+        after_src = ""
+        if ev == "dp_change":
+            if before_val and (WATCHER_AVATAR_DIR / before_val).is_file():
+                before_src = f"/api/watcher/avatar/{before_val}"
+            elif before_val.startswith(("http://", "https://")):
+                before_src = before_val
+            elif doc.get("before_url"):
+                before_src = str(doc.get("before_url"))
+
+            if after_val and (WATCHER_AVATAR_DIR / after_val).is_file():
+                after_src = f"/api/watcher/avatar/{after_val}"
+            elif after_val.startswith(("http://", "https://")):
+                after_src = after_val
+            elif doc.get("after_url"):
+                after_src = str(doc.get("after_url"))
+
         logs.append({
             "event": ev,
             "event_label": WATCHER_EVENT_LABELS.get(ev, ev),
@@ -2004,13 +2077,14 @@ async def get_watcher_bundle(event_filter: str = "all", limit: int = 500) -> dic
             "actor_name": str(doc.get("actor_name") or ""),
             "channel_name": str(doc.get("channel_name") or ""),
             "summary": str(doc.get("summary") or ""),
-            "before": str(doc.get("before") or ""),
-            "after": str(doc.get("after") or ""),
+            "before": before_val,
+            "after": after_val,
+            "before_src": before_src,
+            "after_src": after_src,
             "roles": list(doc.get("roles") or []),
             "formatted_time": dt_str,
         })
     bundle["logs"] = logs
-    bundle["saved_roles_count"] = await db["watcher_saved_roles"].count_documents({})
     return bundle
 
 

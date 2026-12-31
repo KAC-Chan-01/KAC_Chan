@@ -17,6 +17,7 @@ from typing import Any
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, Request, UploadFile
+from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import HTMLResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
@@ -70,7 +71,32 @@ async def lifespan(_app: FastAPI):
     await close_db()
 
 
+class _SelectiveGZipMiddleware:
+    """Compress HTML/JSON/static responses while leaving SSE (/events) unbuffered."""
+
+    def __init__(self, app_asgi, minimum_size: int = 512) -> None:
+        self.app = app_asgi
+        self.gzip = GZipMiddleware(app_asgi, minimum_size=minimum_size)
+
+    async def __call__(self, scope, receive, send):
+        if scope.get("type") == "http" and scope.get("path") == "/events":
+            await self.app(scope, receive, send)
+            return
+        await self.gzip(scope, receive, send)
+
+
 app = FastAPI(title="KAC Chan Dashboard", lifespan=lifespan)
+app.add_middleware(_SelectiveGZipMiddleware, minimum_size=512)
+
+
+@app.middleware("http")
+async def _static_cache_headers(request: Request, call_next):
+    response = await call_next(request)
+    if request.url.path.startswith("/static/") and response.status_code == 200:
+        response.headers.setdefault("Cache-Control", "public, max-age=604800")
+    return response
+
+
 app.mount("/static", StaticFiles(directory=str(WEB_DIR / "static")), name="static")
 templates = Jinja2Templates(directory=str(WEB_DIR / "templates"))
 
@@ -113,7 +139,7 @@ async def _render_page(
     ctx: dict[str, Any],
     toast: tuple[str, bool] | None = None,
 ) -> HTMLResponse:
-    shell = await data.get_shell_context(operator=_operator_from_request(request))
+    shell = ctx.pop("_shell", None) or await data.get_shell_context(operator=_operator_from_request(request))
     title, icon = PAGE_META.get(page, ("Dashboard", "layout-dashboard"))
     full_ctx = {
         "request": request,
@@ -154,7 +180,7 @@ async def sse_events(request: Request):
                     "db_storage": shell["db_storage"],
                 }
                 yield f"event: status\ndata: {json.dumps(payload)}\n\n"
-                await asyncio.sleep(5)
+                await asyncio.sleep(8)
         except asyncio.CancelledError:
             return
 
@@ -170,15 +196,19 @@ async def sse_events(request: Request):
 # ==============================================================================
 
 async def _dashboard_context() -> dict[str, Any]:
-    directory = await data.get_guild_directory()
-    xp = await data.get_xp_bundle()
-    stats = await data.get_leaderboard_stats(directory["people"], "total", member_ids=directory["member_ids"])
-    bdays = await data.get_birthdays_bundle(
-        directory["people"],
-        os.getenv("GUILD_ID", ""),
-        member_ids=directory["member_ids"],
+    directory, xp, history = await asyncio.gather(
+        data.get_guild_directory(),
+        data.get_xp_bundle(),
+        data.get_recent_activity(40),
     )
-    history = await data.get_recent_activity(40)
+    stats, bdays = await asyncio.gather(
+        data.get_leaderboard_stats(directory["people"], "total", member_ids=directory["member_ids"]),
+        data.get_birthdays_bundle(
+            directory["people"],
+            os.getenv("GUILD_ID", ""),
+            member_ids=directory["member_ids"],
+        ),
+    )
 
     total_messages = sum(r["total_messages"] for r in stats)
     total_voice_ms = sum(r["voice_ms"] for r in stats)
@@ -229,9 +259,13 @@ async def action_toggle_xp(request: Request, track: str = Form(...), enabled: st
 # ==============================================================================
 
 async def _levels_context() -> dict[str, Any]:
+    xp, directory = await asyncio.gather(
+        data.get_xp_bundle(),
+        data.get_guild_directory(),
+    )
     return {
-        "xp": await data.get_xp_bundle(),
-        "dir": await data.get_guild_directory(),
+        "xp": xp,
+        "dir": directory,
     }
 
 
@@ -446,6 +480,7 @@ async def action_sync_members(
 ):
     ok, msg = await call_bot_action("sync_members")
     if ok:
+        data.invalidate_guild_directory_cache()
         await data.record_activity("syncMembers", msg)
     if source == "status":
         return await _render_page(request, "status", "partials/status.html", {}, toast=(msg, not ok))
@@ -621,8 +656,10 @@ async def _member_page_context(member_id: str = "", query: str = "") -> dict[str
     people_list = sorted(people_source, key=lambda p: p["name"].lower())
     selected_id = member_id if member_id in directory["people"] else (people_list[0]["id"] if people_list else "")
     selected_person = directory["people"].get(selected_id) if selected_id else None
-    detail = await data.get_member_detail(selected_id) if selected_id else None
-    xp = await data.get_xp_bundle()
+    if selected_id:
+        detail, xp = await asyncio.gather(data.get_member_detail(selected_id), data.get_xp_bundle())
+    else:
+        detail, xp = None, await data.get_xp_bundle()
     return {
         "people_list": people_list,
         "selected_id": selected_id,
@@ -748,6 +785,7 @@ async def page_honey(request: Request):
 async def action_create_honey(request: Request, category: str = Form(...)):
     ok, msg = await call_bot_action("create_honeypot", {"category_id": category})
     if ok:
+        data.invalidate_guild_directory_cache()
         await data.record_activity("createHoney", msg)
     return await _render_page(request, "honey", "partials/honey.html", await _honey_context(), toast=(msg, not ok))
 
@@ -756,6 +794,7 @@ async def action_create_honey(request: Request, category: str = Form(...)):
 async def action_untrack_honey(request: Request, channel: str = Form(...)):
     ok, msg = await call_bot_action("untrack_honeypot", {"channel_id": channel})
     if ok:
+        data.invalidate_guild_directory_cache()
         await data.record_activity("untrack", f"Stopped monitoring {channel}")
     return await _render_page(request, "honey", "partials/honey.html", await _honey_context(), toast=(msg, not ok))
 
@@ -839,10 +878,14 @@ async def action_send_say(request: Request, channel: str = Form(...), message: s
 # ==============================================================================
 
 async def _commands_context() -> dict[str, Any]:
-    shell = await data.get_shell_context()
-    directory = await data.get_guild_directory()
-    allowed = await data.get_allowed_channels_config(shell["guild_id"])
-    disabled = await data.get_disabled_commands_config(shell["guild_id"])
+    shell, directory = await asyncio.gather(
+        data.get_shell_context(),
+        data.get_guild_directory(),
+    )
+    allowed, disabled = await asyncio.gather(
+        data.get_allowed_channels_config(shell["guild_id"]),
+        data.get_disabled_commands_config(shell["guild_id"]),
+    )
     groups: dict[str, list[tuple[str, str]]] = {}
     group_map = {
         "xp": "Leveling",
@@ -862,6 +905,7 @@ async def _commands_context() -> dict[str, Any]:
         grp = group_map.get(root, "Utilities")
         groups.setdefault(grp, []).append((cmd_name, desc))
     return {
+        "_shell": shell,
         "cmd_groups": groups,
         "allowed_channels": allowed,
         "disabled_commands": disabled,
@@ -898,9 +942,13 @@ async def action_toggle_command(
 # ==============================================================================
 
 async def _watcher_context(event_filter: str = "all") -> dict[str, Any]:
+    watcher, directory = await asyncio.gather(
+        data.get_watcher_bundle(event_filter=event_filter),
+        data.get_guild_directory(),
+    )
     return {
-        "watcher": await data.get_watcher_bundle(event_filter=event_filter),
-        "dir": await data.get_guild_directory(),
+        "watcher": watcher,
+        "dir": directory,
     }
 
 

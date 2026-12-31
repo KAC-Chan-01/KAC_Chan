@@ -389,6 +389,8 @@ async def stop_bot_bridge() -> None:
 _http_client: httpx.AsyncClient | None = None
 _health_cache: tuple[float, dict[str, Any] | None] = (0.0, None)
 _HEALTH_CACHE_TTL = 3.0
+_guild_cache: tuple[float, dict[str, Any] | None] = (0.0, None)
+_GUILD_CACHE_TTL = 10.0
 
 
 def _get_http_client() -> httpx.AsyncClient:
@@ -409,6 +411,12 @@ async def close_bridge_client() -> None:
     _http_client = None
 
 
+def invalidate_guild_cache() -> None:
+    """Clear the cached /internal/guild snapshot so the next request fetches fresh data."""
+    global _guild_cache
+    _guild_cache = (0.0, None)
+
+
 async def fetch_bot_health() -> dict[str, Any] | None:
     global _health_cache
     now = time.monotonic()
@@ -423,13 +431,19 @@ async def fetch_bot_health() -> dict[str, Any] | None:
     return data
 
 
-async def fetch_bot_guild() -> dict[str, Any] | None:
+async def fetch_bot_guild(force: bool = False) -> dict[str, Any] | None:
+    global _guild_cache
+    now = time.monotonic()
+    if not force and _guild_cache[1] is not None and (now - _guild_cache[0]) < _GUILD_CACHE_TTL:
+        return _guild_cache[1]
     try:
         resp = await _get_http_client().get("/internal/guild", timeout=10.0)
         if resp.status_code == 200:
-            return resp.json()
+            data = resp.json()
+            _guild_cache = (now, data)
+            return data
     except Exception:
-        return None
+        return _guild_cache[1]
     return None
 
 

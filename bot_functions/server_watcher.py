@@ -430,7 +430,11 @@ async def close_watcher_session():
 
 async def _read_avatar(asset):
     try:
-        data = await asyncio.wait_for(asset.replace(size=512, format="png").read(), timeout=12)
+        try:
+            target = asset.replace(size=512, format="png")
+        except ValueError:
+            target = asset
+        data = await asyncio.wait_for(target.read(), timeout=12)
         if len(data) <= 8 * 1024 * 1024:
             return data
     except (discord.DiscordException, aiohttp.ClientError, OSError, asyncio.TimeoutError, ValueError):
@@ -502,7 +506,13 @@ async def _log_dp_change(client, guild, before, after, scope):
         user=after,
         image=image,
         timestamp=now,
-        extra={"before": old, "after": new, "scope": scope},
+        extra={
+            "before": old,
+            "after": new,
+            "before_url": str(before.display_avatar.url),
+            "after_url": str(after.display_avatar.url),
+            "scope": scope,
+        },
     )
 
 
