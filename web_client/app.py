@@ -40,7 +40,7 @@ PAGE_META = {
     "boosts": ("Multipliers", "zap"),
     "rewards": ("Role rewards", "gift"),
     "leaderboard": ("Leaderboard", "trophy"),
-    "roles": ("Auto roles", "tags"),
+    "roles": ("Self roles", "tags"),
     "birthdays": ("Birthdays", "cake"),
     "members": ("Members", "users"),
     "cards": ("Rank cards", "id-card"),
@@ -419,39 +419,72 @@ async def page_leaderboard(request: Request, track: str = "", p: int = 1):
 
 
 # ==============================================================================
-# 7. AUTO ROLES
+# 7. SELF ROLES
 # ==============================================================================
 
-async def _roles_context(kind: str = "basic_roles") -> dict[str, Any]:
-    kind = "anniv_roles" if kind == "anniv_roles" else "basic_roles"
+async def _roles_context(menu_id: str = "", create_new: bool = False) -> dict[str, Any]:
+    menus = await data.list_self_role_menus()
+    if create_new:
+        active = data.new_blank_self_role_menu()
+    elif menu_id:
+        active = next((m for m in menus if m["id"] == menu_id), None) or (menus[0] if menus else data.new_blank_self_role_menu())
+    else:
+        active = menus[0] if menus else data.new_blank_self_role_menu()
     return {
-        "kind": kind,
-        "menu": await data.get_role_menu(kind),
+        "menus": menus,
+        "menu": active,
+        "is_new": not bool(active["id"]),
         "dir": await data.get_guild_directory(),
     }
 
 
 @app.get("/roles", response_class=HTMLResponse)
-async def page_roles(request: Request, kind: str = "basic_roles"):
-    return await _render_page(request, "roles", "partials/roles.html", await _roles_context(kind))
+async def page_roles(request: Request, menu: str = "", new: str = ""):
+    return await _render_page(request, "roles", "partials/roles.html", await _roles_context(menu, create_new=bool(new)))
 
 
 @app.post("/actions/roles/config", response_class=HTMLResponse)
 async def action_save_role_menu(
     request: Request,
-    kind: str = Form("basic_roles"),
+    menu_id: str = Form(""),
+    name: str = Form(""),
     channel: str = Form(""),
     message: str = Form(""),
     color: str = Form("#BD0028"),
+    method: str = Form("dropdown"),
+    selection_mode: str = Form("multi"),
+    placeholder: str = Form(""),
+    include_remove_button: str = Form(""),
+    persistence: str = Form(""),
+    timer_hours: int = Form(0),
 ):
-    ok, msg = await data.save_role_menu_config(kind, channel, message, color)
-    return await _render_page(request, "roles", "partials/roles.html", await _roles_context(kind), toast=(msg, not ok))
+    ok, msg, saved_id, was_posted = await data.save_self_role_menu_config(
+        menu_id,
+        name=name,
+        channel_id=channel,
+        message=message,
+        color=color,
+        method=method,
+        selection_mode=selection_mode,
+        placeholder=placeholder,
+        include_remove_button=bool(include_remove_button),
+        persistence=bool(persistence),
+        timer_hours=timer_hours,
+    )
+    if ok and was_posted:
+        sync_ok, sync_msg = await call_bot_action("sync_self_role", {"menu_id": saved_id, "force_publish": False})
+        if sync_ok:
+            msg = sync_msg
+        else:
+            msg = f"Settings saved, but live Discord sync failed: {sync_msg}"
+            ok = False
+    return await _render_page(request, "roles", "partials/roles.html", await _roles_context(saved_id), toast=(msg, not ok))
 
 
 @app.post("/actions/roles/item", response_class=HTMLResponse)
 async def action_save_role_item(
     request: Request,
-    kind: str = Form("basic_roles"),
+    menu_id: str = Form(""),
     role: str = Form(""),
     description: str = Form(""),
     emoji: str = Form(""),
@@ -459,22 +492,36 @@ async def action_save_role_item(
 ):
     directory = await data.get_guild_directory()
     role_name = next((r["name"] for r in directory["roles"] if r["id"] == role), role)
-    ok, msg = await data.save_role_menu_item(kind, role, role_name, description, emoji, remove=bool(remove))
-    return await _render_page(request, "roles", "partials/roles.html", await _roles_context(kind), toast=(msg, not ok))
+    ok, msg, was_posted = await data.save_self_role_menu_item(menu_id, role, role_name, description, emoji, remove=bool(remove))
+    if ok and was_posted:
+        current = await data.get_self_role_menu(menu_id)
+        if current and current["items"]:
+            sync_ok, sync_msg = await call_bot_action("sync_self_role", {"menu_id": menu_id, "force_publish": False})
+            msg = sync_msg if sync_ok else f"{msg} Live Discord sync failed: {sync_msg}"
+            ok = sync_ok
+    return await _render_page(request, "roles", "partials/roles.html", await _roles_context(menu_id), toast=(msg, not ok))
 
 
 @app.post("/actions/roles/clear", response_class=HTMLResponse)
-async def action_clear_role_menu(request: Request, kind: str = Form("basic_roles")):
-    ok, msg = await data.clear_role_menu_items(kind)
-    return await _render_page(request, "roles", "partials/roles.html", await _roles_context(kind), toast=(msg, not ok))
+async def action_clear_role_menu(request: Request, menu_id: str = Form("")):
+    ok, msg = await data.clear_self_role_menu_items(menu_id)
+    return await _render_page(request, "roles", "partials/roles.html", await _roles_context(menu_id), toast=(msg, not ok))
 
 
 @app.post("/actions/roles/publish", response_class=HTMLResponse)
-async def action_publish_role_menu(request: Request, kind: str = Form("basic_roles")):
-    ok, msg = await call_bot_action("publish_menu", {"kind": kind})
+async def action_publish_role_menu(request: Request, menu_id: str = Form("")):
+    ok, msg = await call_bot_action("sync_self_role", {"menu_id": menu_id, "force_publish": True})
     if ok:
-        await data.record_activity("publish", f"Published {kind} to Discord")
-    return await _render_page(request, "roles", "partials/roles.html", await _roles_context(kind), toast=(msg, not ok))
+        await data.record_activity("publish", f"Published self-role menu {menu_id} to Discord")
+    return await _render_page(request, "roles", "partials/roles.html", await _roles_context(menu_id), toast=(msg, not ok))
+
+
+@app.post("/actions/roles/delete", response_class=HTMLResponse)
+async def action_delete_role_menu(request: Request, menu_id: str = Form("")):
+    if menu_id:
+        await call_bot_action("delete_self_role_msg", {"menu_id": menu_id})
+    ok, msg = await data.delete_self_role_menu(menu_id)
+    return await _render_page(request, "roles", "partials/roles.html", await _roles_context(), toast=(msg, not ok))
 
 
 # ==============================================================================
@@ -696,8 +743,13 @@ async def action_save_persona(
     idle: str = Form(""),
     dnd: str = Form(""),
     streaming: str = Form(""),
+    streaming_url: str = Form(""),
 ):
-    ok, msg = await data.save_persona_config(minutes, {"online": online, "idle": idle, "dnd": dnd, "streaming": streaming})
+    ok, msg = await data.save_persona_config(
+        minutes,
+        {"online": online, "idle": idle, "dnd": dnd, "streaming": streaming},
+        streaming_url=streaming_url,
+    )
     return await _render_page(request, "persona", "partials/persona.html", {"persona": await data.get_persona_bundle()}, toast=(msg, not ok))
 
 

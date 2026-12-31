@@ -58,7 +58,11 @@ async def start_bot_bridge(client) -> None:
         return
 
     from aiohttp import web
-    from bot_functions.auto_roles import post_role_menu
+    from bot_functions.auto_roles import (
+        delete_self_role_message,
+        post_role_menu,
+        publish_or_sync_self_role_menu,
+    )
     from bot_functions.birthdays import build_test_birthday_card
     from bot_functions.bot_config import ensure_bot_config_sections
     from bot_functions.honeypot import (
@@ -206,6 +210,27 @@ async def start_bot_bridge(client) -> None:
                 if guild is None:
                     return web.json_response({"ok": False, "message": "Guild not available."})
                 ok, msg = await post_role_menu(client, guild, kind)
+                return web.json_response({"ok": ok, "message": msg})
+
+            if action == "sync_self_role":
+                menu_id = str(payload.get("menu_id", "")).strip()
+                if not menu_id:
+                    return web.json_response({"ok": False, "message": "Menu ID is required."})
+                if guild is None:
+                    return web.json_response({"ok": False, "message": "Guild not available."})
+                ok, msg = await publish_or_sync_self_role_menu(
+                    client,
+                    guild,
+                    menu_id,
+                    force_publish=bool(payload.get("force_publish", False)),
+                )
+                return web.json_response({"ok": ok, "message": msg})
+
+            if action == "delete_self_role_msg":
+                menu_id = str(payload.get("menu_id", "")).strip()
+                if not menu_id:
+                    return web.json_response({"ok": False, "message": "Menu ID is required."})
+                ok, msg = await delete_self_role_message(client, menu_id)
                 return web.json_response({"ok": ok, "message": msg})
 
             if action == "sync_rewards":

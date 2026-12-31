@@ -705,6 +705,8 @@ dialog::backdrop {
 }
 
 #previewDialog { width: min(96%, 770px); text-align: center; }
+#aboutDialog { width: min(94%, 560px); }
+#aboutDialog p { white-space: normal; line-height: 1.55; margin: 8px 0; }
 .card-preview { display: block; margin: 0 auto 14px; max-width: 100%; max-height: 65vh; border-radius: 14px; }
 
 [hidden], [x-cloak] { display: none !important; }

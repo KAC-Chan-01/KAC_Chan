@@ -173,10 +173,11 @@ OP_LABELS = {
     "rewards": "Reward settings",
     "syncRewards": "Reward sync",
     "adjust": "Member XP",
-    "menu": "Menu settings",
-    "menuRole": "Menu role",
-    "menuClear": "Menu reset",
-    "publish": "Menu published",
+    "menu": "Self-role settings",
+    "menuRole": "Self-role item",
+    "menuClear": "Self-role reset",
+    "menuDelete": "Self-role deleted",
+    "publish": "Self-role published",
     "birthdays": "Birthday settings",
     "birthday": "Member birthday",
     "wish": "Birthday wish",
@@ -957,6 +958,265 @@ async def clear_role_menu_items(kind: str) -> tuple[bool, str]:
 
 
 # ==============================================================================
+# SELF ROLES (DYNAMIC BUILDER) DATA & MUTATIONS
+# ==============================================================================
+
+def _format_self_role_doc(doc: dict[str, Any]) -> dict[str, Any]:
+    now = time.time()
+    items = list(doc.get("items") or [])
+    posted_ch_id = str(doc.get("posted_channel_id") or "")
+    posted_msg_id = str(doc.get("posted_message_id") or "")
+    is_posted = bool(posted_ch_id and posted_msg_id)
+    expires_at = doc.get("expires_at")
+    is_expired = bool(is_posted and expires_at is not None and now > float(expires_at))
+
+    if is_expired:
+        state = "expired"
+    elif is_posted:
+        state = "live"
+    elif doc.get("channel_id") and (doc.get("message") or "").strip() and items:
+        state = "ready"
+    else:
+        state = "draft"
+
+    expires_label = ""
+    if is_posted and expires_at is not None:
+        remaining = int(float(expires_at) - now)
+        if remaining <= 0:
+            expires_label = "Expired"
+        elif remaining < 3600:
+            expires_label = f"Expires in {max(1, remaining // 60)}m"
+        else:
+            hrs, rem = divmod(remaining, 3600)
+            expires_label = f"Expires in {hrs}h {rem // 60}m"
+
+    return {
+        "id": str(doc.get("_id", "")),
+        "name": str(doc.get("name") or "Untitled menu"),
+        "channel_id": str(doc.get("channel_id") or ""),
+        "message": str(doc.get("message") or ""),
+        "color": str(doc.get("color") or "#BD0028"),
+        "method": "button" if doc.get("method") == "button" else "dropdown",
+        "selection_mode": "single" if doc.get("selection_mode") == "single" else "multi",
+        "placeholder": str(doc.get("placeholder") or ""),
+        "include_remove_button": bool(doc.get("include_remove_button", False)),
+        "persistence": bool(doc.get("persistence", True)),
+        "timer_hours": max(0, int(doc.get("timer_hours") or 0)),
+        "posted_channel_id": posted_ch_id,
+        "posted_message_id": posted_msg_id,
+        "is_posted": is_posted,
+        "is_expired": is_expired,
+        "expires_label": expires_label,
+        "state": state,
+        "items": [
+            {
+                "role_id": str(i.get("role_id", "")),
+                "label": str(i.get("label") or i.get("name") or i.get("role_id", "")),
+                "description": str(i.get("description") or ""),
+                "emoji": str(i.get("emoji") or ""),
+            }
+            for i in items
+        ],
+    }
+
+
+def new_blank_self_role_menu() -> dict[str, Any]:
+    return {
+        "id": "",
+        "name": "",
+        "channel_id": "",
+        "message": "",
+        "color": "#BD0028",
+        "method": "dropdown",
+        "selection_mode": "multi",
+        "placeholder": "",
+        "include_remove_button": False,
+        "persistence": True,
+        "timer_hours": 0,
+        "posted_channel_id": "",
+        "posted_message_id": "",
+        "is_posted": False,
+        "is_expired": False,
+        "expires_label": "",
+        "state": "draft",
+        "items": [],
+    }
+
+
+async def list_self_role_menus() -> list[dict[str, Any]]:
+    db = get_db()
+    if db is None:
+        return []
+    docs = await db["self_roles"].find({}).sort("created_at", 1).to_list(length=100)
+    return [_format_self_role_doc(d) for d in docs]
+
+
+async def get_self_role_menu(menu_id: str) -> dict[str, Any] | None:
+    db = get_db()
+    if db is None or not menu_id:
+        return None
+    doc = await db["self_roles"].find_one({"_id": menu_id})
+    return _format_self_role_doc(doc) if doc else None
+
+
+async def save_self_role_menu_config(
+    menu_id: str,
+    *,
+    name: str,
+    channel_id: str,
+    message: str,
+    color: str,
+    method: str,
+    selection_mode: str,
+    placeholder: str,
+    include_remove_button: bool,
+    persistence: bool,
+    timer_hours: int,
+) -> tuple[bool, str, str, bool]:
+    """Create or update a self-role menu. Returns (ok, msg, menu_id, was_posted)."""
+    db = get_db()
+    if db is None:
+        return False, "MongoDB is not connected.", menu_id, False
+
+    clean_name = name.strip()[:80] or "Self roles"
+    ch_int = int(channel_id) if str(channel_id).isdigit() else None
+    clean_msg = message.strip()[:4000]
+    clean_color = color.strip() if re.fullmatch(r"#[0-9a-fA-F]{6}", color.strip()) else "#BD0028"
+    clean_method = "button" if method == "button" else "dropdown"
+    clean_mode = "single" if selection_mode == "single" else "multi"
+    clean_placeholder = placeholder.strip()[:150]
+    clean_timer = max(0, min(8760, int(timer_hours))) if str(timer_hours).lstrip("-").isdigit() else 0
+    now = time.time()
+
+    col = db["self_roles"]
+    existing = await col.find_one({"_id": menu_id}) if menu_id else None
+    if existing is None:
+        menu_id = os.urandom(4).hex()
+        doc = {
+            "_id": menu_id,
+            "name": clean_name,
+            "channel_id": ch_int,
+            "message": clean_msg,
+            "color": clean_color,
+            "method": clean_method,
+            "selection_mode": clean_mode,
+            "placeholder": clean_placeholder,
+            "include_remove_button": bool(include_remove_button),
+            "persistence": bool(persistence),
+            "timer_hours": clean_timer,
+            "items": [],
+            "posted_channel_id": None,
+            "posted_message_id": None,
+            "posted_at": None,
+            "expires_at": None,
+            "created_at": now,
+            "updated_at": now,
+        }
+        await col.insert_one(doc)
+        await record_activity("menu", f"Created self-role menu '{clean_name}'")
+        return True, f"Created self-role menu '{clean_name}'. Now add roles and publish.", menu_id, False
+
+    was_posted = bool(existing.get("posted_channel_id") and existing.get("posted_message_id"))
+    await col.update_one(
+        {"_id": menu_id},
+        {
+            "$set": {
+                "name": clean_name,
+                "channel_id": ch_int,
+                "message": clean_msg,
+                "color": clean_color,
+                "method": clean_method,
+                "selection_mode": clean_mode,
+                "placeholder": clean_placeholder,
+                "include_remove_button": bool(include_remove_button),
+                "persistence": bool(persistence),
+                "timer_hours": clean_timer,
+                "updated_at": now,
+            }
+        },
+    )
+    await record_activity("menu", f"Updated self-role menu '{clean_name}'")
+    return True, "Self-role settings saved.", menu_id, was_posted
+
+
+async def save_self_role_menu_item(
+    menu_id: str,
+    role_id: str,
+    label: str = "",
+    description: str = "",
+    emoji: str = "",
+    remove: bool = False,
+) -> tuple[bool, str, bool]:
+    """Add, update, or remove a role on a self-role menu. Returns (ok, msg, was_posted)."""
+    db = get_db()
+    if db is None:
+        return False, "MongoDB is not connected.", False
+    if not menu_id:
+        return False, "Save the menu settings first before adding roles.", False
+    if not str(role_id).isdigit():
+        return False, "Valid role is required.", False
+
+    col = db["self_roles"]
+    doc = await col.find_one({"_id": menu_id})
+    if not doc:
+        return False, "Self-role menu not found.", False
+
+    rid_int = int(role_id)
+    items = list(doc.get("items") or [])
+    was_posted = bool(doc.get("posted_channel_id") and doc.get("posted_message_id"))
+
+    if remove:
+        items = [i for i in items if int(i.get("role_id", 0)) != rid_int]
+        msg = "Role removed from self-role menu."
+    else:
+        updated = False
+        new_item = {
+            "role_id": rid_int,
+            "label": (label or str(rid_int))[:100],
+            "description": description.strip()[:100],
+            "emoji": emoji.strip()[:64] or None,
+        }
+        for idx, item in enumerate(items):
+            if int(item.get("role_id", 0)) == rid_int:
+                items[idx] = new_item
+                updated = True
+                break
+        if not updated:
+            if len(items) >= 25:
+                return False, "Menu already has the maximum of 25 roles.", was_posted
+            items.append(new_item)
+        msg = "Self-role option saved."
+
+    await col.update_one({"_id": menu_id}, {"$set": {"items": items, "updated_at": time.time()}})
+    await record_activity("menuRole", f"{doc.get('name', menu_id)}: {msg}")
+    return True, msg, was_posted
+
+
+async def clear_self_role_menu_items(menu_id: str) -> tuple[bool, str]:
+    db = get_db()
+    if db is None:
+        return False, "MongoDB is not connected."
+    doc = await db["self_roles"].find_one({"_id": menu_id})
+    if not doc:
+        return False, "Self-role menu not found."
+    await db["self_roles"].update_one({"_id": menu_id}, {"$set": {"items": [], "updated_at": time.time()}})
+    await record_activity("menuClear", f"Cleared all roles from '{doc.get('name', menu_id)}'")
+    return True, "Cleared all roles from this menu."
+
+
+async def delete_self_role_menu(menu_id: str) -> tuple[bool, str]:
+    db = get_db()
+    if db is None:
+        return False, "MongoDB is not connected."
+    doc = await db["self_roles"].find_one({"_id": menu_id})
+    if not doc:
+        return False, "Self-role menu not found."
+    await db["self_roles"].delete_one({"_id": menu_id})
+    await record_activity("menuDelete", f"Deleted self-role menu '{doc.get('name', menu_id)}'")
+    return True, f"Deleted self-role menu '{doc.get('name', menu_id)}'."
+
+
+# ==============================================================================
 # BIRTHDAYS DATA & MUTATIONS
 # ==============================================================================
 
@@ -1403,25 +1663,45 @@ async def save_honeypot_messages(ban_dm_message: str, info_button_message: str) 
 
 async def get_persona_bundle() -> dict[str, Any]:
     db = get_db()
-    result: dict[str, Any] = {"minutes": 60, "online": [], "idle": [], "dnd": [], "streaming": []}
+    result: dict[str, Any] = {
+        "minutes": 60,
+        "streaming_url": "",
+        "online": [],
+        "idle": [],
+        "dnd": [],
+        "streaming": [],
+    }
     if db is None:
         return result
     col = db["persona"]
     cfg = await col.find_one({"_id": "config"})
-    if cfg and cfg.get("minutes"):
-        result["minutes"] = int(cfg["minutes"])
+    if cfg:
+        if cfg.get("minutes"):
+            result["minutes"] = int(cfg["minutes"])
+        result["streaming_url"] = str(cfg.get("streaming_url") or "")
     for key in ("online", "idle", "dnd", "streaming"):
         doc = await col.find_one({"_id": key}) or {}
         result[key] = [str(x) for x in (doc.get("list") or []) if str(x).strip()]
     return result
 
 
-async def save_persona_config(minutes: int, pools: dict[str, str]) -> tuple[bool, str]:
+async def save_persona_config(minutes: int, pools: dict[str, str], streaming_url: str = "") -> tuple[bool, str]:
     db = get_db()
     if db is None:
         return False, "MongoDB is not connected."
+    cleaned_url = streaming_url.strip()
+    if cleaned_url:
+        lower_url = cleaned_url.lower()
+        if not cleaned_url.startswith(("https://", "http://")) or not any(
+            host in lower_url for host in ("twitch.tv/", "youtube.com/", "youtu.be/")
+        ):
+            return False, "Streaming URL must be a valid Twitch or YouTube URL (e.g. https://www.twitch.tv/yourchannel)."
     col = db["persona"]
-    await col.update_one({"_id": "config"}, {"$set": {"minutes": max(1, min(1440, int(minutes)))}}, upsert=True)
+    await col.update_one(
+        {"_id": "config"},
+        {"$set": {"minutes": max(1, min(1440, int(minutes))), "streaming_url": cleaned_url}},
+        upsert=True,
+    )
     for key in ("online", "idle", "dnd", "streaming"):
         lines = [line.strip()[:128] for line in pools.get(key, "").splitlines() if line.strip()]
         await col.update_one({"_id": key}, {"$set": {"list": lines}}, upsert=True)

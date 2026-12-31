@@ -1,5 +1,6 @@
 import math
 import re
+import time
 
 import discord
 
@@ -944,7 +945,7 @@ async def post_role_menu(
             layout = _build_anniv_buttons_layout(roles_list, message_text, accent_color, footer_text)
         else:
             layout = _build_dropdown_layout(collection_name, roles_list, message_text, accent_color, footer_text)
-        sent_msg = await channel.send(view=layout)
+        sent_msg = await channel.send(view=layout, allowed_mentions=discord.AllowedMentions.none())
     except Exception as e:
         return False, f"Failed to post menu (check your emojis or channel permissions): {e}"
 
@@ -953,7 +954,7 @@ async def post_role_menu(
     if collection_name == "anniv_roles":
         remove_layout = _build_anniv_remove_layout(accent_color)
         try:
-            remove_msg = await channel.send(view=remove_layout)
+            remove_msg = await channel.send(view=remove_layout, allowed_mentions=discord.AllowedMentions.none())
             update_fields["remove_message_id"] = remove_msg.id
             client.add_view(remove_layout)
         except Exception as e:
@@ -983,3 +984,425 @@ async def register_role_views(client: discord.Client):
     if anniv_roles:
         client.add_view(_build_anniv_buttons_layout(anniv_roles))
     client.add_view(_build_anniv_remove_layout())
+    client.add_dynamic_items(SelfRoleSelect, SelfRoleButton, SelfRoleRemoveButton)
+
+
+# ==============================================================================
+# CUSTOM SELF-ROLES ENGINE (WEB UI BUILDER — DROPDOWN OR BUTTONS, LIVE SYNC)
+# ==============================================================================
+
+SELF_ROLES_COLLECTION = "self_roles"
+_session_active_self_roles: set[str] = set()
+
+
+def _check_self_role_active(doc: dict | None, menu_id: str) -> tuple[bool, str | None]:
+    if not doc:
+        return False, "This self-role menu no longer exists."
+    if not doc.get("persistence", True) and menu_id not in _session_active_self_roles:
+        return False, "This self-role menu was non-persistent and is no longer active."
+    expires_at = doc.get("expires_at")
+    if expires_at is not None and time.time() > float(expires_at):
+        return False, "This self-role menu has expired."
+    return True, None
+
+
+class SelfRoleSelect(
+    discord.ui.DynamicItem[discord.ui.Select],
+    template=r"sr:sel:(?P<menu_id>[a-zA-Z0-9_-]+)",
+):
+    def __init__(
+        self,
+        menu_id: str,
+        *,
+        options: list[discord.SelectOption] | None = None,
+        placeholder: str = "Select your roles",
+        max_values: int = 1,
+    ):
+        self.menu_id = menu_id
+        opts = options or [discord.SelectOption(label="No roles configured", value="0")]
+        super().__init__(
+            discord.ui.Select(
+                custom_id=f"sr:sel:{menu_id}",
+                placeholder=placeholder[:150],
+                min_values=0,
+                max_values=max(1, min(max_values, len(opts))),
+                options=opts,
+            )
+        )
+
+    @classmethod
+    async def from_custom_id(
+        cls,
+        interaction: discord.Interaction,
+        item: discord.ui.Select,
+        match: re.Match[str],
+    ):
+        return cls(match.group("menu_id"))
+
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        db = get_db()
+        if db is None or interaction.guild is None:
+            return await interaction.followup.send(view=v2_error("Database is currently unavailable."), ephemeral=True)
+
+        doc = await db[SELF_ROLES_COLLECTION].find_one({"_id": self.menu_id})
+        active, err = _check_self_role_active(doc, self.menu_id)
+        if not active:
+            return await interaction.followup.send(view=v2_warning(err or "Menu is inactive."), ephemeral=True)
+
+        menu_role_ids = [int(i["role_id"]) for i in (doc.get("items") or []) if str(i.get("role_id", "")).isdigit()]
+        selected_ids = {int(v) for v in interaction.data.get("values", []) if str(v).isdigit()}
+        if doc.get("selection_mode") == "single" and len(selected_ids) > 1:
+            selected_ids = {next(iter(selected_ids))}
+
+        added: list[str] = []
+        removed: list[str] = []
+        try:
+            for role_id in menu_role_ids:
+                role = interaction.guild.get_role(role_id)
+                if role is None:
+                    continue
+                if role_id in selected_ids:
+                    if role not in interaction.user.roles:
+                        await interaction.user.add_roles(role, reason=f"Self-role ({self.menu_id})")
+                        added.append(role.mention)
+                else:
+                    if role in interaction.user.roles:
+                        await interaction.user.remove_roles(role, reason=f"Self-role ({self.menu_id})")
+                        removed.append(role.mention)
+        except discord.Forbidden:
+            return await interaction.followup.send(
+                view=v2_error("I don't have permission to manage one of those roles (make sure my role is above them)."),
+                ephemeral=True,
+            )
+
+        lines = []
+        if added:
+            lines.append(f"**Added:** {', '.join(added)}")
+        if removed:
+            lines.append(f"**Removed:** {', '.join(removed)}")
+        if not lines:
+            return await interaction.followup.send(view=v2_info("No role changes made."), ephemeral=True)
+        await interaction.followup.send(
+            view=v2_success("\n".join(lines)),
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+
+class SelfRoleButton(
+    discord.ui.DynamicItem[discord.ui.Button],
+    template=r"sr:btn:(?P<menu_id>[a-zA-Z0-9_-]+):(?P<role_id>\d+)",
+):
+    def __init__(
+        self,
+        menu_id: str,
+        role_id: int,
+        *,
+        label: str | None = None,
+        emoji: str | None = None,
+    ):
+        self.menu_id = menu_id
+        self.role_id = role_id
+        btn_kwargs: dict = {
+            "style": discord.ButtonStyle.secondary,
+            "custom_id": f"sr:btn:{menu_id}:{role_id}",
+        }
+        if emoji:
+            btn_kwargs["label"] = None
+            btn_kwargs["emoji"] = emoji
+        else:
+            btn_kwargs["label"] = (label or str(role_id))[:80]
+        super().__init__(discord.ui.Button(**btn_kwargs))
+
+    @classmethod
+    async def from_custom_id(
+        cls,
+        interaction: discord.Interaction,
+        item: discord.ui.Button,
+        match: re.Match[str],
+    ):
+        return cls(match.group("menu_id"), int(match.group("role_id")))
+
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        db = get_db()
+        if db is None or interaction.guild is None:
+            return await interaction.followup.send(view=v2_error("Database is currently unavailable."), ephemeral=True)
+
+        doc = await db[SELF_ROLES_COLLECTION].find_one({"_id": self.menu_id})
+        active, err = _check_self_role_active(doc, self.menu_id)
+        if not active:
+            return await interaction.followup.send(view=v2_warning(err or "Menu is inactive."), ephemeral=True)
+
+        menu_role_ids = {int(i["role_id"]) for i in (doc.get("items") or []) if str(i.get("role_id", "")).isdigit()}
+        if self.role_id not in menu_role_ids:
+            return await interaction.followup.send(view=v2_warning("That role is no longer part of this menu."), ephemeral=True)
+
+        target_role = interaction.guild.get_role(self.role_id)
+        if target_role is None:
+            return await interaction.followup.send(view=v2_error("That role no longer exists in this server."), ephemeral=True)
+
+        selection_mode = doc.get("selection_mode", "multi")
+        already_has = target_role in interaction.user.roles
+        other_roles = (
+            [r for r in interaction.user.roles if r.id in menu_role_ids and r.id != self.role_id]
+            if selection_mode == "single"
+            else []
+        )
+
+        try:
+            if already_has and not other_roles:
+                await interaction.user.remove_roles(target_role, reason=f"Self-role toggle ({self.menu_id})")
+                return await interaction.followup.send(
+                    view=v2_success(f"Removed: {target_role.mention}"),
+                    ephemeral=True,
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            if other_roles:
+                await interaction.user.remove_roles(*other_roles, reason=f"Self-role switch ({self.menu_id})")
+            if not already_has:
+                await interaction.user.add_roles(target_role, reason=f"Self-role ({self.menu_id})")
+        except discord.Forbidden:
+            return await interaction.followup.send(
+                view=v2_error("I don't have permission to manage one of those roles (make sure my role is above them)."),
+                ephemeral=True,
+            )
+
+        if other_roles:
+            removed_str = ", ".join(r.mention for r in other_roles)
+            return await interaction.followup.send(
+                view=v2_success(f"Switched to {target_role.mention} (removed {removed_str})."),
+                ephemeral=True,
+                allowed_mentions=discord.AllowedMentions.none(),
+            )
+        await interaction.followup.send(
+            view=v2_success(f"Added: {target_role.mention}"),
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+
+class SelfRoleRemoveButton(
+    discord.ui.DynamicItem[discord.ui.Button],
+    template=r"sr:rem:(?P<menu_id>[a-zA-Z0-9_-]+)",
+):
+    def __init__(self, menu_id: str):
+        self.menu_id = menu_id
+        super().__init__(
+            discord.ui.Button(
+                label="Remove role",
+                emoji=ANNIV_REMOVE_EMOJI,
+                style=discord.ButtonStyle.danger,
+                custom_id=f"sr:rem:{menu_id}",
+            )
+        )
+
+    @classmethod
+    async def from_custom_id(
+        cls,
+        interaction: discord.Interaction,
+        item: discord.ui.Button,
+        match: re.Match[str],
+    ):
+        return cls(match.group("menu_id"))
+
+    async def callback(self, interaction: discord.Interaction):
+        await interaction.response.defer(ephemeral=True)
+        db = get_db()
+        if db is None or interaction.guild is None:
+            return await interaction.followup.send(view=v2_error("Database is currently unavailable."), ephemeral=True)
+
+        doc = await db[SELF_ROLES_COLLECTION].find_one({"_id": self.menu_id})
+        active, err = _check_self_role_active(doc, self.menu_id)
+        if not active:
+            return await interaction.followup.send(view=v2_warning(err or "Menu is inactive."), ephemeral=True)
+
+        menu_role_ids = {int(i["role_id"]) for i in (doc.get("items") or []) if str(i.get("role_id", "")).isdigit()}
+        roles_to_remove = [r for r in interaction.user.roles if r.id in menu_role_ids]
+        if not roles_to_remove:
+            return await interaction.followup.send(view=v2_info("You don't have any roles from this menu to remove."), ephemeral=True)
+
+        try:
+            await interaction.user.remove_roles(*roles_to_remove, reason=f"Self-role clear ({self.menu_id})")
+        except discord.Forbidden:
+            return await interaction.followup.send(
+                view=v2_error("I don't have permission to remove one of those roles (make sure my role is above them)."),
+                ephemeral=True,
+            )
+        removed_str = ", ".join(r.mention for r in roles_to_remove)
+        await interaction.followup.send(
+            view=v2_success(f"Removed: {removed_str}"),
+            ephemeral=True,
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+
+
+def _build_self_role_layout(doc: dict, footer_text: str | None = None) -> discord.ui.LayoutView:
+    menu_id = str(doc["_id"])
+    method = doc.get("method", "dropdown")
+    selection_mode = doc.get("selection_mode", "multi")
+    message_text = (doc.get("message") or "").strip()
+    accent_color = parse_hex_color(doc.get("color"), "#BD0028")
+    items = list(doc.get("items") or [])[:MAX_DROPDOWN_OPTIONS]
+
+    view = discord.ui.LayoutView(timeout=None)
+    container = discord.ui.Container(accent_color=accent_color)
+    if message_text:
+        container.add_item(discord.ui.TextDisplay(message_text))
+        container.add_item(discord.ui.Separator(visible=True, spacing=discord.SeparatorSpacing.small))
+
+    if method == "button":
+        cols = _square_grid_cols(len(items))
+        for row_start in range(0, len(items), cols):
+            row_items = items[row_start : row_start + cols]
+            row_buttons = [
+                SelfRoleButton(
+                    menu_id,
+                    int(item["role_id"]),
+                    label=item.get("label") or str(item["role_id"]),
+                    emoji=item.get("emoji") or None,
+                )
+                for item in row_items
+            ]
+            container.add_item(discord.ui.ActionRow(*row_buttons))
+        if doc.get("include_remove_button"):
+            container.add_item(discord.ui.ActionRow(SelfRoleRemoveButton(menu_id)))
+    else:
+        options = []
+        for item in items:
+            opt_kwargs = {
+                "label": (item.get("label") or str(item["role_id"]))[:100],
+                "value": str(item["role_id"]),
+                "description": (item.get("description") or "")[:100] or None,
+            }
+            if item.get("emoji"):
+                opt_kwargs["emoji"] = item["emoji"]
+            options.append(discord.SelectOption(**opt_kwargs))
+        if not options:
+            options.append(discord.SelectOption(label="No roles configured yet", value="0"))
+        default_ph = "Select a role (1 max)" if selection_mode == "single" else "Select your roles"
+        placeholder = (doc.get("placeholder") or "").strip() or default_ph
+        max_vals = 1 if selection_mode == "single" else len(options)
+        container.add_item(
+            discord.ui.ActionRow(
+                SelfRoleSelect(menu_id, options=options, placeholder=placeholder, max_values=max_vals)
+            )
+        )
+
+    if footer_text:
+        container.add_item(discord.ui.TextDisplay(f"-# {footer_text}"))
+    view.add_item(container)
+    return view
+
+
+async def publish_or_sync_self_role_menu(
+    client: discord.Client,
+    guild: discord.Guild,
+    menu_id: str,
+    *,
+    force_publish: bool = False,
+) -> tuple[bool, str]:
+    db = get_db()
+    if db is None:
+        return False, "Database is not connected."
+    col = db[SELF_ROLES_COLLECTION]
+    doc = await col.find_one({"_id": menu_id})
+    if not doc:
+        return False, "Self-role menu not found."
+
+    channel_id = doc.get("channel_id")
+    message_text = (doc.get("message") or "").strip()
+    items = doc.get("items") or []
+    if not channel_id or not message_text:
+        return False, "Select a channel and enter panel content before publishing."
+    if not items:
+        return False, "Add at least one role before publishing."
+
+    try:
+        target_channel = client.get_channel(int(channel_id)) or await client.fetch_channel(int(channel_id))
+    except Exception as e:
+        return False, f"Could not access channel `{channel_id}`: {e}"
+
+    posted_ch_id = doc.get("posted_channel_id")
+    posted_msg_id = doc.get("posted_message_id")
+    is_posted = bool(posted_ch_id and posted_msg_id)
+
+    if not is_posted and not force_publish:
+        return True, "Saved draft (not yet posted to Discord)."
+
+    now = time.time()
+    timer_hours = max(0, int(doc.get("timer_hours") or 0))
+    layout = _build_self_role_layout(doc, _server_footer(guild))
+    no_pings = discord.AllowedMentions.none()
+
+    # 1. Try in-place edit when already posted in the same channel and not explicitly reposting
+    if is_posted and int(posted_ch_id) == int(channel_id) and not force_publish:
+        try:
+            existing_msg = await target_channel.fetch_message(int(posted_msg_id))
+            await existing_msg.edit(view=layout, allowed_mentions=no_pings)
+            base_ts = float(doc.get("posted_at") or now)
+            expires_at = (base_ts + timer_hours * 3600) if timer_hours > 0 else None
+            await col.update_one({"_id": menu_id}, {"$set": {"expires_at": expires_at, "updated_at": now}})
+            if not doc.get("persistence", True):
+                _session_active_self_roles.add(menu_id)
+            return True, f"Updated live self-role message in #{getattr(target_channel, 'name', channel_id)}."
+        except Exception:
+            pass  # Fall through to delete + repost
+
+    # 2. Delete previous posted message if it exists
+    if is_posted:
+        try:
+            old_ch = client.get_channel(int(posted_ch_id)) or await client.fetch_channel(int(posted_ch_id))
+            old_msg = await old_ch.fetch_message(int(posted_msg_id))
+            await old_msg.delete()
+        except Exception:
+            pass
+
+    # 3. Post fresh message with role pings suppressed
+    try:
+        sent_msg = await target_channel.send(view=layout, allowed_mentions=no_pings)
+    except Exception as e:
+        return False, f"Failed to post self-role menu (check your emojis or channel permissions): {e}"
+
+    expires_at = (now + timer_hours * 3600) if timer_hours > 0 else None
+    await col.update_one(
+        {"_id": menu_id},
+        {
+            "$set": {
+                "posted_channel_id": int(channel_id),
+                "posted_message_id": sent_msg.id,
+                "posted_at": now,
+                "expires_at": expires_at,
+                "updated_at": now,
+            }
+        },
+    )
+    if not doc.get("persistence", True):
+        _session_active_self_roles.add(menu_id)
+    else:
+        _session_active_self_roles.discard(menu_id)
+
+    action_word = "Reposted" if is_posted else "Posted"
+    return True, f"{action_word} **{doc.get('name') or 'Self roles'}** in #{getattr(target_channel, 'name', channel_id)}."
+
+
+async def delete_self_role_message(client: discord.Client, menu_id: str) -> tuple[bool, str]:
+    db = get_db()
+    _session_active_self_roles.discard(menu_id)
+    if db is None:
+        return False, "Database is not connected."
+    doc = await db[SELF_ROLES_COLLECTION].find_one({"_id": menu_id})
+    if not doc:
+        return True, "No posted message to delete."
+    posted_ch_id = doc.get("posted_channel_id")
+    posted_msg_id = doc.get("posted_message_id")
+    if posted_ch_id and posted_msg_id:
+        try:
+            ch = client.get_channel(int(posted_ch_id)) or await client.fetch_channel(int(posted_ch_id))
+            msg = await ch.fetch_message(int(posted_msg_id))
+            await msg.delete()
+            return True, "Deleted posted Discord message."
+        except Exception:
+            return True, "Posted Discord message was already removed or inaccessible."
+    return True, "No posted message to delete."

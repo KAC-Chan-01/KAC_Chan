@@ -29,9 +29,13 @@
       <label class="field">Do not disturb
         <textarea name="dnd" rows="3">{{ persona.dnd|join('\n') }}</textarea>
       </label>
-      <label class="field">Streaming · Stored only, excluded from rotation
+      <label class="field">Streaming
         <textarea name="streaming" rows="3">{{ persona.streaming|join('\n') }}</textarea>
       </label>
+      <label class="field">Streaming URL (Twitch or YouTube)
+        <input name="streaming_url" type="url" placeholder="https://www.twitch.tv/discord" value="{{ persona.streaming_url }}">
+      </label>
+      <p class="hint">Required by Discord to show the purple Streaming status. Leave blank to use the default URL.</p>
       <div class="actions">
         <button type="submit" class="primary">
           <svg class="icon" width="16" height="16"><use href="/static/img/icons.svg#check"/></svg>
