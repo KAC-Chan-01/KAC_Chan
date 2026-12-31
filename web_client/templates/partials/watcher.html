@@ -85,7 +85,7 @@
         <div class="row" style="align-items:flex-start;">
           <div class="grow">
             <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:4px;">
-              <span class="badge {{ 'mint' if log.event in ('vc_join', 'role_restore') or (log.event == 'role_mod' and log.action == 'added') else ('gold' if log.event in ('msg_edit', 'dp_change') else 'pink') }}">
+              <span class="badge {{ 'mint' if log.event in ('vc_join', 'role_restore') or (log.event == 'role_mod' and log.action == 'added') else ('gold' if log.event in ('vc_move', 'msg_edit', 'dp_change') else 'pink') }}">
                 {{ log.event_label }}
               </span>
               <strong>{{ log.user_name }}</strong>

@@ -50,6 +50,7 @@ from bot_functions.honeypot import (
     handle_honeypot_message,
     list_honeypot_channels,
     register_honeypot_views,
+    set_honeypot_punishment_mode,
     start_honeypot_loop,
 )
 from bot_functions.leveling import (
@@ -819,9 +820,9 @@ async def honeypot_config(interaction: discord.Interaction):
             view=v2_error("I need the **Manage Channels** permission to configure honeypot channels."),
             ephemeral=True,
         )
-    if not bot_member.guild_permissions.ban_members:
+    if not (bot_member.guild_permissions.ban_members or bot_member.guild_permissions.kick_members):
         return await interaction.response.send_message(
-            view=v2_error("I need the **Ban Members** permission before configuring honeypot channels."),
+            view=v2_error("I need the **Ban Members** or **Kick Members** permission before configuring honeypot channels."),
             ephemeral=True,
         )
     if not interaction.guild.categories:
@@ -866,6 +867,27 @@ async def honeypot_logs(
     )
     if isinstance(result, OwnedLayoutView):
         result.message = await interaction.original_response()
+
+
+@honeypot_group.command(name="action", description="Choose whether honeypot offenders are kicked or banned")
+@app_commands.describe(mode="Punishment applied when a non-exempt user posts in a honeypot channel")
+@app_commands.choices(
+    mode=[
+        app_commands.Choice(name="Ban (Softban + Escalating Timed Ban)", value="ban"),
+        app_commands.Choice(name="Kick", value="kick"),
+    ]
+)
+async def honeypot_action(
+    interaction: discord.Interaction,
+    mode: app_commands.Choice[str],
+):
+    if not isinstance(interaction.user, discord.Member) or not interaction.user.guild_permissions.administrator:
+        return await _deny_admin(interaction)
+    ok, msg = await set_honeypot_punishment_mode(mode.value)
+    await interaction.response.send_message(
+        view=v2_result(ok, msg, title="Honeypot Action"),
+        ephemeral=True,
+    )
 
 
 client.tree.add_command(honeypot_group)
@@ -958,10 +980,10 @@ async def help_cmd(interaction: discord.Interaction):
             (
                 "**🛡️ Honeypot**\n"
                 "Admin:\n"
-                f"{_row('/honeypot config', '/honeypot list', '/honeypot logs')}"
+                f"{_row('/honeypot config', '/honeypot action', '/honeypot list', '/honeypot logs')}"
             ),
         ]
-        footer = "38 total commands • 13 User | 25 Admin"
+        footer = "39 total commands • 13 User | 26 Admin"
     else:
         sections = [
             "**🎭 Auto Roles**\n*Use the posted role dropdown/buttons & remove button*",

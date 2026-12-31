@@ -1653,6 +1653,7 @@ async def get_honeypot_bundle(channels: list[dict[str, Any]]) -> dict[str, Any]:
             "pool": [],
             "override": env_override,
             "logs": [],
+            "punishment_mode": "ban",
             "ban_dm_message": DEFAULT_HONEYPOT_BAN_DM,
             "info_button_message": DEFAULT_HONEYPOT_INFO_TEXT,
         }
@@ -1691,12 +1692,14 @@ async def get_honeypot_bundle(channels: list[dict[str, Any]]) -> dict[str, Any]:
             "offence_num": log.get("offence_num"),
         })
 
+    raw_mode = str(cfg.get("punishment_mode") or "ban").strip().lower()
     return {
         "entries": entries,
         "channel": str(cfg.get("log_channel_id") or ""),
         "pool": list(cfg.get("name_pool") or []),
         "override": env_override,
         "logs": logs,
+        "punishment_mode": "kick" if raw_mode == "kick" else "ban",
         "ban_dm_message": (cfg.get("ban_dm_message") or "").strip() or DEFAULT_HONEYPOT_BAN_DM,
         "info_button_message": (cfg.get("info_button_message") or "").strip() or DEFAULT_HONEYPOT_INFO_TEXT,
     }
@@ -1715,6 +1718,22 @@ async def save_honeypot_config(log_channel_id: str, pool_text: str) -> tuple[boo
     await notify_bot_reload("honeypot")
     await record_activity("honey", "Saved honeypot logging & channel pool")
     return True, "Honeypot settings saved."
+
+
+async def save_honeypot_mode(mode: str) -> tuple[bool, str]:
+    db = get_db()
+    if db is None:
+        return False, "MongoDB is not connected."
+    clean = "kick" if str(mode or "").strip().lower() == "kick" else "ban"
+    await db["honeypot"].update_one(
+        {"_id": "config"},
+        {"$set": {"punishment_mode": clean}},
+        upsert=True,
+    )
+    await notify_bot_reload("honeypot")
+    await record_activity("honey", f"Set honeypot punishment mode to {clean.upper()}")
+    label = "Kick" if clean == "kick" else "Ban (Softban + Timed Ban)"
+    return True, f"Honeypot action set to {label}."
 
 
 async def save_honeypot_messages(ban_dm_message: str, info_button_message: str) -> tuple[bool, str]:
@@ -1832,11 +1851,12 @@ WATCHER_EVENT_OPTIONS: list[tuple[str, str]] = [
 
 WATCHER_EVENT_LABELS: dict[str, str] = {
     **dict(WATCHER_EVENT_OPTIONS),
+    "vc_move": "VC Switch",
     "role_restore": "Roles Restored on Rejoin",
 }
 
 
-async def get_watcher_bundle(event_filter: str = "all", limit: int = 60) -> dict[str, Any]:
+async def get_watcher_bundle(event_filter: str = "all", limit: int = 500) -> dict[str, Any]:
     default_events = [k for k, _ in WATCHER_EVENT_OPTIONS]
     bundle: dict[str, Any] = {
         "config": {
@@ -1863,7 +1883,7 @@ async def get_watcher_bundle(event_filter: str = "all", limit: int = 60) -> dict
 
     query: dict[str, Any] = {}
     if event_filter == "vc":
-        query["event"] = {"$in": ["vc_join", "vc_left"]}
+        query["event"] = {"$in": ["vc_join", "vc_left", "vc_move"]}
     elif event_filter == "msg":
         query["event"] = {"$in": ["msg_delete", "msg_edit"]}
     elif event_filter == "dp":

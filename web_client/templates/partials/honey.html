@@ -7,7 +7,29 @@
           Monitored channels
         </h2>
       </div>
-      <p class="hint">The bot enforces escalating softbans/timed-bans on non-exempt members who post in monitored channels. Administrators are exempt.</p>
+      <form hx-post="/actions/honey/mode" hx-trigger="change" hx-target="#page-content" style="margin-bottom:10px;">
+        <div class="row" style="padding-top:2px;">
+          <div class="grow">
+            <strong>Offender action</strong>
+            <small>
+              {% if honey.punishment_mode == 'kick' %}
+              Kicks non-exempt members and deletes their trigger message. Administrators are exempt.
+              {% else %}
+              1st offence: instant softban (7d purge). Repeat offences: escalating (offence − 1) day timed ban + auto-unban.
+              {% endif %}
+            </small>
+          </div>
+          <div class="mode-slider">
+            <span class="{{ 'active-kick' if honey.punishment_mode == 'kick' else '' }}">Kick</span>
+            <label class="switch" title="Toggle between Kick and Ban">
+              <input type="checkbox" name="mode" value="ban" role="switch"
+                     {{ 'checked' if honey.punishment_mode != 'kick' else '' }}>
+              <span></span>
+            </label>
+            <span class="{{ 'active-ban' if honey.punishment_mode != 'kick' else '' }}">Ban</span>
+          </div>
+        </div>
+      </form>
 
       {% if honey.entries %}
         {% for entry in honey.entries %}
@@ -68,7 +90,7 @@
               {% endif %}
               {% if log.roles is not none %}
                 <small style="color:#a8f2e5;margin-top:3px;">
-                  Roles before ban: {% if log.roles %}{% for r in log.roles %}@{{ r }}{{ ', ' if not loop.last else '' }}{% endfor %}{% else %}None{% endif %}
+                  Roles before action: {% if log.roles %}{% for r in log.roles %}@{{ r }}{{ ', ' if not loop.last else '' }}{% endfor %}{% else %}None{% endif %}
                 </small>
               {% endif %}
             </div>

@@ -156,7 +156,7 @@ def _user_label(user: discord.abc.User) -> str:
 
 
 # ==============================================================================
-# 1. VOICE CHANNEL JOIN / LEAVE
+# 1. VOICE CHANNEL JOIN / LEAVE / SWITCH
 # ==============================================================================
 
 async def handle_watcher_voice_state(
@@ -171,7 +171,33 @@ async def handle_watcher_voice_state(
     now = time.time()
     footer = _ist_footer_time(now)
 
-    # Left a VC (or moved away from one)
+    # Switched from one VC to another -> log as a single event tracking From -> To
+    if before.channel is not None and after.channel is not None:
+        if _event_enabled("vc_join") or _event_enabled("vc_left"):
+            from_ch = f"#{before.channel.name}"
+            to_ch = f"#{after.channel.name}"
+            embed = discord.Embed(
+                title="Voice Channel Switched",
+                description=f"{member.mention} moved from **{from_ch}** → **{to_ch}**",
+                color=discord.Color.from_str("#F5C479"),
+                timestamp=datetime.now(timezone.utc),
+            )
+            embed.set_author(name=_user_label(member), icon_url=member.display_avatar.url)
+            embed.set_footer(text=f"User ID: {member.id} • {footer}")
+            await _record_watcher_log({
+                "event": "vc_move",
+                "user_id": member.id,
+                "user_name": _user_label(member),
+                "channel_name": f"{from_ch} → {to_ch}",
+                "from_channel": from_ch,
+                "to_channel": to_ch,
+                "summary": f"Switched from {from_ch} to {to_ch}",
+                "timestamp": now,
+            })
+            await _send_log_embed(client, embed)
+        return
+
+    # Left a VC
     if before.channel is not None and _event_enabled("vc_left"):
         ch_name = f"#{before.channel.name}"
         embed = discord.Embed(
@@ -192,7 +218,7 @@ async def handle_watcher_voice_state(
         })
         await _send_log_embed(client, embed)
 
-    # Joined a VC (or moved into one)
+    # Joined a VC
     if after.channel is not None and _event_enabled("vc_join"):
         ch_name = f"#{after.channel.name}"
         embed = discord.Embed(

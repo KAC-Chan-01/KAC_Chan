@@ -530,6 +530,18 @@ img.face { object-fit: cover; background: #272833; }
   transition: width 0.35s ease, background-color 0.35s ease;
 }
 
+.mode-slider {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+  font-size: 12.5px;
+  font-weight: 550;
+  color: rgba(214, 222, 240, 0.55);
+}
+.mode-slider .active-kick { color: #f5c479; }
+.mode-slider .active-ban { color: #ff7b8a; }
+
 .birthday .badge { text-align: center; min-width: 82px; }
 .rank b { width: 92px; text-align: right; font-variant-numeric: tabular-nums; }
 

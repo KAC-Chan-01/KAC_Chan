@@ -722,6 +722,12 @@ async def action_save_honey(request: Request, channel: str = Form(""), pool: str
     return await _render_page(request, "honey", "partials/honey.html", await _honey_context(), toast=(msg, not ok))
 
 
+@app.post("/actions/honey/mode", response_class=HTMLResponse)
+async def action_save_honey_mode(request: Request, mode: str = Form("kick")):
+    ok, msg = await data.save_honeypot_mode(mode)
+    return await _render_page(request, "honey", "partials/honey.html", await _honey_context(), toast=(msg, not ok))
+
+
 @app.post("/actions/honey/messages", response_class=HTMLResponse)
 async def action_save_honey_messages(
     request: Request,

@@ -92,6 +92,8 @@ _bot_unbanning: set[tuple[int, int]] = set()
 _deleting_ids: set[int] = set()
 # Cached optional admin-only log channel ID
 _log_channel_id: int | None = None
+# Cached punishment mode: 'ban' (softban + escalating timed ban) or 'kick'
+_punishment_mode: str = "ban"
 # Cached editable message templates (reloaded via ensure_honeypot_sections & live DB read)
 _ban_dm_message: str = DEFAULT_BAN_DM_MESSAGE
 _info_button_message: str = DEFAULT_INFO_BUTTON_MESSAGE
@@ -161,7 +163,7 @@ def pick_inconspicuous_name(
 
 async def ensure_honeypot_sections(client: discord.Client | None = None) -> int:
     """Initialize MongoDB honeypot documents and load active channel IDs into memory."""
-    global _log_channel_id, _ban_dm_message, _info_button_message
+    global _log_channel_id, _punishment_mode, _ban_dm_message, _info_button_message
     db = get_db()
     if db is None:
         return 0
@@ -174,6 +176,7 @@ async def ensure_honeypot_sections(client: discord.Client | None = None) -> int:
             "_id": "config",
             "name_pool": initial_pool,
             "log_channel_id": None,
+            "punishment_mode": "ban",
             "ban_dm_message": DEFAULT_BAN_DM_MESSAGE,
             "info_button_message": DEFAULT_INFO_BUTTON_MESSAGE,
         }
@@ -184,6 +187,8 @@ async def ensure_honeypot_sections(client: discord.Client | None = None) -> int:
             await col.update_one({"_id": "config"}, {"$set": {"name_pool": list(DEFAULT_NAME_POOL)}})
 
     _log_channel_id = cfg.get("log_channel_id")
+    raw_mode = str(cfg.get("punishment_mode") or "ban").strip().lower()
+    _punishment_mode = "kick" if raw_mode == "kick" else "ban"
     _ban_dm_message = (cfg.get("ban_dm_message") or "").strip() or DEFAULT_BAN_DM_MESSAGE
     _info_button_message = (cfg.get("info_button_message") or "").strip() or DEFAULT_INFO_BUTTON_MESSAGE
 
@@ -230,6 +235,41 @@ async def ensure_honeypot_sections(client: discord.Client | None = None) -> int:
 
 def get_honeypot_count() -> int:
     return len(_honeypot_ids)
+
+
+async def get_honeypot_punishment_mode() -> str:
+    """Return active honeypot punishment mode ('ban' or 'kick')."""
+    global _punishment_mode
+    db = get_db()
+    if db is not None:
+        try:
+            cfg = await db[COLLECTION].find_one({"_id": "config"}, projection={"punishment_mode": 1}) or {}
+            raw = str(cfg.get("punishment_mode") or "").strip().lower()
+            if raw in ("ban", "kick"):
+                _punishment_mode = raw
+        except Exception:
+            pass
+    return _punishment_mode
+
+
+async def set_honeypot_punishment_mode(mode: str) -> tuple[bool, str]:
+    """Set honeypot punishment mode to 'ban' or 'kick' in MongoDB and memory."""
+    global _punishment_mode
+    clean = str(mode or "").strip().lower()
+    if clean not in ("ban", "kick"):
+        return False, "Invalid punishment mode. Choose **ban** or **kick**."
+    db = get_db()
+    if db is None:
+        return False, "MongoDB is not connected."
+    await db[COLLECTION].update_one(
+        {"_id": "config"},
+        {"$set": {"punishment_mode": clean}},
+        upsert=True,
+    )
+    _punishment_mode = clean
+    if clean == "kick":
+        return True, "Honeypot punishment mode set to **Kick** (offenders are kicked and their trigger message is deleted)."
+    return True, "Honeypot punishment mode set to **Ban** (1st offence = instant softban; repeat offences = escalating timed ban)."
 
 
 async def _get_name_pool() -> list[str]:
@@ -388,10 +428,13 @@ async def list_honeypot_channels(guild: discord.Guild) -> discord.ui.LayoutView:
         sections.append(f"**📁 {bucket['name']}**\n{ch_lines}")
 
     body = "\n\n".join(sections) if sections else "No honeypot categories or channels are currently assigned."
+    active_mode = await get_honeypot_punishment_mode()
+    mode_label = "Kick" if active_mode == "kick" else "Ban (Softban + Escalating Timed Ban)"
+    body += f"\n\n**Punishment Mode:** {mode_label}"
     if _log_channel_id:
         log_ch = guild.get_channel(_log_channel_id)
         log_label = log_ch.mention if log_ch else f"ID `{_log_channel_id}` (missing)"
-        body += f"\n\n**Admin Log Channel:** {log_label}"
+        body += f"\n**Admin Log Channel:** {log_label}"
 
     cat_count = len(grouped)
     cat_word = "category" if cat_count == 1 else "categories"
@@ -887,13 +930,21 @@ async def _send_honeypot_ban_dm(
     offence_count: int,
     ban_days: int,
     unban_at: float | None = None,
+    mode: str = "ban",
 ) -> bool:
-    """Send a pre-ban DM explaining the honeypot ban and unban status (instant or Unix countdown)."""
-    if ban_days <= 0:
+    """Send a pre-action DM explaining the honeypot kick or ban and unban status."""
+    if mode == "kick":
+        status_line = (
+            "**Action Taken:** Kicked from the server (no ban applied).\n"
+            "You can rejoin with an invite link — please do not post in honeypot channels."
+        )
+        notice_title = f"{EMOJI_HONEYPOT} Honeypot Kick Notice"
+    elif ban_days <= 0:
         status_line = (
             "**Unban Status:** Unbanned instantly (1st offence softban).\n"
             "Your recent messages were purged, and you can rejoin the server immediately with an invite link."
         )
+        notice_title = f"{EMOJI_HONEYPOT} Honeypot Ban Notice"
     else:
         unban_ts = int(unban_at if unban_at is not None else time.time() + (ban_days * 86400))
         day_label = "1 day" if ban_days == 1 else f"{ban_days} days"
@@ -901,6 +952,7 @@ async def _send_honeypot_ban_dm(
             f"**Unban Status:** Timed ban (**{day_label}**) — you will be automatically unbanned "
             f"**<t:{unban_ts}:R>** (<t:{unban_ts}:f>)."
         )
+        notice_title = f"{EMOJI_HONEYPOT} Honeypot Ban Notice"
 
     custom_intro = await _get_honeypot_message("ban_dm_message", _ban_dm_message or DEFAULT_BAN_DM_MESSAGE)
     rendered_intro = (
@@ -911,7 +963,7 @@ async def _send_honeypot_ban_dm(
     body = f"{rendered_intro}\n\n{status_line}"
     card = v2_card(
         body,
-        title=f"{EMOJI_HONEYPOT} Honeypot Ban Notice",
+        title=notice_title,
         footer=f"{guild.name} • Offence #{offence_count}",
         accent=ACCENT_DANGER,
     )
@@ -961,21 +1013,38 @@ async def handle_honeypot_message(message: discord.Message) -> bool:
     ch_label = f"`#{message.channel.name}` (`{message.channel.id}`)"
     trigger_msg = _summarize_trigger_message(message)
     pre_ban_roles = _snapshot_member_roles(member)
+    mode = await get_honeypot_punishment_mode()
+    action_word = "Kick" if mode == "kick" else "Softban"
     try:
         bot_member = guild.me
-        if bot_member is None or not bot_member.guild_permissions.ban_members:
-            await _log_honeypot_event(
-                guild,
-                str(member),
-                member.id,
-                ch_label,
-                "Softban",
-                succeeded=False,
-                detail="Bot lacks Ban Members permission",
-                avatar_url=avatar_url,
-                message_content=trigger_msg,
-            )
-            return True
+        if mode == "kick":
+            if bot_member is None or not bot_member.guild_permissions.kick_members:
+                await _log_honeypot_event(
+                    guild,
+                    str(member),
+                    member.id,
+                    ch_label,
+                    "Kick",
+                    succeeded=False,
+                    detail="Bot lacks Kick Members permission",
+                    avatar_url=avatar_url,
+                    message_content=trigger_msg,
+                )
+                return True
+        else:
+            if bot_member is None or not bot_member.guild_permissions.ban_members:
+                await _log_honeypot_event(
+                    guild,
+                    str(member),
+                    member.id,
+                    ch_label,
+                    "Softban",
+                    succeeded=False,
+                    detail="Bot lacks Ban Members permission",
+                    avatar_url=avatar_url,
+                    message_content=trigger_msg,
+                )
+                return True
 
         if member.top_role >= bot_member.top_role:
             await _log_honeypot_event(
@@ -983,7 +1052,7 @@ async def handle_honeypot_message(message: discord.Message) -> bool:
                 str(member),
                 member.id,
                 ch_label,
-                "Softban",
+                action_word,
                 succeeded=False,
                 detail="Member has an equal or higher role than the bot",
                 avatar_url=avatar_url,
@@ -992,6 +1061,39 @@ async def handle_honeypot_message(message: discord.Message) -> bool:
             return True
 
         offence_count = await _record_offence(guild.id, member, roles=pre_ban_roles)
+
+        if mode == "kick":
+            await _send_honeypot_ban_dm(
+                guild,
+                member,
+                message.channel.name,
+                offence_count,
+                ban_days=0,
+                mode="kick",
+            )
+            try:
+                await message.delete()
+            except Exception:
+                pass
+            await guild.kick(
+                member,
+                reason=f"{SOFTBAN_REASON} (Offence #{offence_count} — kick)",
+            )
+            await _log_honeypot_event(
+                guild,
+                str(member),
+                member.id,
+                ch_label,
+                "Kicked",
+                succeeded=True,
+                detail="Kicked from server and deleted trigger message",
+                avatar_url=avatar_url,
+                offence_num=offence_count,
+                message_content=trigger_msg,
+                roles=pre_ban_roles,
+            )
+            return True
+
         ban_days = max(0, offence_count - 1)
 
         if ban_days == 0:
@@ -1002,6 +1104,7 @@ async def handle_honeypot_message(message: discord.Message) -> bool:
                 message.channel.name,
                 offence_count,
                 ban_days=0,
+                mode="ban",
             )
             await guild.ban(
                 member,
@@ -1237,8 +1340,8 @@ async def create_honeypot_channel(
     if not bot_member.guild_permissions.manage_channels and not cat_perms.manage_channels:
         return False, "I need the **Manage Channels** permission to create a honeypot channel."
 
-    if not bot_member.guild_permissions.ban_members:
-        return False, "I need the **Ban Members** permission before creating a honeypot channel."
+    if not (bot_member.guild_permissions.ban_members or bot_member.guild_permissions.kick_members):
+        return False, "I need the **Ban Members** or **Kick Members** permission before creating a honeypot channel."
 
     live_category = guild.get_channel(category.id)
     if not isinstance(live_category, discord.CategoryChannel):
@@ -1438,11 +1541,14 @@ async def build_honeypot_config_view(guild: discord.Guild, admin_user_id: int) -
         ),
     )
 
+    active_mode = await get_honeypot_punishment_mode()
+    mode_label = "Kick" if active_mode == "kick" else "Ban (Softban + Escalating Timed Ban)"
     view = OwnedLayoutView(owner_id=admin_user_id, timeout=180)
     container = discord.ui.Container(accent_color=ACCENT_PRIMARY)
     container.add_item(
         discord.ui.TextDisplay(
             f"## {EMOJI_HONEYPOT} Honeypot Configuration\n"
+            f"**Current Punishment Mode:** {mode_label} *(change via `/honeypot action` or the button below)*\n\n"
             "Select the categories that should have an active honeypot channel. "
             "Categories with an existing honeypot are already ticked — **select** new categories to create honeypots, "
             "or **unselect** existing ones to delete their honeypot channel."
@@ -1461,6 +1567,11 @@ async def build_honeypot_config_view(guild: discord.Guild, admin_user_id: int) -
         min_values=0,
         max_values=max_selectable,
         default_values=default_vals,
+    )
+    next_mode = "ban" if active_mode == "kick" else "kick"
+    toggle_btn = discord.ui.Button(
+        label=f"Switch to {'Ban' if next_mode == 'ban' else 'Kick'}",
+        style=discord.ButtonStyle.primary,
     )
     exit_btn = discord.ui.Button(label="Exit", style=discord.ButtonStyle.danger)
 
@@ -1485,6 +1596,20 @@ async def build_honeypot_config_view(guild: discord.Guild, admin_user_id: int) -
         except discord.HTTPException:
             await interaction.followup.send(view=result_view, ephemeral=True)
 
+    async def on_toggle_mode(interaction: discord.Interaction):
+        if view._locked:
+            return
+        if not isinstance(interaction.user, discord.Member) or not interaction.user.guild_permissions.administrator:
+            return await interaction.response.send_message(
+                view=v2_error("You need the **Administrator** permission to configure honeypots."),
+                ephemeral=True,
+            )
+        ok, reply = await set_honeypot_punishment_mode(next_mode)
+        if not ok:
+            return await interaction.response.send_message(view=v2_error(reply), ephemeral=True)
+        refreshed = await build_honeypot_config_view(interaction.guild, admin_user_id)
+        await interaction.response.edit_message(view=refreshed)
+
     async def on_exit(interaction: discord.Interaction):
         view.disable_all()
         view.stop()
@@ -1493,9 +1618,10 @@ async def build_honeypot_config_view(guild: discord.Guild, admin_user_id: int) -
         )
 
     cat_select.callback = on_category_select
+    toggle_btn.callback = on_toggle_mode
     exit_btn.callback = on_exit
     container.add_item(discord.ui.ActionRow(cat_select))
-    container.add_item(discord.ui.ActionRow(exit_btn))
+    container.add_item(discord.ui.ActionRow(toggle_btn, exit_btn))
     view.add_item(container)
     return view
 
