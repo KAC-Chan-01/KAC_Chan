@@ -10,7 +10,7 @@ This document is the single source of truth for KAC Chan's Discord interface arc
 - **Unified rendering**: All migrated bot-generated messages, interactive menus, previews, confirmations, status dashboards, error cards, and automated notifications use Components V2 (`LayoutView`, `Container`, `TextDisplay`, `Section`, `Thumbnail`, `Separator`, `MediaGallery`, `ActionRow`).
 - **Payload rule**: Components V2 messages never mix `content=`, `embed=`, or `embeds=` with a `LayoutView`. All visible text lives inside `discord.ui.TextDisplay`.
 - **Component budget**: Stay well below Discord's 40-component-per-message limit (counting containers, text displays, separators, sections, action rows, and interactive items).
-- **Shared primitives**: Centralized in `functions/ui.py` (palette, standardized emojis, `OwnedLayoutView`, `v2_card`, `v2_notice`, `v2_confirm_view`, and recursive component disabling).
+- **Shared primitives**: Centralized in `bot_functions/ui.py` (palette, standardized emojis, `OwnedLayoutView`, `v2_card`, `v2_notice`, `v2_confirm_view`, and recursive component disabling).
 
 ---
 
@@ -18,7 +18,7 @@ This document is the single source of truth for KAC Chan's Discord interface arc
 
 Restrained semantic accent colors applied via `Container(accent_color=...)`:
 
-| Role | Constant (`functions/ui.py`) | Color | Usage |
+| Role | Constant (`bot_functions/ui.py`) | Color | Usage |
 | :--- | :--- | :--- | :--- |
 | **Primary / Brand** | `ACCENT_PRIMARY` | `discord.Color.blurple()` | Interactive setup/modify panels, `/help`, `/level`, general menus |
 | **Success** | `ACCENT_SUCCESS` | `discord.Color.green()` | Confirmed saves, completed actions, healthy status |
@@ -94,42 +94,43 @@ Feature-specific emojis (such as custom emojis on Anniversary Role buttons and `
 ## 6. Interaction Lifecycle, Ownership & Visibility
 
 - **Ownership**: Personal and admin interactive views subclass `OwnedLayoutView(owner_id=interaction.user.id)`. Unauthorized clicks receive an ephemeral V2 error without mutating state.
-- **Duplicate-click protection**: Consequential confirm actions guard against concurrent/double submissions (`self._locked`) and disable all interactive items immediately upon completion.
+- **Duplicate-click protection**: Consequential confirm actions guard against concurrent/double submissions (`self._locked` / revision guards in `RankCardSetView`) and disable all interactive items immediately upon completion.
+- **Dynamic persistent views (`discord.ui.DynamicItem`)**: Web-UI-managed **Self Roles** use `SelfRoleSelect`, `SelfRoleButton`, and `SelfRoleRemoveButton` registered once at startup so any number of posted panels survive restarts without per-menu view memory accumulation. Non-persistent menus (`persistence=False`) remain active only for the current bot session, and timed menus (`timer_hours > 0`) enforce `expires_at` cleanly on interaction.
+- **No-ping policy**: Self-role panels, auto-role panels, `/say` messages, and Server Watcher audit logs always pass `allowed_mentions=discord.AllowedMentions.none()` so role or user mentions never trigger push notifications.
 - **Timeouts**: Interactive panels default to `timeout=300` (5 min) or `timeout=180` (3 min) for confirmations. On timeout, `OwnedLayoutView.on_timeout` disables all controls cleanly.
-- **Response visibility**:
-  - **Ephemeral (`ephemeral=True`)**: Admin panels, config/modify/remove menus, personal `/birthday` checks, `/help`, `/status`, `/ping`, `/getuser`, permission errors, validation errors, and role-toggle feedback.
-  - **Public (`ephemeral=False`)**: Posted role menus, `/calendar`, `/level`, `/leaderboard`, `/toss`, `/hello`, `/getuserpic`, birthday announcements, and honeypot kick logs.
+- **Public Command Channels & Forced Ephemeral (`bot_functions/bot_config.py`)**:
+  - Normal users can invoke slash commands in any channel they have `view_channel` access to.
+  - Inside configured public command channels (or when none are configured, or for admins), commands use their normal visibility.
+  - Outside configured public command channels, `interaction.extras["force_ephemeral"]` forces responses to `ephemeral=True` via `send_command_response`, `defer_command_response`, and `send_command_followup`. Commands that cannot reply ephemerally automatically send an ephemeral redirect pointing to the configured public command channel(s).
 - **Error handling**: Return concise, actionable V2 error cards (`ACCENT_DANGER` / `ACCENT_WARNING`). Never expose raw Python tracebacks to users.
 
 ---
 
 ## 7. Documented Exceptions to Components V2
 
-1. **`/say`**: Intentionally sends raw plain text (`channel.send(message)`) so admins can speak naturally as KAC Chan without card chrome.
-2. **Discord Modals** (`discord.ui.Modal`): Native Discord popup form response required for free-text inputs (`/basic roles set`, `/anniversary roles set`, and the `Enter Description` modal inside `/basic roles modify` / `/anniversary roles modify`).
-3. **Rank Cards (`/rank`, `/rankcard set`, `/rankcard bg`, `/rankcard reset` in `functions/rank_card.py`)**: Intentionally left untouched per user instruction; may be migrated to Components V2 (`Container` + `MediaGallery`) in a future pass.
+1. **`/say`**: Intentionally sends raw plain text (`channel.send(message, allowed_mentions=AllowedMentions.none())`) so admins can speak naturally as KAC Chan without card chrome.
+2. **Discord Modals** (`discord.ui.Modal`): Native Discord popup form response required for free-text inputs (`/basic roles set`, `/anniversary roles set`, `/rankcard set` color pickers via `_CardColorModal`, and role description modals).
+3. **Server Watcher Event Logs (`bot_functions/server_watcher.py`)**: Uses standard `discord.Embed` with native Discord footer timestamps (`embed.timestamp` + IST footer) and attached 256×256 Before/After DP comparison PNGs (`attachment://dp_change.png`) for compact audit log scannability.
+
+> **Rank Cards (`bot_functions/rank_card.py`)**: Fully on Components V2 (`RankCardSetView`), including `rank_pill_color` (`#4+` pill override) and a **Preview in Kagura Studio** link button (`https://antyesti.github.io/Kagura.Studio/`) when `theme == "custom"`.
 
 ---
 
-## 8. Hosting Prerequisites (Proxmox Linux LXC)
+## 8. Runtime Architecture, Memory Hygiene & Hosting (Proxmox LXC)
 
-One-time setup checklist before hosting or moving KAC Chan onto a fresh Proxmox Linux LXC:
+### 3-Service Architecture
+- **`kac-chan-bot.service`** (`kac_chan_bot.py`): Discord bot + internal localhost `aiohttp` bridge (`127.0.0.1:8765`).
+- **`kac-chan-web.service`** (`kac_chan_web.py`): 18-page FastAPI + Uvicorn + HTMX + Alpine.js + Tailwind CSS + SSE admin dashboard (`127.0.0.1:8080`), exposed privately via `cloudflared` + Cloudflare Zero Trust.
+- **`kac-chan-updater.service`** (`run.py`): 60-second GitHub poller that selectively restarts only the service(s) affected by changed files.
+
+### Memory & Stability Conventions
+- **PyMongo `AsyncMongoClient`**: Always iterate cursors with `async for doc in cursor:` (never Motor-style `.to_list(...)`).
+- **Pillow & HTTP hygiene**: Reuse bounded `aiohttp.ClientSession` instances (closed in `_graceful_close()`), stream downloads with upfront size caps, close every `Image` and `BytesIO` in `finally:` blocks, and call `gc.collect()` + Linux `libc.malloc_trim(0)` after heavy card renders (paired with `MALLOC_ARENA_MAX=2` in systemd).
+- **Bounded storage**: Cap runtime dedup/metadata caches (16-byte `blake2b` hashes in `leveling.py`, 512-entry TTL cache in `leaderboard_card.py`), prune `watcher_logs` and `web_activity` at 500 docs, and prune `data/watcher_avatars/` to the newest 100 PNGs. Leave `watcher_saved_roles` unpruned (1 tiny doc per departed user) so role restoration works indefinitely.
 
 ### System Packages & Fonts
-- **Rank Card Unicode fallback fonts** (required by Pillow so non-Latin names like Bengali, Hindi/Devanagari, Japanese, Chinese, Korean, Arabic, and symbols don't render as `□` boxes):
+- **Unicode fallback fonts** (required by Pillow for Bengali, Hindi/Devanagari, Japanese, Chinese, Korean, Arabic, and symbols):
   ```bash
-  sudo apt update && sudo apt install -y fonts-noto-core fonts-noto-cjk
+  apt update && apt install -y python3 python3-pip python3-venv git curl ca-certificates fonts-dejavu-core fonts-noto-core fonts-noto-cjk
   ```
-- **Recommended baseline packages**: `python3`, `python3-venv`, `python3-pip`, `git`.
-
-### Python Environment
-- Create/activate a virtual environment and install dependencies from `requirements.txt`:
-  ```bash
-  pip install -r requirements.txt
-  ```
-- Key baseline: `discord.py >= 2.7.1` (for Components V2 `LayoutView`), `pymongo[srv]` (`AsyncMongoClient`), `Pillow` (for `/rank` PNG rendering).
-
-### Configuration & Database
-- **Environment variables (`.env`)**: Bot token, `MONGO_URI`, `MONGO_DB`, and `GUILD_ID` (required for instant guild slash-command sync and dynamic `/level`, `/leaderboard`, `/rank` mode switching).
-- **MongoDB Atlas**: Ensure the Proxmox LXC's outbound IP is allowlisted in Network Access.
-- **Startup**: Run via `run.py` (handles GitHub auto-pull and bot lifecycle). After pulling changes that alter slash command parameters, restart the bot once so Discord syncs the updated command tree.
+- **Python baseline**: `discord.py >= 2.7.1`, `pymongo[srv]` (`AsyncMongoClient`), `Pillow`, `fastapi`, `uvicorn[standard]`, `aiohttp`, `httpx`.

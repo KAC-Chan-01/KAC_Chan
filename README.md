@@ -6,15 +6,17 @@ A modular, MongoDB-backed Discord bot and dark glassmorphic admin web dashboard 
 
 ## Highlights
 
-- **Admin Web Dashboard (17 Pages)** — Dark glassmorphic control panel served on `127.0.0.1:8080` with HTMX partial navigation, Alpine.js reactivity, real-time SSE bot telemetry (uptime, latency, active voice sessions), live PNG Rank & Birthday card previews, and MongoDB-only fallback when the bot service is offline.
-- **Localhost Bot↔Web Bridge (`127.0.0.1:8765`)** — Lightweight internal `aiohttp` bridge inside `kac_chan_bot.py` that lets the Web UI trigger immediate cache reloads, re-sync slash commands on display-mode changes, publish role menus, rotate bot presence, adjust XP, and render live PNG card previews.
-- **Leveling, XP & Leaderboards** — Separate Chat & Voice XP tracking (or combined Overall mode), custom mathematical XP curves, role & scheduled event multipliers (`highest`, `additive`, or `multiplicative` stacking) with per-event role multiplier overrides, automated level role rewards, and supersampled dark PNG leaderboards with metallic top-three gradients.
-- **Custom Rank Cards** — Per-user customizable transparent PNG Rank Cards with independent Chat & Voice leaderboard Rank pills (`#1`–`#3` Champagne Gold / Platinum Silver / Copper Bronze, accent-tinted `#4+`, and `Unranked`), custom `#RRGGBBAA` color controls (accent, icons, text, `@handle`, numbers, XP bar, XP track, panel fill, and panel border), `Overlay` and `Fade` background blend modes, custom backgrounds, Discord profile banner fallback, and Avatar Decoration support.
+- **Admin Web Dashboard (18 Pages)** — Dark glassmorphic control panel served on `127.0.0.1:8080` with HTMX partial navigation, Alpine.js reactivity, real-time SSE bot telemetry (uptime, latency, active voice sessions), live PNG Rank & Birthday card previews, and MongoDB-only fallback when the bot service is offline.
+- **Localhost Bot↔Web Bridge (`127.0.0.1:8765`)** — Lightweight internal `aiohttp` bridge inside `kac_chan_bot.py` that lets the Web UI trigger immediate cache reloads, re-sync slash commands on display-mode changes, live-sync Self Role panels, rotate bot presence, adjust XP, and render live PNG card previews.
+- **Leveling, XP & Leaderboards** — Separate Chat & Voice XP tracking (or combined Overall mode), custom mathematical XP curves, role & scheduled event multipliers (`highest`, `additive`, or `multiplicative` stacking) with per-event role multiplier overrides, automated level role rewards, and supersampled dark PNG leaderboards with metallic top-three gradients (automatically excluding members who have left the server on both Discord and the Web UI).
+- **Custom Rank Cards** — Per-user customizable transparent PNG Rank Cards with independent Chat & Voice leaderboard Rank pills (`#1`–`#3` Champagne Gold / Platinum Silver / Copper Bronze, customizable `#4+` `rank_pill_color` falling back to XP bar color, and `Unranked`), custom `#RRGGBBAA` color controls (accent, icons, text, `@handle`, numbers, XP bar, XP track, panel fill, panel border, and `#4+` rank pill), `Overlay` and `Fade` background blend modes, custom backgrounds, Discord profile banner fallback, Avatar Decoration support, and an interactive [Kagura Studio](https://antyesti.github.io/Kagura.Studio/) live preview link inside `/rankcard set`.
+- **Self Roles & Auto Roles** — Dynamic Web UI **Self Roles** builder supporting unlimited custom panels with channel picker, embed content & accent color, **Dropdown** (description + emoji) or **Button** (symmetric grid + optional Remove Role button) mode, **Single** or **Multiple** selection, **Persistence ON/OFF** + integer-hour auto-expiry timer (`0` = always active), real-time in-place Discord message editing (with automatic delete-and-repost fallback), and suppressed role pings (`AllowedMentions.none()`), alongside legacy `/basic roles` and `/anniversary roles` slash commands.
+- **Server Watcher** — Configurable Discord + Web UI audit logging (VC join/leave, message delete/edit, 256×256 Before & After DP change snapshots, and Audit-Log-backed Role Modification logs with timestamps in embed footers) plus permanent leave/kick/ban role snapshots with a toggleable **Restore roles on rejoin** feature (default ON).
 - **Birthday Wish Cards** — Automated IST-timed birthday announcements with custom transparent PNG Wish Cards that inherit each member's Rank Card styling, plus per-server wish pools and calendar views.
 - **Honeypot Anti-Spam System** — Multi-category inconspicuous trap channels with an embedded custom PNG Warning Card + persistent info button (ephemeral explainer & live server ban stats), pre-ban DMs with instant-unban status or live Unix countdown (`<t:UNIX:R>`), daily channel name rotation, escalating softban / timed-ban enforcement (1st offence = instant softban with 7-day purge; Nth offence = `N - 1` day timed ban with auto-unban), and synced Discord + Web UI ban/unban logs capturing trigger messages and pre-ban roles.
-- **Auto Roles** — Persistent self-assignable role menus for Basic Roles and Anniversary Roles using Components V2 dropdowns and buttons.
-- **Bot-Wide Channel Restrictions** — Restrict normal users to designated bot-command channels via `/bot config` (or the Web UI) while letting administrators run commands anywhere.
-- **3-Service Process Isolation & Selective Auto-Deploy** — Runs the Discord bot (`kac-chan-bot`), web dashboard (`kac-chan-web`), and 60-second GitHub updater (`kac-chan-updater`) as separate `systemd` services so a crash or update in one never takes down the other.
+- **Public Command Channels & Ephemeral Fallback** — Normal users can run slash commands in any channel they can view; outside configured public command channels (`/bot config` or Web UI `/commands`), replies are forced private (`ephemeral=True`), with an ephemeral redirect to the public command channel when an ephemeral reply isn't possible (admins always bypass).
+- **Rotating Bot Presence** — Cycles `online`, `idle`, `dnd`, and `streaming` (with configurable Twitch/YouTube URL) statuses on a live-reloadable interval.
+- **3-Service Process Isolation & Selective Auto-Deploy** — Runs the Discord bot (`kac-chan-bot`), web dashboard (`kac-chan-web`), and 60-second GitHub updater (`kac-chan-updater`) as separate `systemd` services with bounded caches, explicit Pillow/BytesIO cleanup, and `malloc_trim(0)` memory hygiene.
 - **Private Web Access** — Exposed exclusively through `cloudflared` (`127.0.0.1:8080`, zero open inbound ports on Proxmox) and locked behind Cloudflare Zero Trust (Email OTP + 6-hour session, with in-app TOTP 2FA planned as Layer 2).
 
 ---
@@ -67,8 +69,9 @@ apt install -y python3 python3-pip python3-venv git curl ca-certificates fonts-d
      - `Embed Links`
      - `Attach Files`
      - `Read Message History`
+     - `View Audit Log` *(required for Server Watcher role modification logs to identify who added or removed a role)*
      - `Manage Channels` *(required for Honeypot creation, removal, and daily name rotation)*
-     - `Manage Roles` *(required for Auto Roles and XP Role Rewards)*
+     - `Manage Roles` *(required for Self Roles, Auto Roles, Server Watcher role restore, and XP Role Rewards)*
      - `Ban Members` *(required for Honeypot softbans and timed bans)*
 4. Open the generated URL and invite the bot to your server.
 5. In Discord (**Server Settings → Roles**), drag the bot's role **above** any member or reward roles it needs to assign or moderate.
@@ -92,7 +95,7 @@ Clone your repo on the LXC:
 
 ```bash
 cd /root
-git clone <your-github-repo-url> KAC_Chan
+git clone https://github.com/KAC-Chan-01/KAC_Chan.git KAC_Chan
 cd /root/KAC_Chan
 ```
 
@@ -258,11 +261,11 @@ This exposes the web client privately on a subdomain of your Hostinger domain wi
 
 Once `kac-chan-bot` is online and slash commands are synced, run these admin commands in Discord:
 
-1. `/bot config` — *(Optional)* Select text channel(s) where normal users are allowed to run slash commands (admins always bypass).
+1. `/bot config` — *(Optional)* Select public command channel(s); normal users can still run commands anywhere they can view, receiving private (ephemeral) replies outside these channels (admins always bypass).
 2. `/xp config` — Configure Chat/Voice XP rates, display mode, cooldowns, excluded channels/roles, and retention window.
 3. `/bday config` — Set the birthday announcement channel, birthday role, and daily ping time (IST). Add wishes with `/bday message add`.
 4. `/honeypot config` — Select one or more categories to deploy inconspicuous honeypot channels with the Warning Card PNG.
-5. `/basic roles set` → `/basic roles post` and `/anniversary roles set` → `/anniversary roles post` — Configure and publish your auto-role menus.
+5. Open the Web UI → **Self roles** (`/roles`) to build and publish custom dropdown/button self-role panels (or use `/basic roles` & `/anniversary roles`), and **Server watcher** (`/watcher`) to configure event logging and leave/rejoin role restoration.
 
 ---
 
@@ -274,17 +277,17 @@ Served by `kac-chan-web.service` (`kac_chan_web.py`) on `127.0.0.1:8080` using *
 
 | Section | Pages | What You Can Manage |
 | --- | --- | --- |
-| **Overview** | Dashboard (`/`), Changelog (`/changelog`) | Live bot status, uptime & latency via SSE, quick Chat/Voice XP toggles, server stats (members, messages, voice time, total XP, role rewards), dynamic top-5 leaderboard (Overall or side-by-side Chat & Voice based on `display_mode`), upcoming birthdays, upcoming XP events, subsystem health, and recent dashboard activity. |
-| **Leveling** | Leveling (`/levels`), Curves (`/curves`), Multipliers (`/boosts`), Role Rewards (`/rewards`), Leaderboard (`/leaderboard`) | Chat/Voice XP rates, cooldowns, excluded channels/roles, display mode (`chat_voice` / `overall`) with dynamic track ordering across tabs & dropdowns, polynomial/linear/exponential/custom curves with instant recalculation, role & in-place editable scheduled event multipliers (including per-event role multiplier overrides and `highest` / `additive` / `multiplicative` stacking), in-place editable level reward milestones + bulk sync, and paginated leaderboards. |
-| **Community** | Members (`/members`), Auto Roles (`/roles`), Birthdays (`/birthdays`), Rank Cards (`/cards`), Honeypot (`/honey`) | Searchable member picker, add/remove/reset member XP, edit/remove birthdays, configure & publish Basic/Anniversary role menus, manage birthday channels/role/timer & wish pool, edit Rank Card themes/colors/backgrounds with live PNG rank & birthday previews, and manage honeypot channels, name pool, editable pre-ban DM & info button messages, and ban/unban moderation logs (with trigger text & pre-ban roles). |
-| **System** | Bot Presence (`/persona`), Slash Commands (`/commands`), Send Message (`/say`), System Status (`/status`), Activity Log (`/history`) | Edit rotating `online`/`idle`/`dnd`/`streaming` status pools & rotation interval (with instant rotate button), configure `/bot config` allowed command channels, send messages as the bot, inspect live subsystem states, and review the last 40 dashboard audit actions. |
+| **Overview** | Dashboard (`/`), Changelog (`/changelog`) | Live bot status, uptime & latency via SSE, quick Chat/Voice XP toggles, server stats (members, messages, voice time, total XP, role rewards), dynamic top-5 active-member leaderboard (Overall or side-by-side Chat & Voice based on `display_mode`), upcoming birthdays, upcoming XP events, subsystem health, and recent dashboard activity. |
+| **Leveling** | Leveling (`/levels`), Curves (`/curves`), Multipliers (`/boosts`), Role Rewards (`/rewards`), Leaderboard (`/leaderboard`) | Chat/Voice XP rates, cooldowns, excluded channels/roles, display mode (`chat_voice` / `overall`) with dynamic track ordering across tabs & dropdowns, polynomial/linear/exponential/custom curves with instant recalculation, role & in-place editable scheduled event multipliers (including per-event role multiplier overrides and `highest` / `additive` / `multiplicative` stacking), in-place editable level reward milestones + bulk sync, and paginated active-member leaderboards. |
+| **Community** | Members (`/members`), Self Roles (`/roles`), Birthdays (`/birthdays`), Rank Cards (`/cards`), Honeypot (`/honey`) | Searchable member picker, add/remove/reset member XP, edit/remove birthdays, dynamic **Self Roles** builder (multiple custom dropdown/button panels, single/multi select, persistence + hour timer, live in-place edit / delete-repost sync, no-ping mentions), birthday channels/role/timer & wish pool, Rank Card themes/colors (including `#4+` `rank_pill_color`) & backgrounds with live PNG rank & birthday previews, and honeypot channels, name pool, editable pre-ban DM & info button messages, and ban/unban logs. |
+| **System** | Server Watcher (`/watcher`), Bot Presence (`/persona`), Slash Commands (`/commands`), Send Message (`/say`), System Status (`/status`), Activity Log (`/history`) | Configure Server Watcher log channel, tracked events (VC join/leave, message delete/edit, 256×256 DP changes, role modifications), and leave/rejoin role restoration toggle with live filterable logs; edit rotating `online`/`idle`/`dnd`/`streaming` status pools, Streaming URL, & interval (with instant rotate); configure public command channels (ephemeral outside); send messages as the bot; inspect live subsystem states; and review dashboard audit actions. |
 
 ### Bot↔Web Bridge (`shared_functions/bridge.py`)
 
 `kac_chan_bot.py` runs an internal `aiohttp` server bound strictly to `127.0.0.1:8765` (never exposed publicly):
-- **Live Reads:** Fetches guild channels, roles, members, latency, uptime, voice tracking counts, and subsystem states.
-- **Instant Sync:** After saving changes to MongoDB, the Web UI notifies the bridge to reload in-memory caches (`leveling`, `bot_config`, `honeypot`, `persona` interval, and per-user `rank_card` background cache) and re-sync slash commands when `display_mode` changes.
-- **Live Actions & Previews:** Executes Discord actions (`say`, presence rotation, role menu publish, reward sync, XP adjustment, honeypot creation) and streams rendered PNG Rank & Birthday cards directly to the browser.
+- **Live Reads:** Fetches guild channels, roles, live members, latency, uptime, voice tracking counts, and subsystem states.
+- **Instant Sync:** After saving changes to MongoDB, the Web UI notifies the bridge to reload in-memory caches (`leveling`, `bot_config`, `honeypot`, `persona` interval, `watcher` config, and per-user `rank_card` background cache) and re-sync slash commands when `display_mode` changes.
+- **Live Actions & Previews:** Executes Discord actions (`say`, presence rotation, `sync_self_role` live edit / repost, `delete_self_role_msg`, legacy role menu publish, reward sync, XP adjustment, honeypot creation) and streams rendered PNG Rank & Birthday cards directly to the browser.
 - **Graceful Offline Fallback:** If `kac-chan-bot.service` is stopped, the dashboard stays online in MongoDB-direct mode so settings can still be inspected and saved.
 
 ---
@@ -333,7 +336,7 @@ Served by `kac-chan-web.service` (`kac_chan_web.py`) on `127.0.0.1:8080` using *
 | Command | Description |
 | --- | --- |
 | `/rank` | Render and display your (or another member's) transparent PNG Rank Card. |
-| `/rankcard set` | Customize theme, custom `#RRGGBB` / `#RRGGBBAA` colors (accent, icons, text, numbers, XP bar, XP track, panel fill, panel border), Background Blend Mode (`Overlay` / `Fade`), Birthday visibility, and Avatar Decoration toggle. |
+| `/rankcard set` | Customize theme, custom `#RRGGBB` / `#RRGGBBAA` colors (accent, icons, text, numbers, XP bar, XP track, panel fill, panel border, and `#4+` rank pill color), Background Blend Mode (`Overlay` / `Fade`), Birthday visibility, Avatar Decoration toggle, and a direct Kagura Studio preview link when Custom theme is active. |
 | `/rankcard bg` | Upload or set a custom Rank Card background image. |
 | `/rankcard reset` | Reset your Rank Card customizations back to defaults. |
 
@@ -352,7 +355,7 @@ Served by `kac-chan-web.service` (`kac_chan_web.py`) on `127.0.0.1:8080` using *
 | `/ping` | User | Check bot WebSocket latency. |
 | `/toss` | User | Flip a coin (Heads / Tails). |
 | `/help` | User | View available commands grouped by feature (shows admin commands only to administrators). |
-| `/bot config` | Admin | Select text channel(s) where normal users may run slash commands (clear all to allow everywhere; admins always bypass). |
+| `/bot config` | Admin | Select public command channel(s); normal users get ephemeral replies outside these channels (clear all to allow public replies everywhere; admins always bypass). |
 | `/status` | Admin | View live bot health, DB status, active voice sessions, and honeypot counts. |
 | `/hello` | Admin | Send a quick greeting test response. |
 | `/getuser` | Admin | Inspect a user's Discord account details and server info. |
@@ -377,23 +380,24 @@ KAC_Chan_v2/
 │   └── state.py            # Runtime state tracking for /status & Web UI
 ├── bot_functions/          # Bot-only modules
 │   ├── __init__.py
-│   ├── auto_roles.py       # Basic & Anniversary role menus
+│   ├── auto_roles.py       # Dynamic Self Roles (DynamicItem + live sync) & Basic/Anniversary menus
 │   ├── birthday_card.py    # 1400x1120 PNG Birthday Wish Card renderer
 │   ├── birthdays.py        # Birthday storage, scheduler, wishes CRUD, calendar
-│   ├── bot_config.py       # /bot config & global command-channel enforcement
+│   ├── bot_config.py       # /bot config & public-channel / forced-ephemeral enforcement
 │   ├── honeypot.py         # Honeypot channels, softban/timed-ban escalation, rotation, logs
 │   ├── honeypot_card.py    # 1800x900 PNG Honeypot Warning Card renderer (embedded WebP icon)
 │   ├── leaderboard_card.py # Supersampled PNG Leaderboard renderer
 │   ├── leveling.py         # Chat/Voice XP engine, curves, multipliers, rewards, /xp config
-│   ├── persona.py          # Rotating bot presence/status & live interval reload from MongoDB
-│   ├── rank_card.py        # Transparent PNG Rank Card renderer & user prefs
+│   ├── persona.py          # Rotating bot presence/status (incl. streaming) & live interval reload
+│   ├── rank_card.py        # Transparent PNG Rank Card renderer, user prefs & rank_pill_color
+│   ├── server_watcher.py   # Event logging (VC/msg/DP/roles) & leave/rejoin role restoration
 │   └── ui.py               # Shared Discord Components V2 helpers & palette
 └── web_client/             # FastAPI + HTMX + Alpine.js + Tailwind + SSE web dashboard
     ├── __init__.py
-    ├── app.py              # FastAPI routes, HTMX actions, SSE /events, PNG preview proxy
-    ├── data.py             # MongoDB + bridge data layer for all 17 dashboard pages
+    ├── app.py              # FastAPI routes, HTMX actions, SSE /events, PNG/avatar proxies
+    ├── data.py             # MongoDB + bridge data layer for all 18 dashboard pages
     ├── static/             # Dark glassmorphic CSS, Outfit font, Lucide SVG sprite, WebP art
-    └── templates/          # Jinja2 base shell & 21 HTMX partials
+    └── templates/          # Jinja2 base shell & 22 HTMX partials
 ```
 
 ### Selective Auto-Restart Rules (`run.py`)
@@ -410,14 +414,18 @@ When `run.py` pulls a new commit from GitHub, it checks `git diff --name-only` a
 
 | Collection | Purpose |
 | --- | --- |
-| `bot_config` | Bot-wide settings (per-guild allowed command channels). |
+| `bot_config` | Bot-wide settings (per-guild public command channels). |
 | `birthday` | Birthday config, user birthdays, per-guild wish pools, and sent logs. |
-| `persona` | Rotation interval (`config`) and rotating `online`, `idle`, `dnd`, and `streaming` status lists. |
-| `basic_roles` / `anniv_roles` | Auto-role menu configs and role definitions. |
+| `persona` | Rotation interval + `streaming_url` (`config`) and rotating `online`, `idle`, `dnd`, and `streaming` status lists. |
+| `self_roles` | Dynamic Web UI self-role menus (channel, content, color, dropdown/button mode, single/multi, persistence, expiry timer, posted message IDs, roles). |
+| `basic_roles` / `anniv_roles` | Legacy slash-command auto-role menu configs and role definitions. |
 | `leveling` | XP config, curves, multipliers, role rewards, user XP (`user:<id>`), and Rank Card prefs (`card:<id>`). |
 | `honeypot` | Honeypot log channel, name pool, editable pre-ban DM & info button messages, active channel registry, user offence counters, and scheduled timed unbans. |
 | `honeypot_logs` | Indexed per-event log entries for `/honeypot logs` and the Web UI. |
-| `web_activity` | Dashboard admin audit log (last 40 actions shown on Dashboard & Activity Log). |
+| `watcher_config` | Server Watcher Discord log channel, enabled event list, and `restore_roles_on_rejoin` toggle. |
+| `watcher_logs` | Server Watcher audit feed (capped at the newest 500 entries for the Web UI; Discord channel logs are unlimited). |
+| `watcher_saved_roles` | Permanent per-user role snapshots captured on leave/kick/ban for automatic restoration on rejoin. |
+| `web_activity` | Dashboard admin audit log (capped at 500 entries; latest 40 shown on Dashboard & Activity Log). |
 
 ---
 
