@@ -1466,6 +1466,15 @@ async def birthday_check_loop(client: discord.Client):
         if data.get("last_celebrated_year") == user_now.year:
             continue
 
+        member = None
+        if guild is not None:
+            try:
+                member = guild.get_member(int(uid_str)) or await guild.fetch_member(int(uid_str))
+            except Exception:
+                member = None
+            if member is None or member.bot:
+                continue
+
         claim_res = await col.update_one(
             {"_id": "users", f"entries.{uid_str}.last_celebrated_year": {"$ne": user_now.year}},
             {"$set": {f"entries.{uid_str}.last_celebrated_year": user_now.year}},
@@ -1483,12 +1492,6 @@ async def birthday_check_loop(client: discord.Client):
             has_year=birth_year is not None,
         )
         mention = f"<@{uid_str}>"
-        member = None
-        if guild:
-            try:
-                member = guild.get_member(int(uid_str)) or await guild.fetch_member(int(uid_str))
-            except Exception:
-                member = None
 
         nickname = (getattr(member, "nick", None) or member.display_name or member.name) if member else mention
         username = member.name if member else mention

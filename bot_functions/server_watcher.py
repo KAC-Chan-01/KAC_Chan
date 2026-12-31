@@ -80,8 +80,16 @@ async def ensure_watcher_sections() -> bool:
     col = db[WATCHER_CONFIG_COL]
     doc = await col.find_one({"_id": "config"})
     if doc is None:
-        await col.insert_one({"_id": "config", **DEFAULT_WATCHER_CONFIG})
+        await col.insert_one({"_id": "config", **DEFAULT_WATCHER_CONFIG, "vc_move_migrated": True})
         print("[WATCHER] Created default server watcher config.")
+    elif not doc.get("vc_move_migrated"):
+        existing_events = list(doc.get("events") or []) if isinstance(doc.get("events"), list) else list(ALL_WATCHER_EVENTS)
+        if "vc_move" not in existing_events and ("vc_join" in existing_events or "vc_left" in existing_events):
+            existing_events.append("vc_move")
+        await col.update_one(
+            {"_id": "config"},
+            {"$set": {"events": existing_events, "vc_move_migrated": True}},
+        )
     await reload_watcher_config()
     return True
 

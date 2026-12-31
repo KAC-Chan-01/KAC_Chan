@@ -149,6 +149,7 @@ DEFAULT_COMMANDS_CATALOG = {
     "anniversary roles modify": "Add, update, or remove roles in the Anniversary Roles menu",
     "anniversary roles post": "Preview and post Anniversary Roles panel",
     "honeypot config": "Configure honeypot channels across categories",
+    "honeypot action": "Choose whether honeypot offenders are kicked or banned",
     "honeypot list": "List all active registered honeypot channels",
     "honeypot logs": "View paginated honeypot moderation logs",
     "bot config": "Configure public command channels (private ephemeral replies elsewhere)",
@@ -635,14 +636,18 @@ async def get_leaderboard_stats(
     track: str = "total",
     *,
     member_ids: set[str] | None = None,
+    min_xp: int = 0,
 ) -> list[dict[str, Any]]:
     db = get_db()
     if db is None:
         return []
     sort_field = {"total": "total_xp", "chat": "chat_xp", "voice": "voice_xp"}.get(track, "total_xp")
     lvl_field = {"total": "total_level", "chat": "chat_level", "voice": "voice_level"}.get(track, "total_level")
+    query: dict[str, Any] = {"type": "member", "left_at": None}
+    if min_xp > 0:
+        query[sort_field] = {"$gte": min_xp}
     rows = []
-    async for doc in db["leveling"].find({"type": "member", "left_at": None}).sort(sort_field, -1):
+    async for doc in db["leveling"].find(query).sort(sort_field, -1):
         uid = str(doc.get("user_id") or "")
         if not uid:
             continue

@@ -407,7 +407,12 @@ async def _leaderboard_context(track: str = "", p: int = 1) -> dict[str, Any]:
     if track not in ("total", "chat", "voice"):
         track = track_options[0][0]
     directory = await data.get_guild_directory()
-    rows = await data.get_leaderboard_stats(directory["people"], track, member_ids=directory["member_ids"])
+    rows = await data.get_leaderboard_stats(
+        directory["people"],
+        track,
+        member_ids=directory["member_ids"],
+        min_xp=1,
+    )
     per_page = 15
     total_pages = max(1, math.ceil(len(rows) / per_page))
     page_num = max(1, min(total_pages, p))
@@ -645,7 +650,7 @@ async def action_adjust_member_xp(
 ):
     ok, msg = await call_bot_action("adjust_xp", {"user_id": member, "mode": mode, "track": track, "amount": amount})
     if ok:
-        await data.record_activity("adjust", f"{mode} {amount} XP ({track}) for {member}")
+        await data.record_activity("adjust", msg)
     return await _render_page(request, "members", "partials/members.html", await _member_page_context(member, q), toast=(msg, not ok))
 
 
