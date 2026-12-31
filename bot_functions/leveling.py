@@ -11,6 +11,7 @@ from datetime import datetime, timedelta
 
 import discord
 from discord.ext import tasks
+from pymongo import UpdateOne
 
 from bot_functions.birthdays import IST, get_ist_now
 from shared_functions.database import get_db
@@ -944,22 +945,30 @@ async def recalculate_all_levels() -> int:
         return 0
 
     count = 0
-    async for doc in col.find({"type": "member"}):
+    batch: list[UpdateOne] = []
+    async for doc in col.find({"type": "member"}, {"_id": 1, "chat_xp": 1, "voice_xp": 1}):
         c_xp = int(doc.get("chat_xp", 0))
         v_xp = int(doc.get("voice_xp", 0))
         t_xp = c_xp + v_xp
-        await col.update_one(
-            {"_id": doc["_id"]},
-            {
-                "$set": {
-                    "total_xp": t_xp,
-                    "chat_level": level_for_xp("chat", c_xp),
-                    "voice_level": level_for_xp("voice", v_xp),
-                    "total_level": level_for_xp("total", t_xp),
-                }
-            },
+        batch.append(
+            UpdateOne(
+                {"_id": doc["_id"]},
+                {
+                    "$set": {
+                        "total_xp": t_xp,
+                        "chat_level": level_for_xp("chat", c_xp),
+                        "voice_level": level_for_xp("voice", v_xp),
+                        "total_level": level_for_xp("total", t_xp),
+                    }
+                },
+            )
         )
         count += 1
+        if len(batch) >= 500:
+            await col.bulk_write(batch, ordered=False)
+            batch.clear()
+    if batch:
+        await col.bulk_write(batch, ordered=False)
     return count
 
 
