@@ -1022,7 +1022,13 @@ def is_active_human_member(member: discord.Member) -> bool:
         return False
     uname = (member.name or "").strip().lower()
     dname = (member.display_name or "").strip().lower()
-    if uname.startswith("deleted_user_") or uname == "deleted user" or dname.startswith("deleted user"):
+    gname = (getattr(member, "global_name", None) or "").strip().lower()
+    if (
+        uname.startswith("deleted_user_")
+        or uname.startswith("deleted user")
+        or dname.startswith("deleted user")
+        or gname.startswith("deleted user")
+    ):
         return False
     return True
 
@@ -1092,20 +1098,38 @@ async def sync_member_presence(guild: discord.Guild) -> tuple[bool, str, dict]:
         total_records += 1
         uid_raw = doc.get("user_id")
         if uid_raw is None:
+            doc_id_str = str(doc.get("_id") or "")
+            if doc_id_str.startswith("user:") and doc_id_str[5:].isdigit():
+                uid_raw = doc_id_str[5:]
+            else:
+                continue
+        try:
+            uid = int(uid_raw)
+        except (TypeError, ValueError):
             continue
-        uid = int(uid_raw)
+        needs_uid_fix = not isinstance(doc.get("user_id"), int) or doc.get("user_id") != uid
         has_left = doc.get("left_at") is not None
         if uid in present_ids:
             in_server += 1
+            update: dict = {}
             if has_left:
                 restored += 1
-                ops.append(UpdateOne({"_id": doc["_id"]}, {"$unset": {"left_at": ""}}))
+                update["$unset"] = {"left_at": ""}
+            if needs_uid_fix:
+                update["$set"] = {"user_id": uid}
+            if update:
+                ops.append(UpdateOne({"_id": doc["_id"]}, update))
         else:
             if not has_left:
                 marked_left += 1
-                ops.append(UpdateOne({"_id": doc["_id"]}, {"$set": {"left_at": now_ts}}))
+                set_fields: dict = {"left_at": now_ts}
+                if needs_uid_fix:
+                    set_fields["user_id"] = uid
+                ops.append(UpdateOne({"_id": doc["_id"]}, {"$set": set_fields}))
             else:
                 already_left += 1
+                if needs_uid_fix:
+                    ops.append(UpdateOne({"_id": doc["_id"]}, {"$set": {"user_id": uid}}))
 
         if len(ops) >= 500:
             await col.bulk_write(ops, ordered=False)
