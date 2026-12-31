@@ -1,0 +1,149 @@
+<div class="two">
+  <section class="panel">
+    <div class="heading">
+      <h2>
+        <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#sliders-horizontal"/></svg>
+        Watcher settings
+      </h2>
+      <span class="badge {{ 'mint' if watcher.config.events else 'muted' }}">
+        {{ watcher.config.events|length }} / {{ watcher.event_options|length }} active
+      </span>
+    </div>
+
+    <form hx-post="/actions/watcher/save" hx-target="#page-content">
+      <label class="field">Discord log channel
+        <select name="log_channel">
+          <option value="">Web UI only (don't post to Discord)</option>
+          {% for ch in dir.text_channels %}
+          <option value="{{ ch.id }}" {{ 'selected' if ch.id == watcher.config.log_channel_id else '' }}># {{ ch.name }}</option>
+          {% endfor %}
+        </select>
+      </label>
+      <p class="hint">Selected events are always saved here in the Web UI and also sent as embeds to this Discord channel.</p>
+
+      <details class="multi" open>
+        <summary>
+          Events to log <b>{{ watcher.config.events|length }}</b>
+          <svg class="icon" width="15" height="15"><use href="/static/img/icons.svg#chevron-down"/></svg>
+        </summary>
+        <div>
+          {% for ev_key, ev_label in watcher.event_options %}
+          <label>
+            <input type="checkbox" name="events" value="{{ ev_key }}"
+                   {{ 'checked' if ev_key in watcher.config.events else '' }}>
+            {{ ev_label }}
+          </label>
+          {% endfor %}
+        </div>
+      </details>
+      <p class="hint">Role modification logs require the bot to have <strong>View Audit Log</strong> permission to identify who added or removed the role.</p>
+
+      <div class="row" style="margin-top:14px;">
+        <div class="grow">
+          <strong>Restore roles on rejoin</strong>
+          <small>
+            Always saves a member’s roles when they leave, get kicked, or get banned
+            ({{ watcher.saved_roles_count }} snapshot{{ '' if watcher.saved_roles_count == 1 else 's' }} stored).
+            When ON, their roles are restored automatically if they rejoin.
+          </small>
+        </div>
+        <label class="switch">
+          <input type="checkbox" name="restore_roles_on_rejoin" value="1" role="switch"
+                 {{ 'checked' if watcher.config.restore_roles_on_rejoin else '' }}>
+          <span></span>
+        </label>
+      </div>
+
+      <div class="actions">
+        <button type="submit" class="primary">
+          <svg class="icon" width="16" height="16"><use href="/static/img/icons.svg#check"/></svg>
+          Save watcher settings
+        </button>
+      </div>
+    </form>
+  </section>
+
+  <section class="panel">
+    <div class="heading">
+      <h2>
+        <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#eye"/></svg>
+        Recent watcher logs
+      </h2>
+      <span class="badge muted">{{ watcher.logs|length }}</span>
+    </div>
+
+    <div class="tabs" style="margin-bottom:12px;">
+      {% for fkey, flabel in [('all','All'), ('vc','VC'), ('msg','Messages'), ('dp','DP'), ('roles','Roles')] %}
+      <a href="/watcher?f={{ fkey }}" hx-get="/watcher?f={{ fkey }}" hx-target="#page-content" hx-push-url="true"
+         class="{{ 'selected' if watcher.filter == fkey else '' }}">{{ flabel }}</a>
+      {% endfor %}
+    </div>
+
+    {% if watcher.logs %}
+      <div class="stack" style="max-height:620px; overflow-y:auto; padding-right:4px;">
+        {% for log in watcher.logs %}
+        <div class="row" style="align-items:flex-start;">
+          <div class="grow">
+            <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap; margin-bottom:4px;">
+              <span class="badge {{ 'mint' if log.event in ('vc_join', 'role_restore') or (log.event == 'role_mod' and log.action == 'added') else ('gold' if log.event in ('msg_edit', 'dp_change') else 'rose') }}">
+                {{ log.event_label }}
+              </span>
+              <strong>{{ log.user_name }}</strong>
+              {% if log.channel_name %}<small>{{ log.channel_name }}</small>{% endif %}
+            </div>
+
+            {% if log.event == 'msg_delete' %}
+              <small style="display:block; white-space:pre-wrap; margin-top:4px;">{{ log.before }}</small>
+
+            {% elif log.event == 'msg_edit' %}
+              <small style="display:block; white-space:pre-wrap; margin-top:4px;"><strong>Before:</strong> {{ log.before }}</small>
+              <small style="display:block; white-space:pre-wrap; margin-top:2px;"><strong>After:</strong> {{ log.after }}</small>
+
+            {% elif log.event == 'dp_change' %}
+              <small style="display:block; margin-bottom:6px;">{{ log.summary }}</small>
+              {% if log.before and log.after %}
+              <div style="display:flex; align-items:center; gap:10px; flex-wrap:wrap;">
+                <div style="text-align:center;">
+                  <img src="/api/watcher/avatar/{{ log.before }}" alt="Before DP"
+                       style="width:88px; height:88px; border-radius:10px; object-fit:cover; border:1px solid var(--line);">
+                  <small style="display:block;">Before</small>
+                </div>
+                <span style="opacity:0.6;">→</span>
+                <div style="text-align:center;">
+                  <img src="/api/watcher/avatar/{{ log.after }}" alt="After DP"
+                       style="width:88px; height:88px; border-radius:10px; object-fit:cover; border:1px solid var(--line);">
+                  <small style="display:block;">After</small>
+                </div>
+              </div>
+              {% endif %}
+
+            {% elif log.event == 'role_mod' %}
+              <small style="display:block; margin-top:2px;">
+                <strong>{{ 'Added by' if log.action == 'added' else 'Removed by' }}:</strong> {{ log.actor_name or 'Unknown' }}
+                · <strong>Role(s):</strong> {{ log.roles|join(', ') }}
+              </small>
+
+            {% else %}
+              <small style="display:block; margin-top:2px;">{{ log.summary }}</small>
+            {% endif %}
+
+            <small style="display:block; opacity:0.65; margin-top:4px;">{{ log.formatted_time }}</small>
+          </div>
+        </div>
+        {% endfor %}
+      </div>
+
+      <form hx-post="/actions/watcher/clear-logs" hx-target="#page-content"
+            hx-confirm="Clear all stored Server Watcher logs from the Web UI?">
+        <div class="actions">
+          <button type="submit" class="danger">
+            <svg class="icon" width="16" height="16"><use href="/static/img/icons.svg#trash-2"/></svg>
+            Clear logs
+          </button>
+        </div>
+      </form>
+    {% else %}
+      <div class="empty">No watcher events logged yet.</div>
+    {% endif %}
+  </section>
+</div>

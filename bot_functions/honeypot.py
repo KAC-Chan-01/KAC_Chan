@@ -543,13 +543,10 @@ async def _fetch_honeypot_logs_page(
     page = max(1, min(page, max_page))
     skip = (page - 1) * per_page
 
-    docs = await (
-        col.find(query)
-        .sort("timestamp", -1)
-        .skip(skip)
-        .limit(per_page)
-        .to_list(length=per_page)
-    )
+    docs = []
+    cursor = col.find(query).sort("timestamp", -1).skip(skip).limit(per_page)
+    async for doc in cursor:
+        docs.append(doc)
 
     blocks: list[str] = []
     for item in docs:

@@ -82,6 +82,7 @@ async def start_bot_bridge(client) -> None:
     )
     from bot_functions.persona import reload_persona_interval, rotate_presence
     from bot_functions.rank_card import _bg_cache, generate_rank_card_file
+    from bot_functions.server_watcher import reload_watcher_config
     from shared_functions.state import get_system_snapshot
 
     _started_at = time.time()
@@ -177,6 +178,9 @@ async def start_bot_bridge(client) -> None:
         if section in ("all", "persona"):
             await reload_persona_interval()
             reloaded.append("persona")
+        if section in ("all", "watcher"):
+            await reload_watcher_config()
+            reloaded.append("watcher")
         if section in ("all", "rank_card") and user_id:
             _bg_cache.delete_prefix(f"{user_id}:")
             reloaded.append("rank_card")

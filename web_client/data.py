@@ -191,6 +191,8 @@ OP_LABELS = {
     "untrack": "Monitoring stopped",
     "say": "Message sent",
     "botConfig": "Public command channels",
+    "watcher": "Server watcher",
+    "watcherClear": "Watcher logs cleared",
 }
 
 HEX_RE = re.compile(r"^#?([0-9a-fA-F]{6}|[0-9a-fA-F]{8})$")
@@ -1741,3 +1743,123 @@ async def save_allowed_channels_config(guild_id: str, channel_ids: list[str]) ->
     if clean:
         return True, "Public command channels saved — replies outside these channels will be private (ephemeral)."
     return True, "Public command channel list cleared — public replies are now allowed in all channels."
+
+
+# ==============================================================================
+# SERVER WATCHER DATA & MUTATIONS
+# ==============================================================================
+
+WATCHER_AVATAR_DIR = BASE_DIR / "data" / "watcher_avatars"
+
+WATCHER_EVENT_OPTIONS: list[tuple[str, str]] = [
+    ("vc_join", "VC Join"),
+    ("vc_left", "VC Left"),
+    ("msg_delete", "Message Delete"),
+    ("msg_edit", "Message Edit"),
+    ("dp_change", "DP / Avatar Change (256×256)"),
+    ("role_mod", "Role Modification (Added / Removed)"),
+]
+
+WATCHER_EVENT_LABELS: dict[str, str] = {
+    **dict(WATCHER_EVENT_OPTIONS),
+    "role_restore": "Roles Restored on Rejoin",
+}
+
+
+async def get_watcher_bundle(event_filter: str = "all", limit: int = 60) -> dict[str, Any]:
+    default_events = [k for k, _ in WATCHER_EVENT_OPTIONS]
+    bundle: dict[str, Any] = {
+        "config": {
+            "log_channel_id": "",
+            "events": default_events,
+            "restore_roles_on_rejoin": True,
+        },
+        "event_options": WATCHER_EVENT_OPTIONS,
+        "filter": event_filter,
+        "logs": [],
+        "saved_roles_count": 0,
+    }
+    db = get_db()
+    if db is None:
+        return bundle
+
+    cfg = await db["watcher_config"].find_one({"_id": "config"}) or {}
+    saved_events = cfg.get("events") if isinstance(cfg.get("events"), list) else default_events
+    bundle["config"] = {
+        "log_channel_id": str(cfg.get("log_channel_id") or ""),
+        "events": [e for e in saved_events if e in default_events],
+        "restore_roles_on_rejoin": bool(cfg.get("restore_roles_on_rejoin", True)),
+    }
+
+    query: dict[str, Any] = {}
+    if event_filter == "vc":
+        query["event"] = {"$in": ["vc_join", "vc_left"]}
+    elif event_filter == "msg":
+        query["event"] = {"$in": ["msg_delete", "msg_edit"]}
+    elif event_filter == "dp":
+        query["event"] = "dp_change"
+    elif event_filter == "roles":
+        query["event"] = {"$in": ["role_mod", "role_restore"]}
+
+    logs: list[dict[str, Any]] = []
+    cursor = db["watcher_logs"].find(query).sort("timestamp", -1).limit(limit)
+    async for doc in cursor:
+        ts = float(doc.get("timestamp", 0))
+        dt_str = datetime.fromtimestamp(ts, tz=IST).strftime("%d %b %Y, %I:%M:%S %p IST") if ts else ""
+        ev = str(doc.get("event", ""))
+        logs.append({
+            "event": ev,
+            "event_label": WATCHER_EVENT_LABELS.get(ev, ev),
+            "action": str(doc.get("action", "")),
+            "user_name": str(doc.get("user_name") or doc.get("user_id", "Unknown")),
+            "actor_name": str(doc.get("actor_name") or ""),
+            "channel_name": str(doc.get("channel_name") or ""),
+            "summary": str(doc.get("summary") or ""),
+            "before": str(doc.get("before") or ""),
+            "after": str(doc.get("after") or ""),
+            "roles": list(doc.get("roles") or []),
+            "formatted_time": dt_str,
+        })
+    bundle["logs"] = logs
+    bundle["saved_roles_count"] = await db["watcher_saved_roles"].count_documents({})
+    return bundle
+
+
+async def save_watcher_config(
+    log_channel_id: str,
+    events: list[str],
+    restore_roles_on_rejoin: bool,
+) -> tuple[bool, str]:
+    db = get_db()
+    if db is None:
+        return False, "MongoDB is not connected."
+    valid_keys = {k for k, _ in WATCHER_EVENT_OPTIONS}
+    clean_events = [e for e in events if e in valid_keys]
+    ch_int = int(log_channel_id) if str(log_channel_id).isdigit() else None
+
+    await db["watcher_config"].update_one(
+        {"_id": "config"},
+        {
+            "$set": {
+                "log_channel_id": ch_int,
+                "events": clean_events,
+                "restore_roles_on_rejoin": bool(restore_roles_on_rejoin),
+            }
+        },
+        upsert=True,
+    )
+    await notify_bot_reload("watcher")
+    await record_activity(
+        "watcher",
+        f"Updated server watcher ({len(clean_events)} events, role restore {'ON' if restore_roles_on_rejoin else 'OFF'})",
+    )
+    return True, "Server watcher settings saved."
+
+
+async def clear_watcher_logs() -> tuple[bool, str]:
+    db = get_db()
+    if db is None:
+        return False, "MongoDB is not connected."
+    await db["watcher_logs"].delete_many({})
+    await record_activity("watcherClear", "Cleared server watcher logs")
+    return True, "Server watcher logs cleared."

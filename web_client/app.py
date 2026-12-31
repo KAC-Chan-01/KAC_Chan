@@ -10,6 +10,7 @@ import asyncio
 import json
 import math
 import os
+import re
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -46,6 +47,7 @@ PAGE_META = {
     "cards": ("Rank cards", "id-card"),
     "honey": ("Honeypot", "shield-check"),
     "persona": ("Bot presence", "radio"),
+    "watcher": ("Server watcher", "eye"),
     "say": ("Send message", "send"),
     "commands": ("Slash commands", "command"),
     "status": ("System status", "activity"),
@@ -56,7 +58,7 @@ PAGE_META = {
 NAV_GROUPS = [
     ("Leveling", "chart-no-axes-combined", ["levels", "curves", "boosts", "rewards", "leaderboard"]),
     ("Community", "users", ["members", "roles", "birthdays", "cards", "honey"]),
-    ("System", "settings", ["persona", "commands", "say", "status", "history"]),
+    ("System", "settings", ["watcher", "persona", "commands", "say", "status", "history"]),
 ]
 
 
@@ -137,20 +139,23 @@ async def _render_page(
 @app.get("/events")
 async def sse_events(request: Request):
     async def event_stream():
-        while True:
-            if await request.is_disconnected():
-                break
-            shell = await data.get_shell_context(operator=_operator_from_request(request))
-            payload = {
-                "connected": shell["connected"],
-                "latency": shell["latency"],
-                "uptime_sec": shell["uptime_sec"],
-                "voice_active": shell["voice"].get("active_sessions", 0),
-                "voice_pending": shell["voice"].get("pending_flushes", 0),
-                "status": shell["status"],
-            }
-            yield f"event: status\ndata: {json.dumps(payload)}\n\n"
-            await asyncio.sleep(5)
+        try:
+            while True:
+                if await request.is_disconnected():
+                    break
+                shell = await data.get_shell_context(operator=_operator_from_request(request))
+                payload = {
+                    "connected": shell["connected"],
+                    "latency": shell["latency"],
+                    "uptime_sec": shell["uptime_sec"],
+                    "voice_active": shell["voice"].get("active_sessions", 0),
+                    "voice_pending": shell["voice"].get("pending_flushes", 0),
+                    "status": shell["status"],
+                }
+                yield f"event: status\ndata: {json.dumps(payload)}\n\n"
+                await asyncio.sleep(5)
+        except asyncio.CancelledError:
+            return
 
     return StreamingResponse(
         event_stream(),
@@ -818,6 +823,48 @@ async def action_save_command_channels(request: Request):
     shell = await data.get_shell_context()
     ok, msg = await data.save_allowed_channels_config(shell["guild_id"], form.getlist("allowed_channels"))
     return await _render_page(request, "commands", "partials/commands.html", await _commands_context(), toast=(msg, not ok))
+
+
+# ==============================================================================
+# 14b. SERVER WATCHER
+# ==============================================================================
+
+async def _watcher_context(event_filter: str = "all") -> dict[str, Any]:
+    return {
+        "watcher": await data.get_watcher_bundle(event_filter=event_filter),
+        "dir": await data.get_guild_directory(),
+    }
+
+
+@app.get("/watcher", response_class=HTMLResponse)
+async def page_watcher(request: Request, f: str = "all"):
+    return await _render_page(request, "watcher", "partials/watcher.html", await _watcher_context(f))
+
+
+@app.post("/actions/watcher/save", response_class=HTMLResponse)
+async def action_save_watcher(request: Request):
+    form = await request.form()
+    log_channel = str(form.get("log_channel", ""))
+    events = [str(v) for v in form.getlist("events")]
+    restore_roles = form.get("restore_roles_on_rejoin") is not None
+    ok, msg = await data.save_watcher_config(log_channel, events, restore_roles)
+    return await _render_page(request, "watcher", "partials/watcher.html", await _watcher_context(), toast=(msg, not ok))
+
+
+@app.post("/actions/watcher/clear-logs", response_class=HTMLResponse)
+async def action_clear_watcher_logs(request: Request):
+    ok, msg = await data.clear_watcher_logs()
+    return await _render_page(request, "watcher", "partials/watcher.html", await _watcher_context(), toast=(msg, not ok))
+
+
+@app.get("/api/watcher/avatar/{filename}")
+async def api_watcher_avatar(filename: str):
+    if not re.fullmatch(r"[0-9_]+_(before|after)\.png", filename):
+        return Response(status_code=400, content="Invalid avatar filename")
+    target = data.WATCHER_AVATAR_DIR / filename
+    if not target.is_file():
+        return Response(status_code=404, content="Not found")
+    return Response(content=target.read_bytes(), media_type="image/png", headers={"Cache-Control": "public, max-age=86400"})
 
 
 # ==============================================================================
