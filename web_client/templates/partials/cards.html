@@ -148,7 +148,7 @@
   </section>
 
   <div class="stack">
-    <section class="panel" x-data="{ viewMode: '{{ 'all' if display_mode == 'overall' else 'chat' }}' }">
+    <section class="panel" x-data="{ viewMode: 'all' }">
       <div class="heading">
         <h2>
           <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#eye"/></svg>
@@ -160,9 +160,9 @@
           {% if display_mode == 'overall' %}
             <option value="all">Overall</option>
           {% else %}
-            <option value="chat">Chat</option>
-            <option value="voice">Voice</option>
-            <option value="all">All</option>
+            <option value="all">Chat &amp; Voice</option>
+            <option value="chat">Chat only</option>
+            <option value="voice">Voice only</option>
           {% endif %}
         </select>
       </label>
