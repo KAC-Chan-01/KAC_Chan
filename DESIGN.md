@@ -124,7 +124,8 @@ Feature-specific emojis (such as custom emojis on Anniversary Role buttons and `
 - **`kac-chan-updater.service`** (`run.py`): 60-second GitHub poller that selectively restarts only the service(s) affected by changed files.
 
 ### Memory & Stability Conventions
-- **PyMongo `AsyncMongoClient`**: Always iterate cursors with `async for doc in cursor:` (never Motor-style `.to_list(...)`).
+- **PyMongo `AsyncMongoClient`**: Always iterate cursors with `async for doc in cursor:` (never Motor-style `.to_list(...)`). Use projected reads and 500-document `UpdateOne` + `bulk_write(..., ordered=False)` batches for bulk operations like `recalculate_all_levels()` so large member tables finish in seconds without timing out the localhost bridge.
+- **Live MongoDB storage telemetry**: `web_client/data.py` runs `dbStats` behind a shared 15-second cache and streams `db_storage` over SSE `/events` to **System Status** (`/status`) for all admins, using `MONGO_QUOTA_MB` (default `512`) with urgency thresholds (`< 70%` green `All good`, `70–89.9%` yellow `Needs attention`, `>= 90%` red `Almost full`).
 - **Pillow & HTTP hygiene**: Reuse bounded `aiohttp.ClientSession` instances (closed in `_graceful_close()`), stream downloads with upfront size caps, close every `Image` and `BytesIO` in `finally:` blocks, and call `gc.collect()` + Linux `libc.malloc_trim(0)` after heavy card renders (paired with `MALLOC_ARENA_MAX=2` in systemd).
 - **Bounded storage**: Cap runtime dedup/metadata caches (16-byte `blake2b` hashes in `leveling.py`, 512-entry TTL cache in `leaderboard_card.py`), prune `watcher_logs` and `web_activity` at 500 docs, and prune `data/watcher_avatars/` to the newest 100 PNGs. Leave `watcher_saved_roles` unpruned (1 tiny doc per departed user) so role restoration works indefinitely.
 
