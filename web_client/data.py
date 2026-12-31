@@ -528,11 +528,18 @@ def _parse_event_ist(raw: Any) -> datetime | None:
     return None
 
 
-def _safe_replace_year(dt: datetime, year: int) -> datetime:
-    try:
-        return dt.replace(year=year)
-    except ValueError:
-        return dt.replace(year=year, day=28)
+def _next_yearly_occurrence(start_dt: datetime, duration: timedelta, now: datetime) -> tuple[datetime, datetime]:
+    year = max(start_dt.year, now.year - 1)
+    while True:
+        try:
+            cand_start = start_dt.replace(year=year)
+        except ValueError:
+            year += 1
+            continue
+        cand_end = cand_start + duration
+        if cand_end > now:
+            return cand_start, cand_end
+        year += 1
 
 
 def get_upcoming_events(events: list[dict[str, Any]], limit: int = 4) -> list[dict[str, Any]]:
@@ -562,13 +569,7 @@ def get_upcoming_events(events: list[dict[str, Any]], limit: int = 4) -> list[di
                     end_dt = start_dt + duration
         elif recurrence == "yearly":
             if end_dt <= now:
-                year_shift = max(0, now.year - end_dt.year)
-                cand_start = _safe_replace_year(start_dt, start_dt.year + year_shift)
-                cand_end = cand_start + duration
-                if cand_end <= now:
-                    cand_start = _safe_replace_year(start_dt, cand_start.year + 1)
-                    cand_end = cand_start + duration
-                start_dt, end_dt = cand_start, cand_end
+                start_dt, end_dt = _next_yearly_occurrence(start_dt, duration, now)
         else:
             if end_dt <= now:
                 continue
@@ -586,7 +587,7 @@ def get_upcoming_events(events: list[dict[str, Any]], limit: int = 4) -> list[di
             elif days_until == 1:
                 badge = "Tomorrow"
             else:
-                badge = f"In {days_until} days"
+                badge = f"In {days_until:,} days"
             sort_group = 1
             sort_ts = start_dt.timestamp()
 
@@ -603,10 +604,12 @@ def get_upcoming_events(events: list[dict[str, Any]], limit: int = 4) -> list[di
         mult_val = float(ev.get("multiplier", 1.0))
         mult_str = f"{mult_val:g}×"
 
+        show_year = start_dt.year > now.year + 1
+        date_fmt = "%d %b %Y, %I:%M %p" if show_year else "%d %b, %I:%M %p"
         if start_dt.date() == end_dt.date():
-            window = f"{start_dt.strftime('%d %b, %I:%M %p')} – {end_dt.strftime('%I:%M %p')} IST"
+            window = f"{start_dt.strftime(date_fmt)} – {end_dt.strftime('%I:%M %p')} IST"
         else:
-            window = f"{start_dt.strftime('%d %b, %I:%M %p')} – {end_dt.strftime('%d %b, %I:%M %p')} IST"
+            window = f"{start_dt.strftime(date_fmt)} – {end_dt.strftime(date_fmt)} IST"
 
         items.append((
             sort_group,

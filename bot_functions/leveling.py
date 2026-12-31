@@ -405,12 +405,7 @@ def _is_event_active(ev: dict, now: datetime) -> bool:
             days = ev.get("days") or [start.weekday()]
             matches = candidate_date.weekday() in days
         elif recurrence == "yearly":
-            if start.month == 2 and start.day == 29:
-                is_leap = (candidate_date.year % 4 == 0 and candidate_date.year % 100 != 0) or (candidate_date.year % 400 == 0)
-                target_day = 29 if is_leap else 28
-                matches = candidate_date.month == 2 and candidate_date.day == target_day
-            else:
-                matches = candidate_date.month == start.month and candidate_date.day == start.day
+            matches = candidate_date.month == start.month and candidate_date.day == start.day
 
         if matches:
             window_start = datetime(
