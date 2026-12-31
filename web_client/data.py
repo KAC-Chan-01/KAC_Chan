@@ -219,9 +219,11 @@ async def record_activity(op: str, detail: str = "") -> None:
         _activity_write_count += 1
         if _activity_write_count >= 50:
             _activity_write_count = 0
-            old = await db["web_activity"].find({}, {"_id": 1}).sort("when", -1).skip(_ACTIVITY_MAX_DOCS).to_list(length=500)
-            if old:
-                await db["web_activity"].delete_many({"_id": {"$in": [d["_id"] for d in old]}})
+            old_ids = []
+            async for doc in db["web_activity"].find({}, {"_id": 1}).sort("when", -1).skip(_ACTIVITY_MAX_DOCS).limit(500):
+                old_ids.append(doc["_id"])
+            if old_ids:
+                await db["web_activity"].delete_many({"_id": {"$in": old_ids}})
     except Exception:
         pass
 
@@ -1047,8 +1049,11 @@ async def list_self_role_menus() -> list[dict[str, Any]]:
     db = get_db()
     if db is None:
         return []
-    docs = await db["self_roles"].find({}).sort("created_at", 1).to_list(length=100)
-    return [_format_self_role_doc(d) for d in docs]
+    menus: list[dict[str, Any]] = []
+    cursor = db["self_roles"].find({}).sort("created_at", 1).limit(100)
+    async for doc in cursor:
+        menus.append(_format_self_role_doc(doc))
+    return menus
 
 
 async def get_self_role_menu(menu_id: str) -> dict[str, Any] | None:
