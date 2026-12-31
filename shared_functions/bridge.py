@@ -259,6 +259,13 @@ async def start_bot_bridge(client) -> None:
                 member = guild.get_member(uid) or await guild.fetch_member(uid)
                 if mode == "reset":
                     ok, msg = await admin_reset_xp(member, track)
+                    if ok:
+                        if "no saved XP" in msg:
+                            msg = f"{member.display_name} has no saved XP to reset."
+                        elif track == "all":
+                            msg = f"Reset all XP for {member.display_name}."
+                        else:
+                            msg = f"Reset {track.title()} XP for {member.display_name}."
                 elif track not in ("chat", "voice"):
                     return web.json_response({
                         "ok": False,
@@ -266,8 +273,12 @@ async def start_bot_bridge(client) -> None:
                     })
                 elif mode == "remove":
                     ok, msg = await admin_modify_xp(member, track, -abs(amount))
+                    if ok:
+                        msg = f"Removed {abs(amount):,} {track.title()} XP for {member.display_name}."
                 else:
                     ok, msg = await admin_modify_xp(member, track, abs(amount))
+                    if ok:
+                        msg = f"Added {abs(amount):,} {track.title()} XP for {member.display_name}."
                 return web.json_response({"ok": ok, "message": msg})
 
             if action == "create_honeypot":
