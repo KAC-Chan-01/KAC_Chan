@@ -5,6 +5,7 @@ import hashlib
 import io
 import math
 import operator
+import os
 import random
 import time
 from datetime import datetime, timedelta
@@ -795,6 +796,9 @@ async def handle_member_leave(member: discord.Member) -> None:
     """Mark a departing member's leveling document with left_at timestamp for retention cleanup."""
     _voice_sessions.pop(member.id, None)
     _voice_pending.pop(member.id, None)
+    cached = _live_member_ids_cache.get(member.guild.id)
+    if cached is not None:
+        cached[1].discard(member.id)
     col = _col()
     if col is None:
         return
@@ -809,6 +813,10 @@ async def handle_member_leave(member: discord.Member) -> None:
 
 async def handle_member_rejoin(member: discord.Member) -> None:
     """Clear left_at when a member rejoins so their leveling data is retained."""
+    if is_active_human_member(member):
+        cached = _live_member_ids_cache.get(member.guild.id)
+        if cached is not None:
+            cached[1].add(member.id)
     col = _col()
     if col is None:
         return
@@ -847,13 +855,18 @@ async def retention_cleanup_loop() -> None:
 async def member_presence_sync_loop() -> None:
     if _voice_client is None or not _voice_client.is_ready():
         return
-    for guild in _voice_client.guilds:
-        try:
-            ok, msg, stats = await sync_member_presence(guild)
-            if ok and (stats.get("marked_left") or stats.get("restored")):
-                print(f"[SYNC] {msg}")
-        except Exception as exc:
-            print(f"[SYNC] Background member presence sync failed for {guild.id}: {exc}")
+    gid_raw = os.getenv("GUILD_ID", "").strip()
+    guild = _voice_client.get_guild(int(gid_raw)) if gid_raw.isdigit() else None
+    if guild is None:
+        guild = _voice_client.guilds[0] if _voice_client.guilds else None
+    if guild is None:
+        return
+    try:
+        ok, msg, stats = await sync_member_presence(guild)
+        if ok and (member_presence_sync_loop.current_loop == 0 or stats.get("marked_left") or stats.get("restored")):
+            print(f"[SYNC] {msg}")
+    except Exception as exc:
+        print(f"[SYNC] Background member presence sync failed for {guild.id}: {exc}")
 
 
 def start_voice_xp_loop(client: discord.Client) -> None:
@@ -999,26 +1012,57 @@ def _format_voice_time(ms: int) -> str:
     return f"{mins}m"
 
 
-async def ensure_guild_members_loaded(guild: discord.Guild | None) -> set[int]:
-    """Ensure the guild member cache is chunked and return all current non-bot member IDs."""
+_live_member_ids_cache: dict[int, tuple[float, set[int]]] = {}
+_LIVE_MEMBERS_TTL = 300.0
+
+
+def is_active_human_member(member: discord.Member) -> bool:
+    """Return True if member is a non-bot, non-deleted Discord account."""
+    if member.bot:
+        return False
+    uname = (member.name or "").strip().lower()
+    dname = (member.display_name or "").strip().lower()
+    if uname.startswith("deleted_user_") or uname == "deleted user" or dname.startswith("deleted user"):
+        return False
+    return True
+
+
+async def ensure_guild_members_loaded(guild: discord.Guild | None, *, force_refresh: bool = False) -> set[int]:
+    """Return authoritative non-bot, non-deleted member IDs currently in the server via Discord REST (cached 5m)."""
     if guild is None:
         return set()
-    if not guild.chunked:
-        try:
-            await guild.chunk(cache=True)
-        except Exception as exc:
-            print(f"[XP] Could not chunk guild members for {guild.id}: {exc}")
-    return {m.id for m in guild.members if not m.bot}
+    now = time.monotonic()
+    cached = _live_member_ids_cache.get(guild.id)
+    if not force_refresh and cached is not None and (now - cached[0]) < _LIVE_MEMBERS_TTL and cached[1]:
+        return set(cached[1])
+
+    present_ids: set[int] = set()
+    try:
+        async for m in guild.fetch_members(limit=None):
+            if is_active_human_member(m):
+                present_ids.add(m.id)
+    except Exception as exc:
+        print(f"[XP] REST fetch_members failed for {guild.id}, falling back to gateway cache: {exc}")
+        if not guild.chunked:
+            try:
+                await guild.chunk(cache=True)
+            except Exception as chunk_exc:
+                print(f"[XP] Could not chunk guild members for {guild.id}: {chunk_exc}")
+        present_ids = {m.id for m in guild.members if is_active_human_member(m)}
+
+    if present_ids:
+        _live_member_ids_cache[guild.id] = (now, set(present_ids))
+    return present_ids
 
 
 def _in_server_query(guild: discord.Guild | None, present_ids: set[int] | None = None) -> dict:
-    """Return a MongoDB filter matching only non-bot members currently in the server."""
+    """Return a MongoDB filter matching only active non-bot members currently in the server."""
     query: dict = {"type": "member", "left_at": None}
     if present_ids is not None:
         if present_ids:
             query["user_id"] = {"$in": list(present_ids)}
     elif guild is not None and guild.members:
-        query["user_id"] = {"$in": [m.id for m in guild.members if not m.bot]}
+        query["user_id"] = {"$in": [m.id for m in guild.members if is_active_human_member(m)]}
     return query
 
 
@@ -1032,7 +1076,7 @@ async def sync_member_presence(guild: discord.Guild) -> tuple[bool, str, dict]:
     if col is None:
         return False, "MongoDB is not connected.", {}
 
-    present_ids = await ensure_guild_members_loaded(guild)
+    present_ids = await ensure_guild_members_loaded(guild, force_refresh=True)
     if not present_ids:
         return False, "Could not load the server member list from Discord.", {}
 

@@ -75,7 +75,9 @@ async def start_bot_bridge(client) -> None:
     from bot_functions.leveling import (
         admin_modify_xp,
         admin_reset_xp,
+        ensure_guild_members_loaded,
         get_voice_runtime_stats,
+        is_active_human_member,
         recalculate_all_levels,
         reload_leveling_cache,
         sync_all_rewards,
@@ -141,15 +143,13 @@ async def start_bot_bridge(client) -> None:
                 "color": f"#{r.color.value:06x}" if r.color.value else "",
             })
 
-        if not guild.chunked:
-            try:
-                await guild.chunk(cache=True)
-            except Exception:
-                pass
+        present_ids = await ensure_guild_members_loaded(guild)
 
         people: dict[str, dict[str, str]] = {}
         for m in guild.members:
-            if m.bot:
+            if not is_active_human_member(m):
+                continue
+            if present_ids and m.id not in present_ids:
                 continue
             people[str(m.id)] = {
                 "id": str(m.id),
@@ -425,7 +425,7 @@ async def fetch_bot_health() -> dict[str, Any] | None:
 
 async def fetch_bot_guild() -> dict[str, Any] | None:
     try:
-        resp = await _get_http_client().get("/internal/guild", timeout=3.0)
+        resp = await _get_http_client().get("/internal/guild", timeout=10.0)
         if resp.status_code == 200:
             return resp.json()
     except Exception:
