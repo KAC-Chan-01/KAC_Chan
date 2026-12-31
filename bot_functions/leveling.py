@@ -1,13 +1,13 @@
-import ast
+import asyncio
 import bisect
 import copy
 import hashlib
 import io
 import math
-import operator
 import os
 import random
 import time
+from collections import defaultdict
 from datetime import datetime, timedelta
 
 import discord
@@ -15,7 +15,16 @@ from discord.ext import tasks
 from pymongo import UpdateOne
 
 from bot_functions.birthdays import IST, get_ist_now
+from shared_functions.curves import (
+    MAX_ADMIN_XP_ADJUST,
+    MAX_TABLE_LEVELS,
+    MAX_XP_CAP,
+    validate_curve,
+    validate_custom_formula,
+    xp_needed_for_next_level,
+)
 from shared_functions.database import get_db
+from shared_functions.roles import is_privileged_role
 from shared_functions.state import VoiceEngineState, transition
 from bot_functions.ui import (
     ACCENT_GOLD,
@@ -33,7 +42,6 @@ VOICE_TICK_SECONDS = 15
 VOICE_MAX_GAP_MS = 35_000
 VOICE_FLUSH_TICKS = 4  # Flush pending voice XP to MongoDB every ~60s (4 x 15s)
 DUPLICATE_WINDOW_SEC = 300  # 5-minute duplicate message guard
-MAX_XP_CAP = 10**12
 MAX_MULTIPLIER = 100.0
 DEFAULT_RETENTION_DAYS = 365
 MIN_RETENTION_DAYS = 28
@@ -202,121 +210,26 @@ def get_retention_days() -> int:
 
 
 # ==============================================================================
-# SAFE XP CURVE ENGINE
+# SAFE XP CURVE ENGINE (SHARED WITH WEB UI VIA shared_functions.curves)
 # ==============================================================================
 
-_SAFE_BINOPS = {
-    ast.Add: operator.add,
-    ast.Sub: operator.sub,
-    ast.Mult: operator.mul,
-    ast.Div: operator.truediv,
-    ast.FloorDiv: operator.floordiv,
-    ast.Mod: operator.mod,
-    ast.Pow: operator.pow,
-}
-
-_SAFE_UNARYOPS = {
-    ast.UAdd: operator.pos,
-    ast.USub: operator.neg,
-}
-
-_SAFE_FUNCS = {
-    "sqrt": math.sqrt,
-    "pow": math.pow,
-    "floor": math.floor,
-    "ceil": math.ceil,
-    "round": round,
-    "min": min,
-    "max": max,
-    "log": math.log,
-    "log10": math.log10,
-    "abs": abs,
-}
-
-
-def _eval_ast_node(node: ast.AST, level: int) -> float:
-    if isinstance(node, ast.Expression):
-        return _eval_ast_node(node.body, level)
-    if isinstance(node, ast.Constant) and isinstance(node.value, (int, float)):
-        return float(node.value)
-    if isinstance(node, ast.Name) and node.id == "level":
-        return float(level)
-    if isinstance(node, ast.BinOp) and type(node.op) in _SAFE_BINOPS:
-        left = _eval_ast_node(node.left, level)
-        right = _eval_ast_node(node.right, level)
-        if isinstance(node.op, ast.Pow) and abs(right) > 50:
-            raise ValueError("Exponent too large in formula.")
-        return float(_SAFE_BINOPS[type(node.op)](left, right))
-    if isinstance(node, ast.UnaryOp) and type(node.op) in _SAFE_UNARYOPS:
-        return float(_SAFE_UNARYOPS[type(node.op)](_eval_ast_node(node.operand, level)))
-    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in _SAFE_FUNCS:
-        args = [_eval_ast_node(arg, level) for arg in node.args]
-        return float(_SAFE_FUNCS[node.func.id](*args))
-    raise ValueError("Unsupported syntax in formula.")
-
-
-def validate_custom_formula(formula: str) -> tuple[bool, str]:
-    """Verify a custom XP formula is safe and evaluates cleanly for sample levels."""
-    cleaned = formula.strip().replace("^", "**")
-    if not cleaned:
-        return False, "Formula cannot be empty."
-    try:
-        tree = ast.parse(cleaned, mode="eval")
-        for sample in (0, 1, 10, 50):
-            val = _eval_ast_node(tree, sample)
-            if not math.isfinite(val) or val <= 0:
-                return False, f"Formula must return a positive finite number (got {val} at level {sample})."
-        return True, "OK"
-    except Exception as e:
-        return False, f"Invalid formula: {e}"
-
-
-def xp_needed_for_next_level(curve: dict, level: int) -> int:
-    """Return XP required to advance from `level` to `level + 1`."""
-    ctype = curve.get("type", "polynomial")
-    try:
-        if ctype == "linear":
-            base = float(curve.get("base", 100))
-            step = float(curve.get("step", 50))
-            val = base + step * level
-        elif ctype == "exponential":
-            base = float(curve.get("base", 100))
-            rate = float(curve.get("rate", 1.25))
-            val = base * (rate ** level)
-        elif ctype == "custom":
-            formula = str(curve.get("formula", "5 * level^2 + 50 * level + 100")).replace("^", "**")
-            tree = ast.parse(formula, mode="eval")
-            val = _eval_ast_node(tree, level)
-        else:  # polynomial
-            a = float(curve.get("a", 5))
-            b = float(curve.get("b", 50))
-            c = float(curve.get("c", 100))
-            val = a * (level ** 2) + b * level + c
-    except Exception:
-        val = 5 * (level ** 2) + 50 * level + 100
-
-    if not math.isfinite(val) or val < 1:
-        return 1
-    return min(MAX_XP_CAP, int(round(val)))
-
-
 def _get_cumulative_table(category: str, target_xp: int = 0) -> list[int]:
-    """Return cached cumulative XP thresholds growing dynamically past level 100 with no level cap."""
+    """Return cached cumulative XP thresholds growing dynamically up to MAX_TABLE_LEVELS."""
     curve = _curves_cache.get(category, DEFAULT_CURVES["total"])
     table = _curve_table_cache.get(category)
     if table is None:
         table = [0]
         _curve_table_cache[category] = table
 
-    # Grow table dynamically until it covers target_xp + 1 next level (or MAX_XP_CAP)
+    # Grow table dynamically until it covers target_xp + 1 next level (or caps out)
     needed_xp = min(MAX_XP_CAP, max(0, target_xp))
-    while table[-1] <= needed_xp and table[-1] < MAX_XP_CAP:
+    while table[-1] <= needed_xp and table[-1] < MAX_XP_CAP and len(table) <= MAX_TABLE_LEVELS:
         lvl = len(table) - 1
         step = xp_needed_for_next_level(curve, lvl)
         table.append(min(MAX_XP_CAP, table[-1] + step))
 
     # Pre-warm at least 100 levels once for fast lookups on typical servers
-    while len(table) <= 100 and table[-1] < MAX_XP_CAP:
+    while len(table) <= 100 and table[-1] < MAX_XP_CAP and len(table) <= MAX_TABLE_LEVELS:
         lvl = len(table) - 1
         step = xp_needed_for_next_level(curve, lvl)
         table.append(min(MAX_XP_CAP, table[-1] + step))
@@ -333,12 +246,12 @@ def level_for_xp(category: str, xp: int) -> int:
 
 
 def get_progress(category: str, xp: int) -> dict:
-    """Compute level, rank-bar progress, and XP needed for next level (no level cap)."""
+    """Compute level, rank-bar progress, and XP needed for next level."""
     xp = max(0, int(xp))
     table = _get_cumulative_table(category, target_xp=xp)
     lvl = level_for_xp(category, xp)
 
-    if lvl >= len(table) - 1 and table[-1] >= MAX_XP_CAP:
+    if lvl >= len(table) - 1:
         return {
             "level": lvl,
             "xp": xp,
@@ -628,30 +541,35 @@ async def _flush_voice_user(user_id: int) -> None:
     interval_ms = raw_interval_sec * 1000 if raw_interval_sec > 0 else VOICE_TICK_SECONDS * 1000
     xp_per_interval = max(1, int(voice_cfg.get("xp_per_interval", 10)))
 
-    doc_id = _user_doc_id(user_id)
-    existing = await col.find_one({"_id": doc_id})
-    prev_progress = int(existing.get("voice_progress_ms", 0)) if existing else 0
-
-    total_progress = prev_progress + pending["ms"]
-    intervals = total_progress // interval_ms
-    leftover_ms = total_progress % interval_ms
-
-    voice_xp_gain = 0
-    if intervals > 0:
-        now_ist = await get_ist_now()
-        mult, _ = compute_multiplier(pending["role_ids"], "voice", now_ist)
-        voice_xp_gain = max(1, int(round(intervals * xp_per_interval * mult)))
-
     guild = _voice_client.get_guild(pending.get("guild_id")) if _voice_client else None
     member = guild.get_member(user_id) if guild else None
 
-    await _apply_xp_delta(
-        user_id=user_id,
-        voice_delta=voice_xp_gain,
-        voice_ms_delta=pending["ms"],
-        voice_progress_ms=leftover_ms,
-        member=member,
-    )
+    level_changed = False
+    async with _xp_locks[user_id]:
+        doc_id = _user_doc_id(user_id)
+        existing = await col.find_one({"_id": doc_id})
+        prev_progress = int(existing.get("voice_progress_ms", 0)) if existing else 0
+
+        total_progress = prev_progress + pending["ms"]
+        intervals = total_progress // interval_ms
+        leftover_ms = total_progress % interval_ms
+
+        voice_xp_gain = 0
+        if intervals > 0:
+            now_ist = await get_ist_now()
+            mult, _ = compute_multiplier(pending["role_ids"], "voice", now_ist)
+            voice_xp_gain = max(1, int(round(intervals * xp_per_interval * mult)))
+
+        _, level_changed = await _apply_xp_delta_unlocked(
+            user_id=user_id,
+            voice_delta=voice_xp_gain,
+            voice_ms_delta=pending["ms"],
+            voice_progress_ms=leftover_ms,
+            existing=existing,
+        )
+
+    if member is not None and level_changed:
+        await sync_member_rewards(member)
 
 
 async def handle_voice_state_update(
@@ -901,24 +819,28 @@ def start_voice_xp_loop(client: discord.Client) -> None:
 # SHARED USER XP WRITER & RECALCULATION
 # ==============================================================================
 
-async def _apply_xp_delta(
+_xp_locks: defaultdict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
+
+
+async def _apply_xp_delta_unlocked(
     user_id: int,
     chat_delta: int = 0,
     voice_delta: int = 0,
     msg_delta: int = 0,
     voice_ms_delta: int = 0,
     voice_progress_ms: int | None = None,
-    member: discord.Member | None = None,
-) -> dict | None:
-    """Apply XP/stat deltas, keep cached levels synced, and update level reward roles on level change."""
+    existing: dict | None = None,
+) -> tuple[dict | None, bool]:
+    """Unlocked inner XP read-modify-write. Caller MUST hold _xp_locks[user_id]."""
     col = _col()
     if col is None:
-        return None
+        return None, False
 
     doc_id = _user_doc_id(user_id)
     now_ts = int(time.time())
 
-    existing = await col.find_one({"_id": doc_id})
+    if existing is None:
+        existing = await col.find_one({"_id": doc_id})
     cur_chat = int(existing.get("chat_xp", 0)) if existing else 0
     cur_voice = int(existing.get("voice_xp", 0)) if existing else 0
     cur_msgs = int(existing.get("total_messages", 0)) if existing else 0
@@ -937,8 +859,7 @@ async def _apply_xp_delta(
     new_v_lvl = level_for_xp("voice", new_voice)
     new_t_lvl = level_for_xp("total", new_total)
 
-    updated = {
-        "_id": doc_id,
+    fields = {
         "type": "member",
         "user_id": user_id,
         "chat_xp": new_chat,
@@ -953,16 +874,39 @@ async def _apply_xp_delta(
         "updated_at": now_ts,
     }
 
-    await col.replace_one({"_id": doc_id}, updated, upsert=True)
+    await col.update_one({"_id": doc_id}, {"$set": fields}, upsert=True)
+    level_changed = new_c_lvl != old_c_lvl or new_v_lvl != old_v_lvl or new_t_lvl != old_t_lvl
+    return {"_id": doc_id, **fields}, level_changed
 
-    if member is not None and (new_c_lvl != old_c_lvl or new_v_lvl != old_v_lvl or new_t_lvl != old_t_lvl):
-        await sync_member_rewards(member, updated)
+
+async def _apply_xp_delta(
+    user_id: int,
+    chat_delta: int = 0,
+    voice_delta: int = 0,
+    msg_delta: int = 0,
+    voice_ms_delta: int = 0,
+    voice_progress_ms: int | None = None,
+    member: discord.Member | None = None,
+) -> dict | None:
+    """Apply XP/stat deltas under per-member lock and sync reward roles after releasing lock."""
+    async with _xp_locks[user_id]:
+        updated, level_changed = await _apply_xp_delta_unlocked(
+            user_id=user_id,
+            chat_delta=chat_delta,
+            voice_delta=voice_delta,
+            msg_delta=msg_delta,
+            voice_ms_delta=voice_ms_delta,
+            voice_progress_ms=voice_progress_ms,
+        )
+
+    if member is not None and level_changed:
+        await sync_member_rewards(member)
 
     return updated
 
 
 async def recalculate_all_levels() -> int:
-    """Recalculate stored levels for all members after a curve change."""
+    """Recalculate stored levels for all members after a curve change without clobbering concurrent XP writes."""
     col = _col()
     if col is None:
         return 0
@@ -972,10 +916,13 @@ async def recalculate_all_levels() -> int:
     async for doc in col.find({"type": "member"}, {"_id": 1, "chat_xp": 1, "voice_xp": 1}):
         c_xp = int(doc.get("chat_xp", 0))
         v_xp = int(doc.get("voice_xp", 0))
-        t_xp = c_xp + v_xp
+        t_xp = min(MAX_XP_CAP, c_xp + v_xp)
+        filt: dict = {"_id": doc["_id"]}
+        filt["chat_xp"] = doc["chat_xp"] if "chat_xp" in doc else {"$exists": False}
+        filt["voice_xp"] = doc["voice_xp"] if "voice_xp" in doc else {"$exists": False}
         batch.append(
             UpdateOne(
-                {"_id": doc["_id"]},
+                filt,
                 {
                     "$set": {
                         "total_xp": t_xp,
@@ -1744,6 +1691,8 @@ async def admin_modify_xp(member: discord.Member, category: str, delta: int) -> 
     col = _col()
     if col is None:
         return False, "MongoDB is not connected."
+    if abs(int(delta)) > MAX_ADMIN_XP_ADJUST:
+        return False, f"XP adjustment cannot exceed {MAX_ADMIN_XP_ADJUST:,} at once."
 
     if category == "chat":
         updated = await _apply_xp_delta(member.id, chat_delta=delta, member=member)
@@ -1770,31 +1719,37 @@ async def admin_reset_xp(member: discord.Member, category: str) -> tuple[bool, s
 
     doc_id = _user_doc_id(member.id)
     if category == "all":
-        await col.delete_one({"_id": doc_id})
-        _voice_pending.pop(member.id, None)
-        await sync_member_rewards(member, {"total_level": 0, "chat_level": 0, "voice_level": 0})
+        async with _xp_locks[member.id]:
+            await col.delete_one({"_id": doc_id})
+            _voice_pending.pop(member.id, None)
+        await sync_member_rewards(member)
         return True, f"Reset **all** Chat & Voice XP stats for {member.mention}."
 
-    existing = await col.find_one({"_id": doc_id})
-    if not existing:
-        return True, f"{member.mention} has no saved XP to reset."
+    need_sync = False
+    async with _xp_locks[member.id]:
+        existing = await col.find_one({"_id": doc_id})
+        if not existing:
+            return True, f"{member.mention} has no saved XP to reset."
 
-    if category == "chat":
-        await _apply_xp_delta(
-            member.id,
-            chat_delta=-int(existing.get("chat_xp", 0)),
-            msg_delta=-int(existing.get("total_messages", 0)),
-            member=member,
-        )
-    else:
-        _voice_pending.pop(member.id, None)
-        await _apply_xp_delta(
-            member.id,
-            voice_delta=-int(existing.get("voice_xp", 0)),
-            voice_ms_delta=-int(existing.get("voice_ms", 0)),
-            voice_progress_ms=0,
-            member=member,
-        )
+        if category == "chat":
+            _, need_sync = await _apply_xp_delta_unlocked(
+                member.id,
+                chat_delta=-int(existing.get("chat_xp", 0)),
+                msg_delta=-int(existing.get("total_messages", 0)),
+                existing=existing,
+            )
+        else:
+            _voice_pending.pop(member.id, None)
+            _, need_sync = await _apply_xp_delta_unlocked(
+                member.id,
+                voice_delta=-int(existing.get("voice_xp", 0)),
+                voice_ms_delta=-int(existing.get("voice_ms", 0)),
+                voice_progress_ms=0,
+                existing=existing,
+            )
+
+    if need_sync:
+        await sync_member_rewards(member)
     return True, f"Reset **{category.title()} XP** for {member.mention}."
 
 
@@ -1857,21 +1812,17 @@ async def update_xp_curve(
     if col is None:
         return False, "MongoDB is not connected."
 
-    if curve_type == "custom":
-        if not formula:
-            return False, "Provide a `formula` when using `custom` (e.g. `5 * level^2 + 50 * level + 100`)."
-        ok, err = validate_custom_formula(formula)
-        if not ok:
-            return False, err
+    if curve_type == "custom" and not formula:
+        return False, "Provide a `formula` when using `custom` (e.g. `5 * level^2 + 50 * level + 100`)."
 
     curves = copy.deepcopy(_curves_cache)
     targets = ["total", "chat", "voice"] if category == "all" else [category]
 
     for key in targets:
         old = curves.get(key, {})
-        ml = max(1, min(1000, int(max_level if max_level is not None else old.get("max_level", 100))))
+        ml = max(1, min(1000, int(max_level if max_level is not None else (old.get("max_level") or 100))))
         if curve_type == "linear":
-            curves[key] = {
+            candidate = {
                 "type": "linear",
                 "base": float(param_a if param_a is not None else 100),
                 "step": float(param_b if param_b is not None else 50),
@@ -1879,24 +1830,26 @@ async def update_xp_curve(
             }
         elif curve_type == "exponential":
             rate = float(param_b if param_b is not None else 1.25)
-            if rate <= 1.0 or rate > 5.0:
-                return False, "Exponential `param_b` (rate) must be between 1.01 and 5.0."
-            curves[key] = {
+            candidate = {
                 "type": "exponential",
                 "base": float(param_a if param_a is not None else 100),
                 "rate": rate,
                 "max_level": ml,
             }
         elif curve_type == "custom":
-            curves[key] = {"type": "custom", "formula": formula.strip(), "max_level": ml}
+            candidate = {"type": "custom", "formula": formula.strip(), "max_level": ml}
         else:  # polynomial
-            curves[key] = {
+            candidate = {
                 "type": "polynomial",
                 "a": float(param_a if param_a is not None else 5),
                 "b": float(param_b if param_b is not None else 50),
                 "c": float(param_c if param_c is not None else 100),
                 "max_level": ml,
             }
+        ok, err = validate_curve(candidate)
+        if not ok:
+            return False, err
+        curves[key] = candidate
 
     await col.replace_one({"_id": "curves"}, curves, upsert=True)
     await reload_leveling_cache()
@@ -2117,7 +2070,7 @@ def _compute_reward_plan(guild: discord.Guild, member: discord.Member, levels: d
     for rid in desired_ids - current_ids:
         role = guild.get_role(rid)
         ok, _ = _is_role_manageable(guild, role)
-        if ok and role is not None:
+        if ok and role is not None and not is_privileged_role(role):
             to_add.append(role)
 
     for rid in (managed_ids - desired_ids) & current_ids:
@@ -2187,6 +2140,8 @@ async def update_level_reward(
             return False, "To add a reward, provide `category`, `level`, and `role`."
         if level < 1:
             return False, "Milestone `level` must be at least 1."
+        if is_privileged_role(role):
+            return False, f"Cannot use {role.mention} as a level reward because it has privileged or moderation permissions."
         ok, err = _is_role_manageable(guild, role)
         if not ok:
             return False, err

@@ -86,6 +86,8 @@ async def start_bot_bridge(client) -> None:
     from bot_functions.persona import reload_persona_interval, rotate_presence
     from bot_functions.rank_card import _bg_cache, generate_rank_card_file
     from bot_functions.server_watcher import reload_watcher_config
+    from shared_functions.curves import MAX_ADMIN_XP_ADJUST
+    from shared_functions.roles import is_privileged_role
     from shared_functions.state import get_system_snapshot
 
     _started_at = time.time()
@@ -140,6 +142,7 @@ async def start_bot_bridge(client) -> None:
                 "id": str(r.id),
                 "name": r.name,
                 "can": assignable,
+                "privileged": is_privileged_role(r),
                 "color": f"#{r.color.value:06x}" if r.color.value else "",
             })
 
@@ -270,6 +273,11 @@ async def start_bot_bridge(client) -> None:
                 mode = str(payload.get("mode", "add"))
                 track = str(payload.get("track", "chat"))
                 amount = int(payload.get("amount", 0))
+                if mode != "reset" and not (1 <= abs(amount) <= MAX_ADMIN_XP_ADJUST):
+                    return web.json_response({
+                        "ok": False,
+                        "message": f"XP adjustment must be between 1 and {MAX_ADMIN_XP_ADJUST:,}.",
+                    })
                 member = guild.get_member(uid) or await guild.fetch_member(uid)
                 if mode == "reset":
                     ok, msg = await admin_reset_xp(member, track)

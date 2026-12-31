@@ -29,8 +29,29 @@ from shared_functions.bridge import (
     invalidate_guild_cache,
     notify_bot_reload,
 )
+from shared_functions.curves import MAX_ADMIN_XP_ADJUST, validate_curve
 from shared_functions.database import get_db
 from shared_functions.state import derive_role_menu_state
+
+
+class InputError(ValueError):
+    """Raised when a user-supplied Web UI form value is invalid or out of bounds."""
+
+
+def num(raw: Any, name: str, lo: int | float, hi: int | float, cast=int):
+    """Parse a numeric form input, rejecting blanks, non-numbers, nan/inf, and out-of-range values."""
+    if raw is None:
+        raise InputError(f"{name} must be a number.")
+    text = str(raw).strip()
+    if not text:
+        raise InputError(f"{name} must be a number.")
+    try:
+        v = cast(text)
+    except (ValueError, OverflowError):
+        raise InputError(f"{name} must be a number.")
+    if not (lo <= v <= hi):  # also rejects nan and inf
+        raise InputError(f"{name} must be between {lo} and {hi}.")
+    return v
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 BG_STORAGE_DIR = BASE_DIR / "data" / "rank_backgrounds"
@@ -461,7 +482,7 @@ async def get_guild_directory(force: bool = False) -> dict[str, Any]:
         "voice_channels": [c for c in channels if c["type"] in ("voice", "stage_voice")],
         "categories": [c for c in channels if c["type"] == "category"],
         "roles": roles,
-        "assignable_roles": [r for r in roles if r.get("can")],
+        "assignable_roles": [r for r in roles if r.get("can") and not r.get("privileged")],
         "people": people,
         "member_ids": live_member_ids,
     }
@@ -734,21 +755,41 @@ async def toggle_xp_track(track: str, enabled: bool) -> tuple[bool, str]:
     return True, f"{track.title()} XP {state_word}."
 
 
+async def _validate_safe_role(role_id: str) -> tuple[bool, str]:
+    """Verify on the server side that a role exists, is assignable by the bot, and is not privileged."""
+    if not str(role_id).isdigit():
+        return False, "Select a valid role."
+    live = await fetch_bot_guild()
+    if live is None:
+        return False, "Bot service is offline — role permissions cannot be verified right now."
+    rid_str = str(role_id)
+    role = next((r for r in (live.get("roles") or []) if str(r.get("id")) == rid_str), None)
+    if role is None:
+        return False, "Selected role was not found in the server."
+    if not role.get("can"):
+        return False, f"Bot cannot assign @{role.get('name', rid_str)} (check role hierarchy and Manage Roles)."
+    if role.get("privileged"):
+        return False, f"Cannot use @{role.get('name', rid_str)} because it has privileged or moderation permissions."
+    return True, "OK"
+
+
 async def save_leveling_config(payload: dict[str, Any]) -> tuple[bool, str]:
     db = get_db()
     if db is None:
         return False, "MongoDB is not connected."
 
-    min_xp = max(1, int(payload.get("min_xp", 10)))
-    max_xp = max(min_xp, int(payload.get("max_xp", min_xp)))
-    cooldown_sec = max(0, min(86400, int(payload.get("cooldown_sec", 60))))
-    min_length = max(0, min(4000, int(payload.get("min_length", 0))))
-    xp_per_interval = max(1, int(payload.get("xp_per_interval", 10)))
-    interval_sec = max(0, min(60, int(payload.get("interval_sec", 60))))
+    min_xp = num(payload["min_xp"] if "min_xp" in payload else 10, "Min chat XP", 1, 100000, int)
+    max_xp = num(payload["max_xp"] if "max_xp" in payload else min_xp, "Max chat XP", 1, 100000, int)
+    if max_xp < min_xp:
+        raise InputError("Max chat XP must be greater than or equal to Min chat XP.")
+    cooldown_sec = num(payload["cooldown_sec"] if "cooldown_sec" in payload else 60, "Chat cooldown", 0, 86400, int)
+    min_length = num(payload["min_length"] if "min_length" in payload else 0, "Minimum message length", 0, 4000, int)
+    xp_per_interval = num(payload["xp_per_interval"] if "xp_per_interval" in payload else 10, "Voice XP per interval", 1, 100000, int)
+    interval_sec = num(payload["interval_sec"] if "interval_sec" in payload else 60, "Voice interval", 0, 60, int)
     display_mode = payload.get("display_mode", "chat_voice")
     if display_mode not in ("chat_voice", "overall"):
         display_mode = "chat_voice"
-    retention_days = max(28, min(1825, int(payload.get("retention_days", 365))))
+    retention_days = num(payload["retention_days"] if "retention_days" in payload else 365, "Retention days", 28, 1825, int)
 
     def _to_int_list(vals) -> list[int]:
         return [int(v) for v in (vals or []) if str(v).isdigit()]
@@ -790,26 +831,31 @@ async def save_curve(track: str, payload: dict[str, Any]) -> tuple[bool, str]:
     if ctype not in ("polynomial", "linear", "exponential", "custom"):
         return False, "Invalid curve type."
 
-    limit_val = int(payload.get("limit") or 0)
+    raw_limit = str(payload.get("limit", "")).strip()
+    limit_val = num(raw_limit, "Level limit", 0, 100000, int) if raw_limit else 0
     curve_doc: dict[str, Any] = {
         "type": ctype,
         "max_level": limit_val if limit_val > 0 else None,
         "level_limit": limit_val if limit_val > 0 else None,
     }
     if ctype == "polynomial":
-        curve_doc["a"] = float(payload.get("a", 5))
-        curve_doc["b"] = float(payload.get("b", 50))
-        curve_doc["c"] = float(payload.get("c", 100))
+        curve_doc["a"] = num(payload["a"] if "a" in payload else 5, "Polynomial a", -1e9, 1e9, float)
+        curve_doc["b"] = num(payload["b"] if "b" in payload else 50, "Polynomial b", -1e9, 1e9, float)
+        curve_doc["c"] = num(payload["c"] if "c" in payload else 100, "Polynomial c", -1e9, 1e9, float)
     elif ctype == "linear":
-        curve_doc["base"] = float(payload.get("base", 100))
-        curve_doc["step"] = float(payload.get("step", 50))
+        curve_doc["base"] = num(payload["base"] if "base" in payload else 100, "Linear base", -1e9, 1e9, float)
+        curve_doc["step"] = num(payload["step"] if "step" in payload else 50, "Linear step", -1e9, 1e9, float)
     elif ctype == "exponential":
-        curve_doc["base"] = float(payload.get("base", 100))
-        curve_doc["rate"] = max(1.01, float(payload.get("rate", 1.25)))
+        curve_doc["base"] = num(payload["base"] if "base" in payload else 100, "Exponential base", 1.0, 1e9, float)
+        curve_doc["rate"] = num(payload["rate"] if "rate" in payload else 1.25, "Exponential rate", 1.01, 5.0, float)
     else:
         curve_doc["formula"] = str(payload.get("formula", "")).strip()[:180]
         if not curve_doc["formula"]:
             return False, "Custom formula cannot be empty."
+
+    ok_curve, err_curve = validate_curve(curve_doc)
+    if not ok_curve:
+        raise InputError(err_curve)
 
     tracks = ["total", "chat", "voice"] if track == "all" else [track if track in ("total", "chat", "voice") else "total"]
     await db["leveling"].update_one(
@@ -841,7 +887,7 @@ async def save_stacking(role_stacking: str, event_stacking: str) -> tuple[bool, 
     return True, "Stacking policies saved."
 
 
-async def save_role_multiplier(role_id: str, chat_mult: float, voice_mult: float, remove: bool = False) -> tuple[bool, str]:
+async def save_role_multiplier(role_id: str, chat_mult: Any, voice_mult: Any, remove: bool = False) -> tuple[bool, str]:
     db = get_db()
     if db is None:
         return False, "MongoDB is not connected."
@@ -851,9 +897,11 @@ async def save_role_multiplier(role_id: str, chat_mult: float, voice_mult: float
         await db["leveling"].update_one({"_id": "multipliers"}, {"$unset": {f"roles.{role_id}": ""}})
         msg = "Role multiplier removed."
     else:
+        chat_val = num(chat_mult, "Chat multiplier", 0.0, 100.0, float)
+        voice_val = num(voice_mult, "Voice multiplier", 0.0, 100.0, float)
         await db["leveling"].update_one(
             {"_id": "multipliers"},
-            {"$set": {f"roles.{role_id}": {"chat": max(0.0, min(100.0, chat_mult)), "voice": max(0.0, min(100.0, voice_mult))}}},
+            {"$set": {f"roles.{role_id}": {"chat": chat_val, "voice": voice_val}}},
             upsert=True,
         )
         msg = "Role multiplier saved."
@@ -883,27 +931,28 @@ async def save_event_multiplier(payload: dict[str, Any], remove: bool = False) -
         if isinstance(raw_overrides, str) and raw_overrides.strip():
             try:
                 loaded = json.loads(raw_overrides)
-                if isinstance(loaded, list):
-                    for item in loaded:
-                        if not isinstance(item, dict):
-                            continue
-                        rid = str(item.get("role_id", "")).strip()
-                        if not rid.isdigit():
-                            continue
-                        val = max(0.0, min(100.0, float(item.get("multiplier", 1.0))))
-                        parsed_overrides[rid] = val
-                elif isinstance(loaded, dict):
-                    for rid, val in loaded.items():
-                        rid_s = str(rid).strip()
-                        if not rid_s.isdigit():
-                            continue
-                        parsed_overrides[rid_s] = max(0.0, min(100.0, float(val)))
-            except (ValueError, TypeError):
-                pass
+            except ValueError:
+                raise InputError("Role overrides must be valid JSON.")
+            if isinstance(loaded, list):
+                for item in loaded:
+                    if not isinstance(item, dict):
+                        continue
+                    rid = str(item.get("role_id", "")).strip()
+                    if not rid.isdigit():
+                        continue
+                    val = num(item.get("multiplier", 1.0), "Role override multiplier", 0.0, 100.0, float)
+                    parsed_overrides[rid] = val
+            elif isinstance(loaded, dict):
+                for rid, val in loaded.items():
+                    rid_s = str(rid).strip()
+                    if not rid_s.isdigit():
+                        continue
+                    parsed_overrides[rid_s] = num(val, "Role override multiplier", 0.0, 100.0, float)
 
+        ev_mult = num(payload["multiplier"] if "multiplier" in payload else 2.0, "Event multiplier", 0.1, 100.0, float)
         new_entry = {
             "name": name,
-            "multiplier": max(0.1, min(100.0, float(payload.get("multiplier", 2.0)))),
+            "multiplier": ev_mult,
             "categories": categories,
             "start": str(payload.get("start", "")).replace("T", " "),
             "end": str(payload.get("end", "")).replace("T", " "),
@@ -946,7 +995,7 @@ async def save_rewards_settings(enabled: bool, mode: str) -> tuple[bool, str]:
 
 async def save_milestone(
     track: str,
-    level: int,
+    level: Any,
     role_id: str = "",
     remove: bool = False,
     original_track: str = "",
@@ -955,14 +1004,16 @@ async def save_milestone(
     db = get_db()
     if db is None:
         return False, "MongoDB is not connected."
+    lvl_int = num(level, "Milestone level", 1, 100000, int)
     doc = await db["leveling"].find_one({"_id": "rewards"}) or copy.deepcopy(DEFAULT_XP_REWARDS)
     roles_list = list(doc.get("roles") or [])
     if remove:
-        roles_list = [r for r in roles_list if not (str(r.get("category")) == track and int(r.get("level", 0)) == level)]
-        msg = f"Removed {track} Lv {level} reward."
+        roles_list = [r for r in roles_list if not (str(r.get("category")) == track and int(r.get("level", 0)) == lvl_int)]
+        msg = f"Removed {track} Lv {lvl_int} reward."
     else:
-        if not str(role_id).isdigit():
-            return False, "Select a valid assignable role."
+        ok_role, err_role = await _validate_safe_role(role_id)
+        if not ok_role:
+            return False, err_role
         rid_int = int(role_id)
         is_edit = bool(original_track and original_level is not None)
         roles_list = [
@@ -971,12 +1022,12 @@ async def save_milestone(
                 (is_edit and str(r.get("category")) == original_track and int(r.get("level", 0)) == original_level)
                 or (
                     str(r.get("category")) == track
-                    and (int(r.get("level", 0)) == level or int(r.get("role_id", 0)) == rid_int)
+                    and (int(r.get("level", 0)) == lvl_int or int(r.get("role_id", 0)) == rid_int)
                 )
             )
         ]
-        roles_list.append({"category": track, "level": max(1, level), "role_id": rid_int})
-        msg = f"Updated {track} Lv {level} reward." if is_edit else f"Saved {track} Lv {level} reward."
+        roles_list.append({"category": track, "level": lvl_int, "role_id": rid_int})
+        msg = f"Updated {track} Lv {lvl_int} reward." if is_edit else f"Saved {track} Lv {lvl_int} reward."
     await db["leveling"].update_one({"_id": "rewards"}, {"$set": {"roles": roles_list}}, upsert=True)
     await notify_bot_reload("leveling")
     await record_activity("milestone", msg)
@@ -1054,6 +1105,9 @@ async def save_role_menu_item(
         items = [i for i in items if int(i.get("role_id", 0)) != rid_int]
         msg = "Role removed from menu."
     else:
+        ok_role, err_role = await _validate_safe_role(role_id)
+        if not ok_role:
+            return False, err_role
         updated = False
         new_item = {
             "role_id": rid_int,
@@ -1302,6 +1356,9 @@ async def save_self_role_menu_item(
         items = [i for i in items if int(i.get("role_id", 0)) != rid_int]
         msg = "Role removed from self-role menu."
     else:
+        ok_role, err_role = await _validate_safe_role(role_id)
+        if not ok_role:
+            return False, err_role, was_posted
         updated = False
         new_item = {
             "role_id": rid_int,
@@ -1416,18 +1473,19 @@ async def get_birthdays_bundle(
     }
 
 
-async def save_birthday_settings(channels: list[str], role_id: str, hour: int) -> tuple[bool, str]:
+async def save_birthday_settings(channels: list[str], role_id: str, hour: Any) -> tuple[bool, str]:
     db = get_db()
     if db is None:
         return False, "MongoDB is not connected."
+    hour_int = num(hour, "Birthday hour", 0, 23, int)
     clean_channels = [int(c) for c in channels if str(c).isdigit()]
     primary = clean_channels[0] if clean_channels else None
     role_int = int(role_id) if str(role_id).isdigit() else None
     col = db["birthday"]
     await col.update_one({"_id": "channel"}, {"$set": {"channel_id": primary, "channel_ids": clean_channels}}, upsert=True)
     await col.update_one({"_id": "role"}, {"$set": {"role_id": role_int}}, upsert=True)
-    await col.update_one({"_id": "timer"}, {"$set": {"hour": int(hour) % 24, "minute": 0, "timezone": "IST"}}, upsert=True)
-    await record_activity("birthdays", f"Saved birthday config (hour={int(hour) % 24:02d}:00)")
+    await col.update_one({"_id": "timer"}, {"$set": {"hour": hour_int, "minute": 0, "timezone": "IST"}}, upsert=True)
+    await record_activity("birthdays", f"Saved birthday config (hour={hour_int:02d}:00)")
     return True, "Birthday settings saved."
 
 

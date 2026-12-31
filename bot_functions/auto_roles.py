@@ -5,6 +5,7 @@ import time
 import discord
 
 from shared_functions.database import get_db
+from shared_functions.roles import is_privileged_role
 from bot_functions.ui import (
     ACCENT_DANGER,
     ACCENT_MUTED,
@@ -202,6 +203,14 @@ async def add_menu_role(
     col = _get_collection(collection_name)
     if col is None:
         return False, "Database is not connected."
+
+    if role.is_default() or role.managed:
+        return False, "Cannot add @everyone or a managed integration role to a self-role menu."
+    if is_privileged_role(role):
+        return False, f"Cannot add {role.mention} because it has privileged or moderation permissions."
+    me = role.guild.me if role.guild else None
+    if me is None or not me.guild_permissions.manage_roles or role.position >= me.top_role.position:
+        return False, f"I cannot assign {role.mention} (make sure my highest role is above it and I have Manage Roles)."
 
     cleaned_emoji, emoji_err = _validate_emoji(emoji)
     if emoji_err:
@@ -652,6 +661,7 @@ async def handle_role_dropdown(interaction: discord.Interaction, collection_name
 
     added = []
     removed = []
+    blocked = []
 
     try:
         for role_id in menu_role_ids:
@@ -661,6 +671,9 @@ async def handle_role_dropdown(interaction: discord.Interaction, collection_name
 
             if role_id in selected_ids:
                 if role not in interaction.user.roles:
+                    if is_privileged_role(role):
+                        blocked.append(role.mention)
+                        continue
                     await interaction.user.add_roles(role, reason=f"Auto-role ({collection_name})")
                     added.append(role.mention)
             else:
@@ -678,8 +691,15 @@ async def handle_role_dropdown(interaction: discord.Interaction, collection_name
         lines.append(f"**Added:** {', '.join(added)}")
     if removed:
         lines.append(f"**Removed:** {', '.join(removed)}")
+    if blocked:
+        lines.append(f"**Blocked (privileged):** {', '.join(blocked)}")
     if not lines:
         return await interaction.followup.send(view=v2_info("No role changes made."), ephemeral=True)
+    if blocked and not added and not removed:
+        return await interaction.followup.send(
+            view=v2_error("That role has privileged permissions and can no longer be self-assigned."),
+            ephemeral=True,
+        )
 
     await interaction.followup.send(view=v2_success("\n".join(lines)), ephemeral=True)
 
@@ -774,6 +794,11 @@ async def handle_anniv_role_button(interaction: discord.Interaction, target_role
         if r.id in anniv_role_ids and r.id != target_role_id
     ]
     already_has = target_role in interaction.user.roles
+    if not already_has and is_privileged_role(target_role):
+        return await interaction.followup.send(
+            view=v2_error("That role has privileged permissions and can no longer be self-assigned."),
+            ephemeral=True,
+        )
 
     try:
         if other_roles:
@@ -1057,6 +1082,7 @@ class SelfRoleSelect(
 
         added: list[str] = []
         removed: list[str] = []
+        blocked: list[str] = []
         try:
             for role_id in menu_role_ids:
                 role = interaction.guild.get_role(role_id)
@@ -1064,6 +1090,9 @@ class SelfRoleSelect(
                     continue
                 if role_id in selected_ids:
                     if role not in interaction.user.roles:
+                        if is_privileged_role(role):
+                            blocked.append(role.mention)
+                            continue
                         await interaction.user.add_roles(role, reason=f"Self-role ({self.menu_id})")
                         added.append(role.mention)
                 else:
@@ -1081,8 +1110,15 @@ class SelfRoleSelect(
             lines.append(f"**Added:** {', '.join(added)}")
         if removed:
             lines.append(f"**Removed:** {', '.join(removed)}")
+        if blocked:
+            lines.append(f"**Blocked (privileged):** {', '.join(blocked)}")
         if not lines:
             return await interaction.followup.send(view=v2_info("No role changes made."), ephemeral=True)
+        if blocked and not added and not removed:
+            return await interaction.followup.send(
+                view=v2_error("That role has privileged permissions and can no longer be self-assigned."),
+                ephemeral=True,
+            )
         await interaction.followup.send(
             view=v2_success("\n".join(lines)),
             ephemeral=True,
@@ -1158,6 +1194,11 @@ class SelfRoleButton(
                     view=v2_success(f"Removed: {target_role.mention}"),
                     ephemeral=True,
                     allowed_mentions=discord.AllowedMentions.none(),
+                )
+            if not already_has and is_privileged_role(target_role):
+                return await interaction.followup.send(
+                    view=v2_error("That role has privileged permissions and can no longer be self-assigned."),
+                    ephemeral=True,
                 )
             if other_roles:
                 await interaction.user.remove_roles(*other_roles, reason=f"Self-role switch ({self.menu_id})")

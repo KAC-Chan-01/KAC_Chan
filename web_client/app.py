@@ -14,15 +14,18 @@ import re
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from dotenv import load_dotenv
 from fastapi import FastAPI, File, Form, Request, UploadFile
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import HTMLResponse, Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.templating import Jinja2Templates
 
 from shared_functions.bridge import call_bot_action, close_bridge_client, fetch_card_preview
+from shared_functions.curves import MAX_ADMIN_XP_ADJUST
 from shared_functions.database import close_db, connect_db
 from web_client import data
 
@@ -85,8 +88,27 @@ class _SelectiveGZipMiddleware:
         await self.gzip(scope, receive, send)
 
 
+ALLOWED_ORIGINS = {o.strip().rstrip("/") for o in os.getenv("WEB_ORIGINS", "").split(",") if o.strip()}
+
 app = FastAPI(title="KAC Chan Dashboard", lifespan=lifespan)
 app.add_middleware(_SelectiveGZipMiddleware, minimum_size=512)
+
+
+@app.middleware("http")
+async def _origin_check(request: Request, call_next):
+    if request.method not in ("GET", "HEAD", "OPTIONS"):
+        origin = request.headers.get("origin", "").strip().rstrip("/")
+        if ALLOWED_ORIGINS:
+            ok = origin in ALLOWED_ORIGINS
+        else:
+            ok = bool(origin) and urlsplit(origin).netloc == request.headers.get("host")
+        if not ok:
+            return Response(
+                "Blocked: unexpected origin",
+                status_code=403,
+                headers=_toast_headers("Request blocked: unexpected origin.", True),
+            )
+    return await call_next(request)
 
 
 @app.middleware("http")
@@ -95,6 +117,24 @@ async def _static_cache_headers(request: Request, call_next):
     if request.url.path.startswith("/static/") and response.status_code == 200:
         response.headers.setdefault("Cache-Control", "public, max-age=604800")
     return response
+
+
+@app.exception_handler(data.InputError)
+async def _handle_input_error(_request: Request, exc: data.InputError):
+    msg = str(exc) or "Invalid input."
+    return Response(msg, status_code=400, headers=_toast_headers(msg, True))
+
+
+@app.exception_handler(RequestValidationError)
+async def _handle_validation_error(_request: Request, exc: RequestValidationError):
+    errs = exc.errors()
+    if errs:
+        loc = " ".join(str(p) for p in errs[0].get("loc", ()) if p not in ("body", "query", "path"))
+        detail = errs[0].get("msg", "Invalid input")
+        msg = f"{loc}: {detail}" if loc else detail
+    else:
+        msg = "Invalid form input."
+    return Response(msg, status_code=422, headers=_toast_headers(msg, True))
 
 
 app.mount("/static", StaticFiles(directory=str(WEB_DIR / "static")), name="static")
@@ -280,7 +320,7 @@ async def action_save_levels(request: Request):
     payload = {
         "chat_enabled": form.get("chat_enabled") is not None,
         "min_xp": form.get("min_xp", 10),
-        "max_xp": form.get("max_xp", 10),
+        "max_xp": form["max_xp"] if "max_xp" in form else form.get("min_xp", 10),
         "cooldown_sec": form.get("cooldown_sec", 60),
         "min_length": form.get("min_length", 0),
         "duplicate_guard": form.get("duplicate_guard") is not None,
@@ -362,8 +402,8 @@ async def action_save_stack(request: Request, role_stacking: str = Form(...), ev
 async def action_save_boost_role(
     request: Request,
     role: str = Form(...),
-    chat: float = Form(1.0),
-    voice: float = Form(1.0),
+    chat: str = Form("1.0"),
+    voice: str = Form("1.0"),
     remove: str = Form(default=""),
 ):
     ok, msg = await data.save_role_multiplier(role, chat, voice, remove=bool(remove))
@@ -405,7 +445,7 @@ async def action_save_rewards(request: Request):
 async def action_save_milestone(
     request: Request,
     track: str = Form(...),
-    level: int = Form(...),
+    level: str = Form(...),
     role: str = Form(default=""),
     remove: str = Form(default=""),
     original_track: str = Form(default=""),
@@ -621,10 +661,11 @@ async def page_birthdays(request: Request):
 @app.post("/actions/birthdays/config", response_class=HTMLResponse)
 async def action_save_birthdays(request: Request):
     form = await request.form()
+    hour_raw = form["hour"] if "hour" in form else 0
     ok, msg = await data.save_birthday_settings(
         form.getlist("channels"),
         str(form.get("role", "")),
-        int(form.get("hour", 0)),
+        hour_raw,
     )
     return await _render_page(request, "birthdays", "partials/birthdays.html", await _birthdays_context(), toast=(msg, not ok))
 
@@ -682,10 +723,11 @@ async def action_adjust_member_xp(
     member: str = Form(...),
     mode: str = Form("add"),
     track: str = Form("chat"),
-    amount: int = Form(100),
+    amount: str = Form("100"),
     q: str = Form(default=""),
 ):
-    ok, msg = await call_bot_action("adjust_xp", {"user_id": member, "mode": mode, "track": track, "amount": amount})
+    amount_int = 0 if mode == "reset" else data.num(amount, "XP amount", 1, MAX_ADMIN_XP_ADJUST, int)
+    ok, msg = await call_bot_action("adjust_xp", {"user_id": member, "mode": mode, "track": track, "amount": amount_int})
     if ok:
         await data.record_activity("adjust", msg)
     return await _render_page(request, "members", "partials/members.html", await _member_page_context(member, q), toast=(msg, not ok))
