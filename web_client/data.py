@@ -268,11 +268,80 @@ def _days_until_birthday(day: int, month: int) -> int:
     return (target - today).days
 
 
+_db_storage_cache: dict[str, Any] | None = None
+_db_storage_ts: float = 0.0
+_DB_STORAGE_TTL = 15.0
+
+
+async def get_db_storage_stats() -> dict[str, Any]:
+    """Return live MongoDB storage stats with a 15s cache and urgency level."""
+    global _db_storage_cache, _db_storage_ts
+    now = time.monotonic()
+    if _db_storage_cache is not None and (now - _db_storage_ts) < _DB_STORAGE_TTL:
+        return _db_storage_cache
+
+    try:
+        quota_mb = max(1.0, float(os.getenv("MONGO_QUOTA_MB", "512") or 512))
+    except ValueError:
+        quota_mb = 512.0
+
+    fallback = {
+        "available": False,
+        "used_mb": 0.0,
+        "data_mb": 0.0,
+        "quota_mb": int(quota_mb) if quota_mb.is_integer() else round(quota_mb, 1),
+        "pct": 0.0,
+        "objects": 0,
+        "collections": 0,
+        "tone": "muted",
+        "label": "Unavailable",
+    }
+    db = get_db()
+    if db is None:
+        _db_storage_cache = fallback
+        _db_storage_ts = now
+        return fallback
+
+    try:
+        stats = await db.command("dbStats")
+        storage_bytes = int(stats.get("storageSize", 0) or 0)
+        index_bytes = int(stats.get("indexSize", 0) or 0)
+        total_bytes = int(stats.get("totalSize", 0) or 0) or (storage_bytes + index_bytes)
+        data_bytes = int(stats.get("dataSize", 0) or 0)
+        used_mb = round(total_bytes / (1024 * 1024), 2)
+        data_mb = round(data_bytes / (1024 * 1024), 2)
+        pct = round(min(100.0, (used_mb / quota_mb) * 100.0), 1)
+        if pct >= 90.0:
+            tone, label = "red", "Almost full"
+        elif pct >= 70.0:
+            tone, label = "gold", "Needs attention"
+        else:
+            tone, label = "mint", "All good"
+        result = {
+            "available": True,
+            "used_mb": used_mb,
+            "data_mb": data_mb,
+            "quota_mb": int(quota_mb) if quota_mb.is_integer() else round(quota_mb, 1),
+            "pct": pct,
+            "objects": int(stats.get("objects", 0) or 0),
+            "collections": int(stats.get("collections", 0) or 0),
+            "tone": tone,
+            "label": label,
+        }
+    except Exception:
+        result = fallback
+
+    _db_storage_cache = result
+    _db_storage_ts = now
+    return result
+
+
 async def get_shell_context(operator: str = "Admin") -> dict[str, Any]:
     """Lightweight context needed by the header, nav, and live SSE status."""
     health = await fetch_bot_health()
     db = get_db()
     db_ok = db is not None
+    db_storage = await get_db_storage_stats()
 
     if health:
         status = health.get("status") or {}
@@ -316,6 +385,7 @@ async def get_shell_context(operator: str = "Admin") -> dict[str, Any]:
         "status": status,
         "commands": commands,
         "db_connected": db_ok,
+        "db_storage": db_storage,
     }
 
 

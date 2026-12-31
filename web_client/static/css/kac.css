@@ -512,7 +512,23 @@ img.face { object-fit: cover; background: #272833; }
 .mint { --tone: #86e4c9; }
 .pink { --tone: #ffa2cb; }
 .gold { --tone: #f5c479; }
+.red { --tone: #ff7b8a; }
 .muted { --tone: #c0c9da; }
+
+.storage-bar {
+  margin-top: 6px;
+  height: 5px;
+  width: 100%;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+.storage-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--tone, #86e4c9);
+  transition: width 0.35s ease, background-color 0.35s ease;
+}
 
 .birthday .badge { text-align: center; min-width: 82px; }
 .rank b { width: 92px; text-align: right; font-variant-numeric: tabular-nums; }

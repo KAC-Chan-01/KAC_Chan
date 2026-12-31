@@ -151,6 +151,7 @@ async def sse_events(request: Request):
                     "voice_active": shell["voice"].get("active_sessions", 0),
                     "voice_pending": shell["voice"].get("pending_flushes", 0),
                     "status": shell["status"],
+                    "db_storage": shell["db_storage"],
                 }
                 yield f"event: status\ndata: {json.dumps(payload)}\n\n"
                 await asyncio.sleep(5)

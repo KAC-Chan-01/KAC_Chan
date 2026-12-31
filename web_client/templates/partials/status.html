@@ -62,6 +62,24 @@
     </div>
     <div class="row">
       <div class="grow">
+        <strong>MongoDB storage</strong>
+        <small x-text="dbStorage.available ? (dbStorage.used_mb.toFixed(2) + ' MB / ' + dbStorage.quota_mb + ' MB (' + dbStorage.pct + '%) · ' + dbStorage.objects.toLocaleString() + ' docs') : 'Unavailable'">
+          {% if shell.db_storage.available %}
+          {{ '%.2f'|format(shell.db_storage.used_mb) }} MB / {{ shell.db_storage.quota_mb }} MB ({{ shell.db_storage.pct }}%) · {{ '{:,}'.format(shell.db_storage.objects) }} docs
+          {% else %}
+          Unavailable
+          {% endif %}
+        </small>
+        <div class="storage-bar" x-show="dbStorage.available">
+          <div class="storage-fill" :class="dbStorage.tone" :style="'width:' + Math.max(2, dbStorage.pct) + '%'"></div>
+        </div>
+      </div>
+      <span class="badge {{ shell.db_storage.tone }}" :class="'badge ' + (dbStorage.tone || 'muted')" x-text="dbStorage.label">
+        {{ shell.db_storage.label }}
+      </span>
+    </div>
+    <div class="row">
+      <div class="grow">
         <strong>Mode</strong>
         <small>{{ 'Live · Bot bridge + MongoDB' if shell.connected else 'MongoDB direct · Bot service offline' }}</small>
       </div>

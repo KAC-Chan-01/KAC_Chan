@@ -10,7 +10,7 @@
   <script>
     tailwind.config = { corePlugins: { preflight: false } };
   </script>
-  <link rel="stylesheet" href="/static/css/kac.css?v=2">
+  <link rel="stylesheet" href="/static/css/kac.css?v=3">
   <script src="https://unpkg.com/htmx.org@2.0.4"></script>
   <script defer src="https://unpkg.com/alpinejs@3.14.8/dist/cdn.min.js"></script>
 </head>
@@ -18,7 +18,8 @@
   uptimeSec: {{ shell.uptime_sec }},
   connected: {{ 'true' if shell.connected else 'false' }},
   latency: {{ shell.latency if shell.latency is not none else 'null' }},
-  voiceActive: {{ shell.voice.active_sessions or 0 }}
+  voiceActive: {{ shell.voice.active_sessions or 0 }},
+  dbStorage: {{ shell.db_storage | tojson | forceescape }}
 })" x-init="init()">
 
   <div class="htmx-indicator-bar" aria-hidden="true"></div>
@@ -110,6 +111,7 @@
         connected: initial.connected,
         latency: initial.latency,
         voiceActive: initial.voiceActive || 0,
+        dbStorage: initial.dbStorage || { available: false, used_mb: 0, data_mb: 0, quota_mb: 512, pct: 0, objects: 0, collections: 0, tone: 'muted', label: 'Unavailable' },
         toastVisible: false,
         toastText: "",
         toastError: false,
@@ -137,6 +139,7 @@
                 this.latency = d.latency;
                 this.uptimeSec = d.uptime_sec || 0;
                 this.voiceActive = d.voice_active || 0;
+                if (d.db_storage) this.dbStorage = d.db_storage;
               } catch (_) {}
             });
           } catch (_) {}
