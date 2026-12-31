@@ -518,10 +518,23 @@ async def build_birthday_calendar(guild: discord.Guild, within_days: int = 30) -
     within_days = max(1, min(365, int(within_days)))
     now_utc = await get_utc_now()
 
+    if guild is not None and not guild.chunked:
+        try:
+            await guild.chunk(cache=True)
+        except Exception:
+            pass
+
     upcoming = []
     for uid_str, data in entries.items():
         if data.get("privacy", False):
             continue
+        if not str(uid_str).isdigit():
+            continue
+        uid_int = int(uid_str)
+        if guild is not None:
+            member = guild.get_member(uid_int)
+            if member is None or member.bot:
+                continue
         day, month = int(data["day"]), int(data["month"])
         user_tz = _resolve_tz(data.get("timezone"))
         now_local = now_utc.astimezone(user_tz)
@@ -531,7 +544,7 @@ async def build_birthday_calendar(guild: discord.Guild, within_days: int = 30) -
             next_bday = _effective_date(day, month, now_local.year, tz=user_tz)
             if next_bday < today_floor:
                 next_bday = _effective_date(day, month, now_local.year + 1, tz=user_tz)
-            upcoming.append((away, int(next_bday.timestamp()), int(uid_str)))
+            upcoming.append((away, int(next_bday.timestamp()), uid_int))
 
     upcoming.sort()
     title = f"## {EMOJI_BIRTHDAY} Upcoming Birthdays (Next {within_days} Days)"

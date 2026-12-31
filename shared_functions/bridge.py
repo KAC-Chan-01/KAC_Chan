@@ -79,6 +79,7 @@ async def start_bot_bridge(client) -> None:
         recalculate_all_levels,
         reload_leveling_cache,
         sync_all_rewards,
+        sync_member_presence,
     )
     from bot_functions.persona import reload_persona_interval, rotate_presence
     from bot_functions.rank_card import _bg_cache, generate_rank_card_file
@@ -139,6 +140,12 @@ async def start_bot_bridge(client) -> None:
                 "can": assignable,
                 "color": f"#{r.color.value:06x}" if r.color.value else "",
             })
+
+        if not guild.chunked:
+            try:
+                await guild.chunk(cache=True)
+            except Exception:
+                pass
 
         people: dict[str, dict[str, str]] = {}
         for m in guild.members:
@@ -244,6 +251,12 @@ async def start_bot_bridge(client) -> None:
                 ok, msg = await sync_all_rewards(guild)
                 clean_msg = " ".join(line.strip() for line in msg.replace("**", "").splitlines() if line.strip())
                 return web.json_response({"ok": ok, "message": clean_msg})
+
+            if action == "sync_members":
+                if guild is None:
+                    return web.json_response({"ok": False, "message": "Guild not available."})
+                ok, msg, stats = await sync_member_presence(guild)
+                return web.json_response({"ok": ok, "message": msg, "stats": stats})
 
             if action == "recalculate_curves":
                 await reload_leveling_cache()

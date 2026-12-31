@@ -848,6 +848,19 @@ async def retention_cleanup_loop() -> None:
     await purge_expired_left_members()
 
 
+@tasks.loop(minutes=30)
+async def member_presence_sync_loop() -> None:
+    if _voice_client is None or not _voice_client.is_ready():
+        return
+    for guild in _voice_client.guilds:
+        try:
+            ok, msg, stats = await sync_member_presence(guild)
+            if ok and (stats.get("marked_left") or stats.get("restored")):
+                print(f"[SYNC] {msg}")
+        except Exception as exc:
+            print(f"[SYNC] Background member presence sync failed for {guild.id}: {exc}")
+
+
 def start_voice_xp_loop(client: discord.Client) -> None:
     """Seed anyone already in voice channels and start the 15-second voice XP loop."""
     global _voice_client
@@ -871,7 +884,9 @@ def start_voice_xp_loop(client: discord.Client) -> None:
         _sync_voice_engine_state()
     if not retention_cleanup_loop.is_running():
         retention_cleanup_loop.start()
-        print(f"[XP] Started voice XP loop (tick={VOICE_TICK_SECONDS}s, seeded={seeded} active VC member(s)).")
+    if not member_presence_sync_loop.is_running():
+        member_presence_sync_loop.start()
+        print(f"[XP] Started voice XP loop (tick={VOICE_TICK_SECONDS}s, seeded={seeded} active VC member(s)) & background member presence sync (30m).")
 
 
 # ==============================================================================
@@ -989,19 +1004,105 @@ def _format_voice_time(ms: int) -> str:
     return f"{mins}m"
 
 
-def _in_server_query(guild: discord.Guild | None) -> dict:
+async def ensure_guild_members_loaded(guild: discord.Guild | None) -> set[int]:
+    """Ensure the guild member cache is chunked and return all current non-bot member IDs."""
+    if guild is None:
+        return set()
+    if not guild.chunked:
+        try:
+            await guild.chunk(cache=True)
+        except Exception as exc:
+            print(f"[XP] Could not chunk guild members for {guild.id}: {exc}")
+    return {m.id for m in guild.members if not m.bot}
+
+
+def _in_server_query(guild: discord.Guild | None, present_ids: set[int] | None = None) -> dict:
     """Return a MongoDB filter matching only non-bot members currently in the server."""
     query: dict = {"type": "member", "left_at": None}
-    if guild is not None and guild.members:
+    if present_ids is not None:
+        if present_ids:
+            query["user_id"] = {"$in": list(present_ids)}
+    elif guild is not None and guild.members:
         query["user_id"] = {"$in": [m.id for m in guild.members if not m.bot]}
     return query
+
+
+async def sync_member_presence(guild: discord.Guild) -> tuple[bool, str, dict]:
+    """Reconcile MongoDB leveling member records against live Discord server membership.
+
+    Marks departed members with `left_at` (so leaderboards, rank lookups, and offline Web UI
+    views exclude them) and clears `left_at` for any present members who previously left.
+    """
+    col = _col()
+    if col is None:
+        return False, "MongoDB is not connected.", {}
+
+    present_ids = await ensure_guild_members_loaded(guild)
+    if not present_ids:
+        return False, "Could not load the server member list from Discord.", {}
+
+    now_ts = time.time()
+    ops: list[UpdateOne] = []
+    total_records = 0
+    in_server = 0
+    marked_left = 0
+    restored = 0
+    already_left = 0
+
+    async for doc in col.find({"type": "member"}, {"_id": 1, "user_id": 1, "left_at": 1}):
+        total_records += 1
+        uid_raw = doc.get("user_id")
+        if uid_raw is None:
+            continue
+        uid = int(uid_raw)
+        has_left = doc.get("left_at") is not None
+        if uid in present_ids:
+            in_server += 1
+            if has_left:
+                restored += 1
+                ops.append(UpdateOne({"_id": doc["_id"]}, {"$unset": {"left_at": ""}}))
+        else:
+            if not has_left:
+                marked_left += 1
+                ops.append(UpdateOne({"_id": doc["_id"]}, {"$set": {"left_at": now_ts}}))
+            else:
+                already_left += 1
+
+        if len(ops) >= 500:
+            await col.bulk_write(ops, ordered=False)
+            ops.clear()
+
+    if ops:
+        await col.bulk_write(ops, ordered=False)
+
+    stats = {
+        "total_records": total_records,
+        "in_server": in_server,
+        "marked_left": marked_left,
+        "restored": restored,
+        "already_left": already_left,
+        "live_members": len(present_ids),
+    }
+    rec_word = "record" if total_records == 1 else "records"
+    mem_word = "member" if in_server == 1 else "members"
+    if marked_left == 0 and restored == 0:
+        msg = f"Checked {total_records:,} {rec_word} — all {in_server:,} active {mem_word} are already in sync."
+    else:
+        parts = [f"{in_server:,} in server"]
+        if marked_left:
+            parts.append(f"{marked_left:,} marked as left")
+        if restored:
+            parts.append(f"{restored:,} restored")
+        msg = f"Synced {total_records:,} {rec_word} — " + ", ".join(parts) + "."
+    return True, msg, stats
 
 
 async def _get_rank(field: str, xp: int, guild: discord.Guild | None = None) -> int:
     col = _col()
     if col is None:
         return 1
-    higher = await col.count_documents({**_in_server_query(guild), field: {"$gt": xp}})
+    present_ids = await ensure_guild_members_loaded(guild)
+    higher = await col.count_documents({**_in_server_query(guild, present_ids), field: {"$gt": xp}})
     return higher + 1
 
 
@@ -1021,7 +1122,8 @@ async def get_leaderboard_rank(
     if col is None:
         return None
     xp_field = _LEADERBOARD_FIELDS.get(category, _LEADERBOARD_FIELDS["total"])[0]
-    higher = await col.count_documents({**_in_server_query(guild), xp_field: {"$gt": xp}})
+    present_ids = await ensure_guild_members_loaded(guild)
+    higher = await col.count_documents({**_in_server_query(guild, present_ids), xp_field: {"$gt": xp}})
     return higher + 1
 
 
@@ -1232,7 +1334,8 @@ async def _fetch_leaderboard_page(
         return False, "MongoDB is not connected right now."
 
     xp_field, lvl_field, title = _LEADERBOARD_FIELDS.get(category, _LEADERBOARD_FIELDS["total"])
-    member_filter = _in_server_query(guild)
+    present_ids = await ensure_guild_members_loaded(guild)
+    member_filter = _in_server_query(guild, present_ids)
     total_users = await col.count_documents({**member_filter, xp_field: {"$gt": 0}})
     if total_users == 0:
         return True, {
@@ -2080,6 +2183,8 @@ async def sync_all_rewards(guild: discord.Guild) -> tuple[bool, str]:
         ok, err = _is_role_manageable(guild, r)
         if not ok:
             warnings.append(f"• {entry['category'].title()} Level {entry['level']} (<@&{entry['role_id']}>): {err}")
+
+    await ensure_guild_members_loaded(guild)
 
     docs_by_uid: dict[int, dict] = {}
     async for doc in col.find({"type": "member"}):

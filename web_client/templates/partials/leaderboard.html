@@ -6,9 +6,20 @@
       <svg class="icon" width="20" height="20"><use href="/static/img/icons.svg#trophy"/></svg>
       Member ranking
     </h2>
-    <a class="link" href="/members" hx-get="/members" hx-target="#page-content" hx-push-url="true">
-      Adjust XP <svg class="icon" width="15" height="15"><use href="/static/img/icons.svg#arrow-right"/></svg>
-    </a>
+    <div class="actions" style="margin-top:0;">
+      <form hx-post="/actions/members/sync" hx-target="#page-content">
+        <input type="hidden" name="source" value="leaderboard">
+        <input type="hidden" name="track" value="{{ track }}">
+        <input type="hidden" name="p" value="{{ page_num }}">
+        <button type="submit" class="soft">
+          <svg class="icon" width="15" height="15"><use href="/static/img/icons.svg#refresh-cw"/></svg>
+          Sync members
+        </button>
+      </form>
+      <a class="link" href="/members" hx-get="/members" hx-target="#page-content" hx-push-url="true">
+        Adjust XP <svg class="icon" width="15" height="15"><use href="/static/img/icons.svg#arrow-right"/></svg>
+      </a>
+    </div>
   </div>
 
   <div class="tabs">

@@ -84,8 +84,17 @@
         <small>{{ 'Live · Bot bridge + MongoDB' if shell.connected else 'MongoDB direct · Bot service offline' }}</small>
       </div>
     </div>
-    <a class="link" href="/history" hx-get="/history" hx-target="#page-content" hx-push-url="true" style="margin-top:14px;">
-      Activity log <svg class="icon" width="15" height="15"><use href="/static/img/icons.svg#arrow-right"/></svg>
-    </a>
+    <div class="actions" style="margin-top:14px;">
+      <form hx-post="/actions/members/sync" hx-target="#page-content">
+        <input type="hidden" name="source" value="status">
+        <button type="submit" class="soft">
+          <svg class="icon" width="15" height="15"><use href="/static/img/icons.svg#refresh-cw"/></svg>
+          Sync members
+        </button>
+      </form>
+      <a class="link" href="/history" hx-get="/history" hx-target="#page-content" hx-push-url="true">
+        Activity log <svg class="icon" width="15" height="15"><use href="/static/img/icons.svg#arrow-right"/></svg>
+      </a>
+    </div>
   </section>
 </div>

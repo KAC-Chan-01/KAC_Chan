@@ -173,7 +173,11 @@ async def _dashboard_context() -> dict[str, Any]:
     directory = await data.get_guild_directory()
     xp = await data.get_xp_bundle()
     stats = await data.get_leaderboard_stats(directory["people"], "total", member_ids=directory["member_ids"])
-    bdays = await data.get_birthdays_bundle(directory["people"], os.getenv("GUILD_ID", ""))
+    bdays = await data.get_birthdays_bundle(
+        directory["people"],
+        os.getenv("GUILD_ID", ""),
+        member_ids=directory["member_ids"],
+    )
     history = await data.get_recent_activity(40)
 
     total_messages = sum(r["total_messages"] for r in stats)
@@ -397,8 +401,7 @@ async def action_sync_rewards(request: Request):
 # 6. LEADERBOARD
 # ==============================================================================
 
-@app.get("/leaderboard", response_class=HTMLResponse)
-async def page_leaderboard(request: Request, track: str = "", p: int = 1):
+async def _leaderboard_context(track: str = "", p: int = 1) -> dict[str, Any]:
     xp = await data.get_xp_bundle()
     track_options = data.ordered_xp_tracks(xp["config"]["display_mode"], include_all=False)
     if track not in ("total", "chat", "voice"):
@@ -409,18 +412,44 @@ async def page_leaderboard(request: Request, track: str = "", p: int = 1):
     total_pages = max(1, math.ceil(len(rows) / per_page))
     page_num = max(1, min(total_pages, p))
     start = (page_num - 1) * per_page
+    return {
+        "track": track,
+        "track_options": track_options,
+        "rows": rows[start : start + per_page],
+        "offset": start,
+        "page_num": page_num,
+        "total_pages": total_pages,
+    }
+
+
+@app.get("/leaderboard", response_class=HTMLResponse)
+async def page_leaderboard(request: Request, track: str = "", p: int = 1):
     return await _render_page(
         request,
         "leaderboard",
         "partials/leaderboard.html",
-        {
-            "track": track,
-            "track_options": track_options,
-            "rows": rows[start : start + per_page],
-            "offset": start,
-            "page_num": page_num,
-            "total_pages": total_pages,
-        },
+        await _leaderboard_context(track, p),
+    )
+
+
+@app.post("/actions/members/sync", response_class=HTMLResponse)
+async def action_sync_members(
+    request: Request,
+    source: str = Form(default="leaderboard"),
+    track: str = Form(default=""),
+    p: int = Form(default=1),
+):
+    ok, msg = await call_bot_action("sync_members")
+    if ok:
+        await data.record_activity("syncMembers", msg)
+    if source == "status":
+        return await _render_page(request, "status", "partials/status.html", {}, toast=(msg, not ok))
+    return await _render_page(
+        request,
+        "leaderboard",
+        "partials/leaderboard.html",
+        await _leaderboard_context(track, p),
+        toast=(msg, not ok),
     )
 
 
@@ -536,7 +565,11 @@ async def action_delete_role_menu(request: Request, menu_id: str = Form("")):
 
 async def _birthdays_context() -> dict[str, Any]:
     directory = await data.get_guild_directory()
-    bdays = await data.get_birthdays_bundle(directory["people"], os.getenv("GUILD_ID", ""))
+    bdays = await data.get_birthdays_bundle(
+        directory["people"],
+        os.getenv("GUILD_ID", ""),
+        member_ids=directory["member_ids"],
+    )
     return {"bdays": bdays, "dir": directory}
 
 
@@ -574,7 +607,13 @@ async def action_save_wish(
 
 async def _member_page_context(member_id: str = "", query: str = "") -> dict[str, Any]:
     directory = await data.get_guild_directory()
-    people_list = sorted(directory["people"].values(), key=lambda p: p["name"].lower())
+    live_ids = directory["member_ids"]
+    people_source = (
+        [p for uid, p in directory["people"].items() if uid in live_ids]
+        if live_ids is not None
+        else list(directory["people"].values())
+    )
+    people_list = sorted(people_source, key=lambda p: p["name"].lower())
     selected_id = member_id if member_id in directory["people"] else (people_list[0]["id"] if people_list else "")
     selected_person = directory["people"].get(selected_id) if selected_id else None
     detail = await data.get_member_detail(selected_id) if selected_id else None

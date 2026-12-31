@@ -172,6 +172,7 @@ OP_LABELS = {
     "milestone": "Reward role",
     "rewards": "Reward settings",
     "syncRewards": "Reward sync",
+    "syncMembers": "Member sync",
     "adjust": "Member XP",
     "menu": "Self-role settings",
     "menuRole": "Self-role item",
@@ -397,10 +398,10 @@ async def get_guild_directory() -> dict[str, Any]:
     people: dict[str, dict[str, str]] = dict(live.get("people", {})) if live else {}
     live_member_ids: set[str] | None = set(people.keys()) if live and people else None
 
-    # Backfill any user IDs that exist in MongoDB leveling/birthdays even if offline or departed
+    # Backfill active user IDs from MongoDB leveling/birthdays for offline fallback
     db = get_db()
     if db is not None:
-        async for doc in db["leveling"].find({"type": "member"}, {"user_id": 1, "username": 1, "display_name": 1}):
+        async for doc in db["leveling"].find({"type": "member", "left_at": None}, {"user_id": 1, "username": 1, "display_name": 1}):
             uid = str(doc.get("user_id") or "")
             if uid and uid not in people:
                 name = doc.get("display_name") or doc.get("username") or f"User {uid[-4:]}"
@@ -1297,7 +1298,12 @@ async def delete_self_role_menu(menu_id: str) -> tuple[bool, str]:
 # BIRTHDAYS DATA & MUTATIONS
 # ==============================================================================
 
-async def get_birthdays_bundle(people: dict[str, dict[str, str]], guild_id: str = "") -> dict[str, Any]:
+async def get_birthdays_bundle(
+    people: dict[str, dict[str, str]],
+    guild_id: str = "",
+    *,
+    member_ids: set[str] | None = None,
+) -> dict[str, Any]:
     db = get_db()
     if db is None:
         return {"channels": [], "role": "", "hour": 0, "calendar": [], "wishes": [], "zones": DEFAULT_TIMEZONES}
@@ -1322,6 +1328,8 @@ async def get_birthdays_bundle(people: dict[str, dict[str, str]], guild_id: str 
     cal = []
     for uid, entry in (users_doc.get("entries") or {}).items():
         if not isinstance(entry, dict):
+            continue
+        if member_ids is not None and str(uid) not in member_ids:
             continue
         day = int(entry.get("day") or 0)
         month = int(entry.get("month") or 0)
