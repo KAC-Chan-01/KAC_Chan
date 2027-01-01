@@ -30,6 +30,7 @@ import aiohttp
 import discord
 from PIL import Image, ImageDraw
 from shared_functions.database import get_db
+from shared_functions.roles import is_privileged_role
 
 logger = logging.getLogger(__name__)
 BASE_DIR = Path(__file__).resolve().parent.parent
@@ -692,11 +693,16 @@ async def _restore_roles(client, member):
     if not doc or doc.get("guild_id") != guild.id:
         return
     restored = []
+    skipped_privileged = []
     for rid in doc.get("role_ids") or []:
         if not str(rid).isdecimal():
             continue
         role = guild.get_role(int(rid))
         if not role or role.is_default() or role.managed or role >= me.top_role:
+            continue
+        if is_privileged_role(role):
+            if role not in skipped_privileged:
+                skipped_privileged.append(role)
             continue
         if role in member.roles or role in restored:
             continue
@@ -705,17 +711,30 @@ async def _restore_roles(client, member):
             restored.append(role)
         except discord.HTTPException:
             logger.warning("Failed to restore role %s for %s", role.id, member.id, exc_info=True)
-    if restored:
+    if restored or skipped_privileged:
+        lines = []
+        if restored:
+            lines.append(
+                f"Restored **{len(restored)}** saved role(s) for {member.mention}:\n"
+                + ", ".join(r.mention for r in restored)
+            )
+        if skipped_privileged:
+            lines.append(
+                f"Skipped **{len(skipped_privileged)}** privileged role(s) (manual review required):\n"
+                + ", ".join(r.mention for r in skipped_privileged)
+            )
         await _emit(
             client,
             guild,
             "role_restore",
-            "Roles Restored on Rejoin",
-            f"Restored **{len(restored)}** saved role(s) for {member.mention}:\n"
-            + ", ".join(r.mention for r in restored),
+            "Roles Restored on Rejoin" if restored else "Privileged Roles Skipped on Rejoin",
+            "\n\n".join(lines),
             user=member,
-            color=GREEN,
-            extra={"roles": [r.name for r in restored]},
+            color=GREEN if restored else GOLD,
+            extra={
+                "roles": [r.name for r in restored],
+                "skipped_privileged_roles": [r.name for r in skipped_privileged],
+            },
         )
 
 

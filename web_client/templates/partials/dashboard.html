@@ -169,7 +169,7 @@
     {% if top_chat_leaderboard %}
       {% for row in top_chat_leaderboard %}
       <a class="row rank" href="/members?id={{ row.user_id }}" hx-get="/members?id={{ row.user_id }}" hx-target="#page-content" hx-push-url="true">
-        <span class="place {{ 'p' ~ loop.index0 if loop.index0 < 3 else '' }}">{{ loop.index }}</span>
+        <span class="place {{ 'p' ~ (row.rank - 1) if row.rank <= 3 else '' }}">{{ row.rank }}</span>
         {% if row.avatar %}
           <img class="face" src="{{ row.avatar }}" alt="">
         {% else %}
@@ -177,11 +177,12 @@
         {% endif %}
         <strong class="grow">{{ row.name }}</strong>
         <span class="badge muted">Lv {{ row.chat_level }}</span>
-        <b>{{ row.chat_xp|num }} XP</b>
+        <small>{{ row.chat_xp|num }} XP</small>
+        <b>{{ row.total_messages|num }} {{ 'msg' if row.total_messages == 1 else 'msgs' }}</b>
       </a>
       {% endfor %}
     {% else %}
-      <div class="empty">No chat XP recorded yet.</div>
+      <div class="empty">No chat activity recorded yet.</div>
     {% endif %}
   </section>
 
@@ -198,7 +199,7 @@
     {% if top_voice_leaderboard %}
       {% for row in top_voice_leaderboard %}
       <a class="row rank" href="/members?id={{ row.user_id }}" hx-get="/members?id={{ row.user_id }}" hx-target="#page-content" hx-push-url="true">
-        <span class="place {{ 'p' ~ loop.index0 if loop.index0 < 3 else '' }}">{{ loop.index }}</span>
+        <span class="place {{ 'p' ~ (row.rank - 1) if row.rank <= 3 else '' }}">{{ row.rank }}</span>
         {% if row.avatar %}
           <img class="face" src="{{ row.avatar }}" alt="">
         {% else %}
@@ -206,11 +207,12 @@
         {% endif %}
         <strong class="grow">{{ row.name }}</strong>
         <span class="badge muted">Lv {{ row.voice_level }}</span>
-        <b>{{ row.voice_xp|num }} XP</b>
+        <small>{{ row.voice_xp|num }} XP</small>
+        <b>{{ row.voice_display }}</b>
       </a>
       {% endfor %}
     {% else %}
-      <div class="empty">No voice XP recorded yet.</div>
+      <div class="empty">No voice activity recorded yet.</div>
     {% endif %}
   </section>
 </div>
@@ -228,7 +230,7 @@
   {% if top_leaderboard %}
     {% for row in top_leaderboard %}
     <a class="row rank" href="/members?id={{ row.user_id }}" hx-get="/members?id={{ row.user_id }}" hx-target="#page-content" hx-push-url="true">
-      <span class="place {{ 'p' ~ loop.index0 if loop.index0 < 3 else '' }}">{{ loop.index }}</span>
+      <span class="place {{ 'p' ~ (row.rank - 1) if row.rank <= 3 else '' }}">{{ row.rank }}</span>
       {% if row.avatar %}
         <img class="face" src="{{ row.avatar }}" alt="">
       {% else %}

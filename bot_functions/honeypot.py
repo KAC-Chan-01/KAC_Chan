@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 
 import discord
 from discord.ext import tasks
+from pymongo.errors import PyMongoError
 
 from bot_functions.birthdays import get_ist_now
 from shared_functions.database import get_db
@@ -880,10 +881,10 @@ async def _schedule_unban(
     roles: list[dict] | None = None,
     unban_at: float | None = None,
 ) -> None:
-    """Persist a scheduled timed unban (with pre-ban roles) in MongoDB so it survives bot restarts."""
+    """Persist a scheduled unban (with pre-ban roles) in MongoDB so it survives bot restarts."""
     db = get_db()
     if db is None:
-        return
+        raise RuntimeError("Database is not connected; refusing to ban without durable unban record.")
 
     if unban_at is None:
         unban_at = time.time() + (ban_days * 86400)
@@ -907,6 +908,20 @@ async def _schedule_unban(
         },
         upsert=True,
     )
+
+
+async def _cancel_scheduled_unban(guild_id: int, user_id: int) -> None:
+    """Remove a pending unban record (used when a ban did not happen or instant softban unban succeeded)."""
+    db = get_db()
+    if db is None:
+        return
+    try:
+        await db[COLLECTION].update_one(
+            {"_id": "pending_unbans"},
+            {"$unset": {f"entries.{guild_id}:{user_id}": ""}},
+        )
+    except Exception as e:
+        print(f"[HONEYPOT] Failed clearing pending_unbans for {guild_id}:{user_id}: {e}")
 
 
 async def _get_honeypot_message(field: str, fallback: str) -> str:
@@ -1097,7 +1112,15 @@ async def handle_honeypot_message(message: discord.Message) -> bool:
         ban_days = max(0, offence_count - 1)
 
         if ban_days == 0:
-            # 1st offence: notify via DM before ban, then softban (ban + 7d purge + instant unban)
+            # 1st offence: persist immediate unban record BEFORE banning so a crash never leaves a permanent ban
+            await _schedule_unban(
+                guild.id,
+                member,
+                offence_count,
+                ban_days=0,
+                roles=pre_ban_roles,
+                unban_at=time.time(),
+            )
             await _send_honeypot_ban_dm(
                 guild,
                 member,
@@ -1106,11 +1129,15 @@ async def handle_honeypot_message(message: discord.Message) -> bool:
                 ban_days=0,
                 mode="ban",
             )
-            await guild.ban(
-                member,
-                reason=f"{SOFTBAN_REASON} (Offence #1 — softban)",
-                delete_message_seconds=DELETE_MESSAGE_SECONDS,
-            )
+            try:
+                await guild.ban(
+                    member,
+                    reason=f"{SOFTBAN_REASON} (Offence #1 — softban)",
+                    delete_message_seconds=DELETE_MESSAGE_SECONDS,
+                )
+            except Exception:
+                await _cancel_scheduled_unban(guild.id, member.id)
+                raise
             await _log_honeypot_event(
                 guild,
                 str(member),
@@ -1130,6 +1157,7 @@ async def handle_honeypot_message(message: discord.Message) -> bool:
                     member,
                     reason=f"{SOFTBAN_REASON} (Offence #1 — instant unban)",
                 )
+                await _cancel_scheduled_unban(guild.id, member.id)
                 await _log_honeypot_event(
                     guild,
                     str(member),
@@ -1151,7 +1179,7 @@ async def handle_honeypot_message(message: discord.Message) -> bool:
                     ch_label,
                     "Unban (Softban)",
                     succeeded=False,
-                    detail=f"Instant unban failed: {unban_err}",
+                    detail=f"Instant unban failed (scheduled for automatic retry): {unban_err}",
                     avatar_url=avatar_url,
                     offence_num=offence_count,
                     roles=pre_ban_roles,
@@ -1159,22 +1187,9 @@ async def handle_honeypot_message(message: discord.Message) -> bool:
             finally:
                 _bot_unbanning.discard(lock_key)
         else:
-            # 2nd+ offence: notify via DM with exact unban timestamp before ban, then timed ban
+            # 2nd+ offence: persist unban record BEFORE banning so a DB failure never creates a permanent ban
             day_label = "1 day" if ban_days == 1 else f"{ban_days} days"
             unban_at = time.time() + (ban_days * 86400)
-            await _send_honeypot_ban_dm(
-                guild,
-                member,
-                message.channel.name,
-                offence_count,
-                ban_days=ban_days,
-                unban_at=unban_at,
-            )
-            await guild.ban(
-                member,
-                reason=f"{SOFTBAN_REASON} (Offence #{offence_count} — {day_label} ban)",
-                delete_message_seconds=DELETE_MESSAGE_SECONDS,
-            )
             await _schedule_unban(
                 guild.id,
                 member,
@@ -1183,6 +1198,23 @@ async def handle_honeypot_message(message: discord.Message) -> bool:
                 roles=pre_ban_roles,
                 unban_at=unban_at,
             )
+            await _send_honeypot_ban_dm(
+                guild,
+                member,
+                message.channel.name,
+                offence_count,
+                ban_days=ban_days,
+                unban_at=unban_at,
+            )
+            try:
+                await guild.ban(
+                    member,
+                    reason=f"{SOFTBAN_REASON} (Offence #{offence_count} — {day_label} ban)",
+                    delete_message_seconds=DELETE_MESSAGE_SECONDS,
+                )
+            except Exception:
+                await _cancel_scheduled_unban(guild.id, member.id)
+                raise
             await _log_honeypot_event(
                 guild,
                 str(member),
@@ -1784,6 +1816,9 @@ async def honeypot_maintenance_loop(client: discord.Client):
     col = db[COLLECTION]
     await _process_pending_unbans(client, col)
     await _rotate_honeypot_channel_names(client, col)
+
+
+honeypot_maintenance_loop.add_exception_type(PyMongoError)
 
 
 def start_honeypot_loop(client: discord.Client) -> None:

@@ -112,7 +112,7 @@ MAX_DECODED_PIXELS = 4096 * 4096            # Decompression bomb guard
 DOWNLOAD_TIMEOUT_SECONDS = 6.0
 LB_NAMEPLATE_CACHE_BYTES = max(1024 * 1024, int(os.getenv("LB_NAMEPLATE_CACHE_BYTES", str(16 * 1024 * 1024))))
 LB_CACHE_TTL_SECONDS = max(10.0, float(os.getenv("LB_CACHE_TTL_SECONDS", "300")))
-LB_NAMEPLATE_DEBUG = os.getenv("LB_NAMEPLATE_DEBUG", "1").strip().lower() not in ("0", "false", "no")
+LB_NAMEPLATE_DEBUG = os.getenv("LB_NAMEPLATE_DEBUG", "0").strip().lower() not in ("0", "false", "no", "")
 MAX_NET_CONCURRENCY = 4
 
 _nameplate_cache = _AssetCache(LB_NAMEPLATE_CACHE_BYTES, LB_CACHE_TTL_SECONDS)
@@ -789,7 +789,7 @@ def render_leaderboard_sync(entries: list[dict[str, Any]]) -> bytes:
         final_img = canvas.resize((LB_WIDTH, max(140, total_h)), Image.Resampling.LANCZOS)
         out = io.BytesIO()
         try:
-            final_img.save(out, format="PNG", optimize=True)
+            final_img.save(out, format="PNG")
             return out.getvalue()
         finally:
             out.close()
@@ -1061,12 +1061,12 @@ async def _resolve_nameplate_metadata(
     bot: discord.Client | None,
 ) -> tuple[str | None, str | None, str]:
     """Resolve (asset, palette, source) checking cache, member, user, then fresh Discord REST API."""
-    # Cached successful metadata lookup only (never cache missing/failed results during debugging)
+    # Cached metadata lookup (both positive hits and short-lived negative hits)
     now = time.monotonic()
     meta_hit = _nameplate_meta_cache.get(uid)
     if meta_hit is not None:
         exp, m_asset, m_pal, m_src = meta_hit
-        if exp > now and m_asset:
+        if exp > now:
             return m_asset, m_pal, f"meta_cache:{m_src}"
         _nameplate_meta_cache.pop(uid, None)
 
@@ -1096,6 +1096,7 @@ async def _resolve_nameplate_metadata(
         _put_nameplate_meta(uid, now + LB_CACHE_TTL_SECONDS, asset, pal, src)
         return asset, pal, src
 
+    _put_nameplate_meta(uid, now + min(LB_CACHE_TTL_SECONDS, 120.0), None, None, src)
     return None, None, src
 
 

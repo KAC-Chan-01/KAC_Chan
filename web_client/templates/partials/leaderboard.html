@@ -31,9 +31,8 @@
 
   {% if rows %}
     {% for row in rows %}
-    {% set rank_idx = offset + loop.index0 %}
     <a class="row rank" href="/members?id={{ row.user_id }}" hx-get="/members?id={{ row.user_id }}" hx-target="#page-content" hx-push-url="true">
-      <span class="place {{ 'p' ~ rank_idx if rank_idx < 3 else '' }}">{{ rank_idx + 1 }}</span>
+      <span class="place {{ 'p' ~ (row.rank - 1) if row.rank <= 3 else '' }}">{{ row.rank }}</span>
       {% if row.avatar %}
         <img class="face" src="{{ row.avatar }}" alt="">
       {% else %}
@@ -41,11 +40,19 @@
       {% endif %}
       <strong class="grow">{{ row.name }}</strong>
       <span class="badge muted">Lv {{ row.level }}</span>
-      <b>{{ row.xp|num }} XP</b>
+      {% if track == 'chat' %}
+        <small>{{ row.xp|num }} XP</small>
+        <b>{{ row.total_messages|num }} {{ 'msg' if row.total_messages == 1 else 'msgs' }}</b>
+      {% elif track == 'voice' %}
+        <small>{{ row.xp|num }} XP</small>
+        <b>{{ row.voice_display }}</b>
+      {% else %}
+        <b>{{ row.xp|num }} XP</b>
+      {% endif %}
     </a>
     {% endfor %}
   {% else %}
-    <div class="empty">No XP recorded yet.</div>
+    <div class="empty">{{ 'No XP recorded yet.' if track == 'total' else 'No activity recorded yet.' }}</div>
   {% endif %}
 
   <div class="actions">

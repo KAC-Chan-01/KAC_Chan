@@ -699,6 +699,19 @@ def get_upcoming_events(events: list[dict[str, Any]], limit: int = 4) -> list[di
     return [item for _, _, item in items[:limit]]
 
 
+def _format_voice_duration(voice_ms: int) -> str:
+    ms = max(0, int(voice_ms))
+    if 0 < ms < 60_000:
+        return "<1m"
+    total_mins = ms // 60_000
+    hrs, mins = divmod(total_mins, 60)
+    if hrs > 0 and mins > 0:
+        return f"{hrs:,}h {mins}m"
+    if hrs > 0:
+        return f"{hrs:,}h"
+    return f"{mins}m"
+
+
 async def get_leaderboard_stats(
     people: dict[str, dict[str, str]],
     track: str = "total",
@@ -709,21 +722,36 @@ async def get_leaderboard_stats(
     db = get_db()
     if db is None:
         return []
-    sort_field = {"total": "total_xp", "chat": "chat_xp", "voice": "voice_xp"}.get(track, "total_xp")
+    sort_field = {"total": "total_xp", "chat": "total_messages", "voice": "voice_ms"}.get(track, "total_xp")
+    xp_field = {"total": "total_xp", "chat": "chat_xp", "voice": "voice_xp"}.get(track, "total_xp")
     lvl_field = {"total": "total_level", "chat": "chat_level", "voice": "voice_level"}.get(track, "total_level")
     query: dict[str, Any] = {"type": "member", "left_at": None}
     if min_xp > 0:
         query[sort_field] = {"$gte": min_xp}
     rows = []
-    async for doc in db["leveling"].find(query).sort(sort_field, -1):
+    prev_score: int | None = None
+    prev_rank = 1
+    async for doc in db["leveling"].find(query).sort([(sort_field, -1), ("user_id", 1)]):
         uid = str(doc.get("user_id") or "")
         if not uid:
             continue
         if member_ids is not None and uid not in member_ids:
             continue
+        score = int(doc.get(sort_field, 0))
+        if prev_score is None:
+            rank_num = 1
+        elif score == prev_score:
+            rank_num = prev_rank
+        else:
+            rank_num = len(rows) + 1
+        prev_score = score
+        prev_rank = rank_num
+
         p = _person_for(people, uid)
+        voice_ms = int(doc.get("voice_ms", 0))
         rows.append({
             "user_id": uid,
+            "rank": rank_num,
             "name": p["name"],
             "username": p["username"],
             "avatar": p["avatar"],
@@ -735,11 +763,18 @@ async def get_leaderboard_stats(
             "chat_level": int(doc.get("chat_level", 0)),
             "voice_level": int(doc.get("voice_level", 0)),
             "total_messages": int(doc.get("total_messages", 0)),
-            "voice_ms": int(doc.get("voice_ms", 0)),
-            "xp": int(doc.get(sort_field, 0)),
+            "voice_ms": voice_ms,
+            "voice_display": _format_voice_duration(voice_ms),
+            "xp": int(doc.get(xp_field, 0)),
             "level": int(doc.get(lvl_field, 0)),
         })
     return rows
+
+
+def _with_reload_notice(msg: str, reloaded: bool) -> str:
+    if reloaded:
+        return msg
+    return f"{msg} (Bot is offline — change saved, will apply on restart.)"
 
 
 async def toggle_xp_track(track: str, enabled: bool) -> tuple[bool, str]:
@@ -749,10 +784,10 @@ async def toggle_xp_track(track: str, enabled: bool) -> tuple[bool, str]:
     if track not in ("chat", "voice"):
         return False, "Invalid XP track."
     await db["leveling"].update_one({"_id": "config"}, {"$set": {f"{track}.enabled": enabled}}, upsert=True)
-    await notify_bot_reload("leveling")
+    reloaded = await notify_bot_reload("leveling")
     state_word = "enabled" if enabled else "paused"
     await record_activity("toggle", f"{track.title()} XP {state_word}")
-    return True, f"{track.title()} XP {state_word}."
+    return True, _with_reload_notice(f"{track.title()} XP {state_word}.", reloaded)
 
 
 async def _validate_safe_role(role_id: str) -> tuple[bool, str]:
@@ -818,9 +853,9 @@ async def save_leveling_config(payload: dict[str, Any]) -> tuple[bool, str]:
     prev_cfg = await db["leveling"].find_one({"_id": "config"}, {"display_mode": 1}) or {}
     prev_mode = prev_cfg.get("display_mode", "chat_voice")
     await db["leveling"].update_one({"_id": "config"}, {"$set": update_doc}, upsert=True)
-    await notify_bot_reload("leveling", sync_commands=(prev_mode != display_mode))
+    reloaded = await notify_bot_reload("leveling", sync_commands=(prev_mode != display_mode))
     await record_activity("levels", f"Updated leveling settings ({display_mode})")
-    return True, "Leveling settings saved."
+    return True, _with_reload_notice("Leveling settings saved.", reloaded)
 
 
 async def save_curve(track: str, payload: dict[str, Any]) -> tuple[bool, str]:
@@ -882,9 +917,9 @@ async def save_stacking(role_stacking: str, event_stacking: str) -> tuple[bool, 
         {"$set": {"role_stacking": role_stacking, "event_stacking": event_stacking}},
         upsert=True,
     )
-    await notify_bot_reload("leveling")
+    reloaded = await notify_bot_reload("leveling")
     await record_activity("stack", f"Roles={role_stacking}, Events={event_stacking}")
-    return True, "Stacking policies saved."
+    return True, _with_reload_notice("Stacking policies saved.", reloaded)
 
 
 async def save_role_multiplier(role_id: str, chat_mult: Any, voice_mult: Any, remove: bool = False) -> tuple[bool, str]:
@@ -905,9 +940,9 @@ async def save_role_multiplier(role_id: str, chat_mult: Any, voice_mult: Any, re
             upsert=True,
         )
         msg = "Role multiplier saved."
-    await notify_bot_reload("leveling")
+    reloaded = await notify_bot_reload("leveling")
     await record_activity("boost", msg)
-    return True, msg
+    return True, _with_reload_notice(msg, reloaded)
 
 
 async def save_event_multiplier(payload: dict[str, Any], remove: bool = False) -> tuple[bool, str]:
@@ -976,9 +1011,9 @@ async def save_event_multiplier(payload: dict[str, Any], remove: bool = False) -
             events.append(new_entry)
         msg = f"Updated event '{name}'." if (replaced or original_name) else f"Saved event '{name}'."
     await db["leveling"].update_one({"_id": "multipliers"}, {"$set": {"events": events}}, upsert=True)
-    await notify_bot_reload("leveling")
+    reloaded = await notify_bot_reload("leveling")
     await record_activity("event", msg)
-    return True, msg
+    return True, _with_reload_notice(msg, reloaded)
 
 
 async def save_rewards_settings(enabled: bool, mode: str) -> tuple[bool, str]:
@@ -988,9 +1023,9 @@ async def save_rewards_settings(enabled: bool, mode: str) -> tuple[bool, str]:
     if mode not in ("stackable", "progressive"):
         mode = "stackable"
     await db["leveling"].update_one({"_id": "rewards"}, {"$set": {"enabled": enabled, "mode": mode}}, upsert=True)
-    await notify_bot_reload("leveling")
+    reloaded = await notify_bot_reload("leveling")
     await record_activity("rewards", f"enabled={enabled}, mode={mode}")
-    return True, "Reward settings saved."
+    return True, _with_reload_notice("Reward settings saved.", reloaded)
 
 
 async def save_milestone(
@@ -1029,9 +1064,9 @@ async def save_milestone(
         roles_list.append({"category": track, "level": lvl_int, "role_id": rid_int})
         msg = f"Updated {track} Lv {lvl_int} reward." if is_edit else f"Saved {track} Lv {lvl_int} reward."
     await db["leveling"].update_one({"_id": "rewards"}, {"$set": {"roles": roles_list}}, upsert=True)
-    await notify_bot_reload("leveling")
+    reloaded = await notify_bot_reload("leveling")
     await record_activity("milestone", msg)
-    return True, msg
+    return True, _with_reload_notice(msg, reloaded)
 
 
 # ==============================================================================
@@ -1630,9 +1665,9 @@ async def save_member_card_prefs(user_id: str, payload: dict[str, Any], reset: b
             "bg_dominant_color": None,
         }
         await db["leveling"].update_one({"_id": doc_id}, {"$set": reset_doc}, upsert=True)
-        await notify_bot_reload("rank_card", user_id=str(uid_int))
+        reloaded = await notify_bot_reload("rank_card", user_id=str(uid_int))
         await record_activity("card", f"Reset rank card for {user_id}")
-        return True, "Rank card preferences reset to defaults."
+        return True, _with_reload_notice("Rank card preferences reset to defaults.", reloaded)
 
     theme = str(payload.get("theme", "auto"))
     if theme not in ("auto", "deep_purple", "midnight", "sakura", "paper", "custom"):
@@ -1669,9 +1704,9 @@ async def save_member_card_prefs(user_id: str, payload: dict[str, Any], reset: b
             updates[key] = None
 
     await db["leveling"].update_one({"_id": doc_id}, {"$set": updates}, upsert=True)
-    await notify_bot_reload("rank_card", user_id=str(uid_int))
+    reloaded = await notify_bot_reload("rank_card", user_id=str(uid_int))
     await record_activity("card", f"Updated rank card for {user_id}")
-    return True, "Rank card preferences saved."
+    return True, _with_reload_notice("Rank card preferences saved.", reloaded)
 
 
 async def upload_member_card_bg(user_id: str, raw_bytes: bytes, content_type: str) -> tuple[bool, str]:
@@ -1692,8 +1727,6 @@ async def upload_member_card_bg(user_id: str, raw_bytes: bytes, content_type: st
     old_bg = existing.get("bg_file")
     ext = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp"}[content_type]
     filename = f"{user_id}.{ext}"
-    if old_bg and old_bg != filename:
-        (BG_STORAGE_DIR / old_bg).unlink(missing_ok=True)
     (BG_STORAGE_DIR / filename).write_bytes(raw_bytes)
     digest = hashlib.sha256(raw_bytes).hexdigest()[:16]
 
@@ -1709,9 +1742,11 @@ async def upload_member_card_bg(user_id: str, raw_bytes: bytes, content_type: st
         }},
         upsert=True,
     )
-    await notify_bot_reload("rank_card", user_id=str(uid_int))
+    if old_bg and old_bg != filename:
+        (BG_STORAGE_DIR / old_bg).unlink(missing_ok=True)
+    reloaded = await notify_bot_reload("rank_card", user_id=str(uid_int))
     await record_activity("upload", f"Uploaded rank card background for {user_id}")
-    return True, f"Background uploaded ({round(len(raw_bytes) / 1024)} KB)."
+    return True, _with_reload_notice(f"Background uploaded ({round(len(raw_bytes) / 1024)} KB).", reloaded)
 
 
 async def clear_member_card_bg(user_id: str) -> tuple[bool, str]:
@@ -1738,9 +1773,9 @@ async def clear_member_card_bg(user_id: str) -> tuple[bool, str]:
         }},
         upsert=True,
     )
-    await notify_bot_reload("rank_card", user_id=str(uid_int))
+    reloaded = await notify_bot_reload("rank_card", user_id=str(uid_int))
     await record_activity("clearBackground", f"Removed rank card background for {user_id}")
-    return True, "Custom background removed."
+    return True, _with_reload_notice("Custom background removed.", reloaded)
 
 
 # ==============================================================================
@@ -1836,9 +1871,9 @@ async def save_honeypot_config(log_channel_id: str, pool_text: str) -> tuple[boo
     if pool:
         update["name_pool"] = pool
     await db["honeypot"].update_one({"_id": "config"}, {"$set": update}, upsert=True)
-    await notify_bot_reload("honeypot")
+    reloaded = await notify_bot_reload("honeypot")
     await record_activity("honey", "Saved honeypot logging & channel pool")
-    return True, "Honeypot settings saved."
+    return True, _with_reload_notice("Honeypot settings saved.", reloaded)
 
 
 async def save_honeypot_mode(mode: str) -> tuple[bool, str]:
@@ -1851,10 +1886,10 @@ async def save_honeypot_mode(mode: str) -> tuple[bool, str]:
         {"$set": {"punishment_mode": clean}},
         upsert=True,
     )
-    await notify_bot_reload("honeypot")
+    reloaded = await notify_bot_reload("honeypot")
     await record_activity("honey", f"Set honeypot punishment mode to {clean.upper()}")
     label = "Kick" if clean == "kick" else "Ban (Softban + Timed Ban)"
-    return True, f"Honeypot action set to {label}."
+    return True, _with_reload_notice(f"Honeypot action set to {label}.", reloaded)
 
 
 async def save_honeypot_messages(ban_dm_message: str, info_button_message: str) -> tuple[bool, str]:
@@ -1873,9 +1908,9 @@ async def save_honeypot_messages(ban_dm_message: str, info_button_message: str) 
         },
         upsert=True,
     )
-    await notify_bot_reload("honeypot")
+    reloaded = await notify_bot_reload("honeypot")
     await record_activity("honey", "Updated honeypot DM & info button messages")
-    return True, "Honeypot messages saved."
+    return True, _with_reload_notice("Honeypot messages saved.", reloaded)
 
 
 async def get_persona_bundle() -> dict[str, Any]:
@@ -1922,9 +1957,9 @@ async def save_persona_config(minutes: int, pools: dict[str, str], streaming_url
     for key in ("online", "idle", "dnd", "streaming"):
         lines = [line.strip()[:128] for line in pools.get(key, "").splitlines() if line.strip()]
         await col.update_one({"_id": key}, {"$set": {"list": lines}}, upsert=True)
-    await notify_bot_reload("persona")
+    reloaded = await notify_bot_reload("persona")
     await record_activity("persona", "Updated presence pools")
-    return True, "Bot presence settings saved."
+    return True, _with_reload_notice("Bot presence settings saved.", reloaded)
 
 
 async def get_allowed_channels_config(guild_id: str) -> list[str]:
@@ -1948,11 +1983,11 @@ async def save_allowed_channels_config(guild_id: str, channel_ids: list[str]) ->
         {"$set": {f"allowed_command_channels.{guild_id}": clean}},
         upsert=True,
     )
-    await notify_bot_reload("bot_config")
+    reloaded = await notify_bot_reload("bot_config")
     await record_activity("botConfig", f"Updated public command channels ({len(clean)} selected)")
     if clean:
-        return True, "Public command channels saved — replies outside these channels will be private (ephemeral)."
-    return True, "Public command channel list cleared — public replies are now allowed in all channels."
+        return True, _with_reload_notice("Public command channels saved — replies outside these channels will be private (ephemeral).", reloaded)
+    return True, _with_reload_notice("Public command channel list cleared — public replies are now allowed in all channels.", reloaded)
 
 
 async def get_disabled_commands_config(guild_id: str) -> set[str]:
@@ -1987,12 +2022,12 @@ async def toggle_slash_command(guild_id: str, command_name: str, enabled: bool) 
             {"$addToSet": {field: cmd}},
             upsert=True,
         )
-    await notify_bot_reload("bot_config")
+    reloaded = await notify_bot_reload("bot_config")
     state_word = "enabled" if enabled else "disabled"
     await record_activity("commandToggle", f"/{cmd} {state_word}")
     if enabled:
-        return True, f"/{cmd} enabled."
-    return True, f"/{cmd} turned off — users will see a private notice if they run it."
+        return True, _with_reload_notice(f"/{cmd} enabled.", reloaded)
+    return True, _with_reload_notice(f"/{cmd} turned off — users will see a private notice if they run it.", reloaded)
 
 
 # ==============================================================================
@@ -2239,12 +2274,12 @@ async def save_watcher_config(
         },
         upsert=True,
     )
-    await notify_bot_reload("watcher")
+    reloaded = await notify_bot_reload("watcher")
     await record_activity(
         "watcher",
         f"Updated server watcher ({len(clean_events)} events, role restore {'ON' if restore_roles_on_rejoin else 'OFF'})",
     )
-    return True, "Server watcher settings saved."
+    return True, _with_reload_notice("Server watcher settings saved.", reloaded)
 
 
 async def clear_watcher_logs() -> tuple[bool, str]:

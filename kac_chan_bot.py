@@ -1,3 +1,4 @@
+import asyncio
 import os
 import random
 from pathlib import Path
@@ -129,7 +130,20 @@ class KacCommandTree(app_commands.CommandTree):
             and isinstance(error.original, EphemeralRedirected)
         ):
             return
+        import uuid
+        err_ref = uuid.uuid4().hex[:8]
         await super().on_error(interaction, error)
+        try:
+            card = v2_error(
+                f"Something went wrong while running this command. Please try again later. (`ref: {err_ref}`)",
+                title="Command Failed",
+            )
+            if interaction.response.is_done():
+                await interaction.followup.send(view=card, ephemeral=True)
+            else:
+                await interaction.response.send_message(view=card, ephemeral=True)
+        except Exception:
+            pass
 
 
 client = commands.Bot(
@@ -179,38 +193,71 @@ async def _graceful_close():
 client.close = _graceful_close
 
 
+_db_retry_task: asyncio.Task | None = None
+
+
+async def _init_db_subsystems() -> None:
+    await ensure_bot_config_sections()
+    await ensure_birthday_sections()
+    await ensure_persona_sections()
+    await ensure_role_sections()
+    await ensure_leveling_sections()
+    await ensure_honeypot_sections(client)
+    await server_watcher.setup(client)
+    await register_role_views(client)
+    await reload_persona_interval()
+
+
+async def _retry_db_startup_loop() -> None:
+    delay = 15
+    while not client.is_closed():
+        await asyncio.sleep(delay)
+        try:
+            db_ok = await check_db_on_startup(client, MONGO_URI, MONGO_DB)
+            if db_ok:
+                await _init_db_subsystems()
+                transition("bot", BotState.READY, "MongoDB reconnected & subsystems initialized")
+                print("[DB] Reconnected to MongoDB and finished deferred startup initialization.")
+                return
+        except Exception as e:
+            print(f"[DB] Startup retry failed: {e}")
+        delay = min(delay * 2, 120)
+
+
 # 3. Startup event
 @client.event
 async def on_ready():
-    global synced_once
+    global synced_once, _db_retry_task
     if not synced_once:
         db_ok = await check_db_on_startup(client, MONGO_URI, MONGO_DB)
         if db_ok:
-            await ensure_bot_config_sections()
-            await ensure_birthday_sections()
-            await ensure_persona_sections()
-            await ensure_role_sections()
-            await ensure_leveling_sections()
-            await ensure_honeypot_sections(client)
-            await server_watcher.setup(client)
+            await _init_db_subsystems()
+        elif _db_retry_task is None or _db_retry_task.done():
+            _db_retry_task = asyncio.create_task(_retry_db_startup_loop())
         await sync_ntp_time()
         start_birthday_loop(client)
         start_honeypot_loop(client)
         register_honeypot_views(client)
-        await register_role_views(client)
-        await reload_persona_interval()
+        if not db_ok:
+            await register_role_views(client)
+            await reload_persona_interval()
         start_persona_loop(client)
         start_voice_xp_loop(client)
         set_display_mode_callback(_sync_display_mode_commands)
         register_display_mode_commands()
-        if GUILD_ID.isdigit():
-            guild = discord.Object(id=int(GUILD_ID))
-            client.tree.copy_global_to(guild=guild)
-            synced = await client.tree.sync(guild=guild)
-        else:
-            synced = await client.tree.sync()
-        print(f"Synced {len(synced)} command(s)")
-        transition("bot", BotState.READY if db_ok else BotState.DEGRADED, f"{len(synced)} commands synced")
+        synced_count = 0
+        try:
+            if GUILD_ID.isdigit():
+                guild = discord.Object(id=int(GUILD_ID))
+                client.tree.copy_global_to(guild=guild)
+                synced = await client.tree.sync(guild=guild)
+            else:
+                synced = await client.tree.sync()
+            synced_count = len(synced)
+            print(f"Synced {synced_count} command(s)")
+        except Exception as e:
+            print(f"[SYNC] Command tree sync failed (continuing startup): {e}")
+        transition("bot", BotState.READY if db_ok else BotState.DEGRADED, f"{synced_count} commands synced")
         try:
             await start_bot_bridge(client)
         except Exception as e:
@@ -1080,7 +1127,7 @@ async def getuserpic(interaction: discord.Interaction, user: discord.User):
 async def say(interaction: discord.Interaction, say: str, where: discord.TextChannel):
     if not interaction.user.guild_permissions.administrator:
         return await _deny_admin(interaction)
-    await where.send(say)
+    await where.send(say, allowed_mentions=discord.AllowedMentions.none())
     await interaction.response.send_message(view=v2_success(f"Message sent to {where.mention}."), ephemeral=True)
 
 

@@ -2344,13 +2344,13 @@ async def generate_rank_card_file(
     chat_rank: int | None = None
     voice_rank: int | None = None
     if effective_view == "chat":
-        chat_rank = await get_leaderboard_rank("chat", chat_xp, guild=member.guild)
+        chat_rank = await get_leaderboard_rank("chat", total_msgs, guild=member.guild)
     elif effective_view == "voice":
-        voice_rank = await get_leaderboard_rank("voice", voice_xp, guild=member.guild)
+        voice_rank = await get_leaderboard_rank("voice", voice_ms, guild=member.guild)
     elif effective_view == "chat_voice":
         chat_rank, voice_rank = await asyncio.gather(
-            get_leaderboard_rank("chat", chat_xp, guild=member.guild),
-            get_leaderboard_rank("voice", voice_xp, guild=member.guild),
+            get_leaderboard_rank("chat", total_msgs, guild=member.guild),
+            get_leaderboard_rank("voice", voice_ms, guild=member.guild),
         )
 
     stats = {

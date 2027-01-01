@@ -262,15 +262,33 @@ async def _dashboard_context() -> dict[str, Any]:
     total_xp = sum(r["total_xp"] for r in stats)
 
     display_mode = xp["config"]["display_mode"]
-    top_chat_leaderboard = sorted(stats, key=lambda r: r["chat_xp"], reverse=True)[:5]
-    top_voice_leaderboard = sorted(stats, key=lambda r: r["voice_xp"], reverse=True)[:5]
+
+    def _top_ranked(items: list[dict[str, Any]], key: str, limit: int = 5) -> list[dict[str, Any]]:
+        ordered = sorted(
+            (r for r in items if r[key] > 0),
+            key=lambda r: (-r[key], int(r["user_id"]) if r["user_id"].isdigit() else 0),
+        )[:limit]
+        ranked: list[dict[str, Any]] = []
+        prev_score: int | None = None
+        prev_rank = 1
+        for idx, r in enumerate(ordered):
+            score = r[key]
+            rank_num = prev_rank if (prev_score is not None and score == prev_score) else idx + 1
+            prev_score = score
+            prev_rank = rank_num
+            ranked.append({**r, "rank": rank_num})
+        return ranked
+
+    top_chat_leaderboard = _top_ranked(stats, "total_messages")
+    top_voice_leaderboard = _top_ranked(stats, "voice_ms")
+    top_overall_leaderboard = _top_ranked(stats, "total_xp")
     upcoming_events = data.get_upcoming_events(xp["multipliers"]["events"], limit=4)
 
     return {
         "xp": xp,
         "display_mode": display_mode,
         "stats_count": len(stats),
-        "top_leaderboard": stats[:5],
+        "top_leaderboard": top_overall_leaderboard,
         "top_chat_leaderboard": top_chat_leaderboard,
         "top_voice_leaderboard": top_voice_leaderboard,
         "total_messages": total_messages,

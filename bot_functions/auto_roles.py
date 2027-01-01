@@ -983,7 +983,13 @@ async def post_role_menu(
             update_fields["remove_message_id"] = remove_msg.id
             client.add_view(remove_layout)
         except Exception as e:
-            return False, f"Posted role buttons, but failed to post the remove menu: {e}"
+            # Clean up the partial first message; if deletion fails, track its ID so it is never orphaned
+            try:
+                await sent_msg.delete()
+            except Exception:
+                await col.update_one({"_id": "config"}, {"$set": {"message_id": sent_msg.id}})
+                client.add_view(layout)
+            return False, f"Failed to post the remove menu (rolled back role buttons): {e}"
 
     await col.update_one({"_id": "config"}, {"$set": update_fields})
     client.add_view(layout)
@@ -1391,16 +1397,7 @@ async def publish_or_sync_self_role_menu(
         except Exception:
             pass  # Fall through to delete + repost
 
-    # 2. Delete previous posted message if it exists
-    if is_posted:
-        try:
-            old_ch = client.get_channel(int(posted_ch_id)) or await client.fetch_channel(int(posted_ch_id))
-            old_msg = await old_ch.fetch_message(int(posted_msg_id))
-            await old_msg.delete()
-        except Exception:
-            pass
-
-    # 3. Post fresh message with role pings suppressed
+    # 2. Post fresh message FIRST with role pings suppressed so a send failure never leaves no live menu
     try:
         sent_msg = await target_channel.send(view=layout, allowed_mentions=no_pings)
     except Exception as e:
@@ -1419,6 +1416,15 @@ async def publish_or_sync_self_role_menu(
             }
         },
     )
+
+    # 3. Delete previous posted message only after the replacement is live and tracked
+    if is_posted:
+        try:
+            old_ch = client.get_channel(int(posted_ch_id)) or await client.fetch_channel(int(posted_ch_id))
+            old_msg = await old_ch.fetch_message(int(posted_msg_id))
+            await old_msg.delete()
+        except Exception:
+            pass
     if not doc.get("persistence", True):
         _session_active_self_roles.add(menu_id)
     else:

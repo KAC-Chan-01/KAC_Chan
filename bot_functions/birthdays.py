@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 import discord
 import ntplib
 from discord.ext import tasks
+from pymongo.errors import PyMongoError
 
 from shared_functions.database import get_db
 from shared_functions.state import ClockState, transition
@@ -1447,16 +1448,24 @@ async def birthday_check_loop(client: discord.Client):
     for uid_str, data in entries.items():
         user_now = now_utc.astimezone(_resolve_tz(data.get("timezone")))
         if data.get("has_role") and not is_birthday_today(data["day"], data["month"], user_now):
+            should_clear = True
             if guild and bday_role:
                 try:
                     member = guild.get_member(int(uid_str)) or await guild.fetch_member(int(uid_str))
                     if bday_role in member.roles:
                         await member.remove_roles(bday_role, reason="Birthday ended")
+                except discord.NotFound:
+                    should_clear = True  # Member left server; clear stale flag
                 except Exception as e:
-                    print(f"[BDAY] Could not remove birthday role from {uid_str}: {e}")
-            await col.update_one({"_id": "users"}, {"$set": {f"entries.{uid_str}.has_role": False}})
+                    should_clear = False
+                    print(f"[BDAY] Could not remove birthday role from {uid_str} (will retry): {e}")
+            if should_clear:
+                await col.update_one({"_id": "users"}, {"$set": {f"entries.{uid_str}.has_role": False}})
 
     # 2. Celebrate each member's birthday once the configured ping time is reached in their timezone
+    if not channels:
+        return
+
     for uid_str, data in entries.items():
         user_now = now_utc.astimezone(_resolve_tz(data.get("timezone")))
         if (user_now.hour, user_now.minute) < (target_hour, target_minute):
@@ -1475,11 +1484,14 @@ async def birthday_check_loop(client: discord.Client):
             if member is None or member.bot:
                 continue
 
-        claim_res = await col.update_one(
-            {"_id": "users", f"entries.{uid_str}.last_celebrated_year": {"$ne": user_now.year}},
-            {"$set": {f"entries.{uid_str}.last_celebrated_year": user_now.year}},
+        sent_channels: set[int] = (
+            {int(cid) for cid in (data.get("celebrated_channels") or [])}
+            if data.get("celebrated_channels_year") == user_now.year
+            else set()
         )
-        if claim_res.modified_count == 0:
+        pending_channels = [ch for ch in channels if ch.id not in sent_channels]
+        if not pending_channels:
+            await col.update_one({"_id": "users"}, {"$set": {f"entries.{uid_str}.last_celebrated_year": user_now.year}})
             continue
 
         birth_year = data.get("year")
@@ -1492,6 +1504,11 @@ async def birthday_check_loop(client: discord.Client):
             has_year=birth_year is not None,
         )
         mention = f"<@{uid_str}>"
+        safe_mentions = discord.AllowedMentions(
+            users=[member] if member is not None else False,
+            roles=False,
+            everyone=False,
+        )
 
         nickname = (getattr(member, "nick", None) or member.display_name or member.name) if member else mention
         username = member.name if member else mention
@@ -1537,15 +1554,21 @@ async def birthday_check_loop(client: discord.Client):
                 print(f"[BDAY] Birthday Wish Card render failed for {uid_str}, falling back to text: {e}")
                 png_bytes = None
 
+        all_sent = True
+        any_sent = bool(sent_channels)
         if png_bytes:
-            for ch in channels:
+            for ch in pending_channels:
                 card_file = discord.File(io.BytesIO(png_bytes), filename=f"birthday_{uid_str}.png")
                 try:
                     await ch.send(
                         content=f"{EMOJI_BIRTHDAY} Happy Birthday {mention}!",
                         file=card_file,
+                        allowed_mentions=safe_mentions,
                     )
+                    sent_channels.add(ch.id)
+                    any_sent = True
                 except Exception as e:
+                    all_sent = False
                     print(f"[BDAY] Failed to send birthday card for {uid_str} in {ch.id}: {e}")
                 finally:
                     card_file.close()
@@ -1557,23 +1580,34 @@ async def birthday_check_loop(client: discord.Client):
                 accent=ACCENT_BIRTHDAY,
                 thumbnail_url=avatar_url,
             )
-            for ch in channels:
+            for ch in pending_channels:
                 try:
-                    await ch.send(view=announce_view)
+                    await ch.send(view=announce_view, allowed_mentions=safe_mentions)
+                    sent_channels.add(ch.id)
+                    any_sent = True
                 except Exception as e:
+                    all_sent = False
                     print(f"[BDAY] Failed to send birthday message for {uid_str} in {ch.id}: {e}")
 
-        has_role = False
-        if member and bday_role:
+        if sent_channels:
+            update_fields: dict[str, object] = {
+                f"entries.{uid_str}.celebrated_channels": sorted(sent_channels),
+                f"entries.{uid_str}.celebrated_channels_year": user_now.year,
+            }
+            if all_sent:
+                update_fields[f"entries.{uid_str}.last_celebrated_year"] = user_now.year
+            await col.update_one({"_id": "users"}, {"$set": update_fields})
+
+        if any_sent and member and bday_role and not data.get("has_role"):
             try:
                 if bday_role not in member.roles:
                     await member.add_roles(bday_role, reason="Happy Birthday!")
-                has_role = True
+                await col.update_one({"_id": "users"}, {"$set": {f"entries.{uid_str}.has_role": True}})
             except Exception as e:
                 print(f"[BDAY] Could not assign birthday role to {uid_str}: {e}")
 
-        if has_role:
-            await col.update_one({"_id": "users"}, {"$set": {f"entries.{uid_str}.has_role": True}})
+
+birthday_check_loop.add_exception_type(PyMongoError)
 
 
 def start_birthday_loop(client: discord.Client):

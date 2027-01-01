@@ -13,6 +13,7 @@ from datetime import datetime, timedelta
 import discord
 from discord.ext import tasks
 from pymongo import UpdateOne
+from pymongo.errors import PyMongoError
 
 from bot_functions.birthdays import IST, get_ist_now
 from shared_functions.curves import (
@@ -170,6 +171,8 @@ async def ensure_leveling_sections() -> bool:
     await col.create_index([("type", 1), ("total_xp", -1)])
     await col.create_index([("type", 1), ("chat_xp", -1)])
     await col.create_index([("type", 1), ("voice_xp", -1)])
+    await col.create_index([("type", 1), ("total_messages", -1), ("user_id", 1)])
+    await col.create_index([("type", 1), ("voice_ms", -1), ("user_id", 1)])
 
     await reload_leveling_cache()
 
@@ -426,42 +429,54 @@ async def handle_chat_xp(message: discord.Message) -> None:
     if min_len > 0 and len(content) < min_len:
         return
 
-    now_ts = time.time()
     user_id = message.author.id
-
-    # 5-minute duplicate guard (stores compact 16-byte hash instead of full message text)
     norm_text = content.lower()
-    if chat_cfg.get("duplicate_guard", True) and norm_text:
-        msg_hash = hashlib.blake2b(norm_text.encode("utf-8", errors="ignore"), digest_size=16).digest()
-        last = _last_messages.get(user_id)
-        if last and last[0] == msg_hash and (now_ts - last[1]) < DUPLICATE_WINDOW_SEC:
-            return
-        _last_messages[user_id] = (msg_hash, now_ts)
-        if len(_last_messages) > 1_000:
-            cutoff = now_ts - DUPLICATE_WINDOW_SEC
-            for k in [uid for uid, (_, ts) in _last_messages.items() if ts < cutoff]:
-                _last_messages.pop(k, None)
-
-    # Cooldown check
+    use_dup_guard = bool(chat_cfg.get("duplicate_guard", True) and norm_text)
+    msg_hash = hashlib.blake2b(norm_text.encode("utf-8", errors="ignore"), digest_size=16).digest() if use_dup_guard else None
     cooldown = int(chat_cfg.get("cooldown_sec", 60))
-    last_award = _chat_cooldowns.get(user_id, 0.0)
-    if (now_ts - last_award) < cooldown:
-        return
-    _chat_cooldowns[user_id] = now_ts
-    if len(_chat_cooldowns) > 500:
-        cutoff = now_ts - max(cooldown, 300)
-        for k in [uid for uid, ts in _chat_cooldowns.items() if ts < cutoff]:
-            _chat_cooldowns.pop(k, None)
 
-    min_xp = max(1, int(chat_cfg.get("min_xp", 15)))
-    max_xp = max(min_xp, int(chat_cfg.get("max_xp", 25)))
-    base_xp = random.randint(min_xp, max_xp)
+    level_changed = False
+    async with _xp_locks[user_id]:
+        now_ts = time.time()
 
-    now_ist = await get_ist_now()
-    mult, _ = compute_multiplier(role_ids, "chat", now_ist)
-    awarded = max(1, int(round(base_xp * mult)))
+        # 5-minute duplicate guard (stores compact 16-byte hash instead of full message text)
+        if use_dup_guard and msg_hash is not None:
+            last = _last_messages.get(user_id)
+            if last and last[0] == msg_hash and (now_ts - last[1]) < DUPLICATE_WINDOW_SEC:
+                return
 
-    await _apply_xp_delta(user_id=user_id, chat_delta=awarded, msg_delta=1, member=message.author)
+        # Cooldown check (recorded only after the DB write succeeds so errors don't burn cooldown)
+        last_award = _chat_cooldowns.get(user_id, 0.0)
+        if (now_ts - last_award) < cooldown:
+            return
+
+        min_xp = max(1, int(chat_cfg.get("min_xp", 15)))
+        max_xp = max(min_xp, int(chat_cfg.get("max_xp", 25)))
+        base_xp = random.randint(min_xp, max_xp)
+
+        now_ist = await get_ist_now()
+        mult, _ = compute_multiplier(role_ids, "chat", now_ist)
+        awarded = max(1, int(round(base_xp * mult)))
+
+        _, level_changed = await _apply_xp_delta_unlocked(
+            user_id=user_id,
+            chat_delta=awarded,
+            msg_delta=1,
+        )
+        _chat_cooldowns[user_id] = now_ts
+        if len(_chat_cooldowns) > 500:
+            cutoff = now_ts - max(cooldown, 300)
+            for k in [uid for uid, ts in _chat_cooldowns.items() if ts < cutoff]:
+                _chat_cooldowns.pop(k, None)
+        if use_dup_guard and msg_hash is not None:
+            _last_messages[user_id] = (msg_hash, now_ts)
+            if len(_last_messages) > 1_000:
+                cutoff = now_ts - DUPLICATE_WINDOW_SEC
+                for k in [uid for uid, (_, ts) in _last_messages.items() if ts < cutoff]:
+                    _last_messages.pop(k, None)
+
+    if level_changed:
+        await sync_member_rewards(message.author)
 
 
 # ==============================================================================
@@ -528,10 +543,6 @@ def _settle_voice_member(member: discord.Member, now_ms: int) -> None:
 
 
 async def _flush_voice_user(user_id: int) -> None:
-    pending = _voice_pending.pop(user_id, None)
-    if not pending or pending["ms"] <= 0:
-        return
-
     col = _col()
     if col is None:
         return
@@ -541,32 +552,46 @@ async def _flush_voice_user(user_id: int) -> None:
     interval_ms = raw_interval_sec * 1000 if raw_interval_sec > 0 else VOICE_TICK_SECONDS * 1000
     xp_per_interval = max(1, int(voice_cfg.get("xp_per_interval", 10)))
 
-    guild = _voice_client.get_guild(pending.get("guild_id")) if _voice_client else None
-    member = guild.get_member(user_id) if guild else None
-
+    member = None
     level_changed = False
     async with _xp_locks[user_id]:
+        pending = _voice_pending.get(user_id)
+        if not pending or pending["ms"] <= 0:
+            _voice_pending.pop(user_id, None)
+            return
+        flush_ms = int(pending["ms"])
+        role_ids = list(pending.get("role_ids") or [])
+        guild_id = pending.get("guild_id")
+        guild = _voice_client.get_guild(guild_id) if _voice_client else None
+        member = guild.get_member(user_id) if guild else None
+
         doc_id = _user_doc_id(user_id)
         existing = await col.find_one({"_id": doc_id})
         prev_progress = int(existing.get("voice_progress_ms", 0)) if existing else 0
 
-        total_progress = prev_progress + pending["ms"]
+        total_progress = prev_progress + flush_ms
         intervals = total_progress // interval_ms
         leftover_ms = total_progress % interval_ms
 
         voice_xp_gain = 0
         if intervals > 0:
             now_ist = await get_ist_now()
-            mult, _ = compute_multiplier(pending["role_ids"], "voice", now_ist)
+            mult, _ = compute_multiplier(role_ids, "voice", now_ist)
             voice_xp_gain = max(1, int(round(intervals * xp_per_interval * mult)))
 
         _, level_changed = await _apply_xp_delta_unlocked(
             user_id=user_id,
             voice_delta=voice_xp_gain,
-            voice_ms_delta=pending["ms"],
+            voice_ms_delta=flush_ms,
             voice_progress_ms=leftover_ms,
             existing=existing,
         )
+        # Deduct only after the MongoDB write succeeds so transient DB blips preserve earned time
+        cur_pending = _voice_pending.get(user_id)
+        if cur_pending is not None:
+            cur_pending["ms"] -= flush_ms
+            if cur_pending["ms"] <= 0:
+                _voice_pending.pop(user_id, None)
 
     if member is not None and level_changed:
         await sync_member_rewards(member)
@@ -694,13 +719,19 @@ async def voice_xp_loop():
         else:
             _voice_sessions.pop(user_id, None)
             if user_id in _voice_pending:
-                await _flush_voice_user(user_id)
+                try:
+                    await _flush_voice_user(user_id)
+                except Exception as e:
+                    print(f"[XP] Voice flush failed for {user_id} (will retry): {e}")
 
     _voice_tick_counter += 1
     if _voice_tick_counter >= VOICE_FLUSH_TICKS:
         _voice_tick_counter = 0
         for uid in list(_voice_pending.keys()):
-            await _flush_voice_user(uid)
+            try:
+                await _flush_voice_user(uid)
+            except Exception as e:
+                print(f"[XP] Scheduled voice flush failed for {uid} (will retry): {e}")
 
     _cache_prune_ticks += 1
     if _cache_prune_ticks >= 20:  # Every ~5 minutes (20 x 15s)
@@ -708,6 +739,9 @@ async def voice_xp_loop():
         _prune_runtime_caches()
 
     _sync_voice_engine_state()
+
+
+voice_xp_loop.add_exception_type(PyMongoError)
 
 
 async def handle_member_leave(member: discord.Member) -> None:
@@ -1107,33 +1141,34 @@ async def sync_member_presence(guild: discord.Guild) -> tuple[bool, str, dict]:
     return True, msg, stats
 
 
-async def _get_rank(field: str, xp: int, guild: discord.Guild | None = None) -> int:
+async def _get_rank(field: str, value: int, guild: discord.Guild | None = None) -> int:
     col = _col()
     if col is None:
         return 1
     present_ids = await ensure_guild_members_loaded(guild)
-    higher = await col.count_documents({**_in_server_query(guild, present_ids), field: {"$gt": xp}})
+    higher = await col.count_documents({**_in_server_query(guild, present_ids), field: {"$gt": value}})
     return higher + 1
 
 
 async def get_leaderboard_rank(
     category: str,
-    xp: int,
+    value: int,
     guild: discord.Guild | None = None,
 ) -> int | None:
-    """Return exact 1-based tie-aware leaderboard rank for a category, or None if unranked (xp <= 0).
+    """Return exact 1-based tie-aware leaderboard rank for a category, or None if unranked (value <= 0).
 
-    Matches `_fetch_leaderboard_page` eligibility (current server member with `xp > 0`), sorting,
-    and competition tie-breaking without loading the leaderboard into memory.
+    Matches `_fetch_leaderboard_page` eligibility (current server member with `rank_field > 0`),
+    activity-based sorting for Chat (`total_messages`) and Voice (`voice_ms`), and competition
+    tie-breaking without loading the leaderboard into memory.
     """
-    if xp <= 0:
+    if value <= 0:
         return None
     col = _col()
     if col is None:
         return None
-    xp_field = _LEADERBOARD_FIELDS.get(category, _LEADERBOARD_FIELDS["total"])[0]
+    rank_field = _LEADERBOARD_FIELDS.get(category, _LEADERBOARD_FIELDS["total"])[0]
     present_ids = await ensure_guild_members_loaded(guild)
-    higher = await col.count_documents({**_in_server_query(guild, present_ids), xp_field: {"$gt": xp}})
+    higher = await col.count_documents({**_in_server_query(guild, present_ids), rank_field: {"$gt": value}})
     return higher + 1
 
 
@@ -1199,7 +1234,7 @@ async def build_level_view(member: discord.Member, view: str = "auto") -> tuple[
             )
         )
     elif effective_view == "chat":
-        rank = await _get_rank("chat_xp", chat_xp, guild=member.guild)
+        rank = await _get_rank("total_messages", total_msgs, guild=member.guild)
         header_text = (
             f"### {EMOJI_LEVELING} {member.display_name}'s Level\n"
             f"**💬 Chat Level**\n"
@@ -1212,7 +1247,7 @@ async def build_level_view(member: discord.Member, view: str = "auto") -> tuple[
             )
         )
     elif effective_view == "voice":
-        rank = await _get_rank("voice_xp", voice_xp, guild=member.guild)
+        rank = await _get_rank("voice_ms", voice_ms, guild=member.guild)
         header_text = (
             f"### {EMOJI_LEVELING} {member.display_name}'s Level\n"
             f"**🎙️ Voice Level**\n"
@@ -1225,8 +1260,8 @@ async def build_level_view(member: discord.Member, view: str = "auto") -> tuple[
             )
         )
     else:
-        c_rank = await _get_rank("chat_xp", chat_xp, guild=member.guild)
-        v_rank = await _get_rank("voice_xp", voice_xp, guild=member.guild)
+        c_rank = await _get_rank("total_messages", total_msgs, guild=member.guild)
+        v_rank = await _get_rank("voice_ms", voice_ms, guild=member.guild)
         container.add_item(
             discord.ui.Section(
                 discord.ui.TextDisplay(
@@ -1257,10 +1292,11 @@ async def build_level_view(member: discord.Member, view: str = "auto") -> tuple[
     return True, layout
 
 
+# (rank_field, xp_field, lvl_field, title)
 _LEADERBOARD_FIELDS = {
-    "total": ("total_xp", "total_level", "🏆 Overall Leaderboard"),
-    "chat": ("chat_xp", "chat_level", "💬 Chat Leaderboard"),
-    "voice": ("voice_xp", "voice_level", "🎙️ Voice Leaderboard"),
+    "total": ("total_xp", "total_xp", "total_level", "🏆 Overall Leaderboard"),
+    "chat": ("total_messages", "chat_xp", "chat_level", "💬 Chat Leaderboard"),
+    "voice": ("voice_ms", "voice_xp", "voice_level", "🎙️ Voice Leaderboard"),
 }
 
 
@@ -1320,7 +1356,7 @@ def _format_lb_stat_line(category: str, xp_val: int, doc: dict) -> str:
             vc_str = "<1m"
         else:
             vc_str = _format_voice_time(vc_ms)
-        return f"{xp_val:,} XP • {vc_str}"
+        return f"{vc_str} • {xp_val:,} XP"
     if category == "total":
         msgs = int(doc.get("total_messages", 0))
         msg_word = "message" if msgs == 1 else "messages"
@@ -1329,7 +1365,7 @@ def _format_lb_stat_line(category: str, xp_val: int, doc: dict) -> str:
         return f"{xp_val:,} XP • {msgs:,} {msg_word} • {vc_str}"
     msgs = int(doc.get("total_messages", 0))
     msg_word = "message" if msgs == 1 else "messages"
-    return f"{xp_val:,} XP • {msgs:,} {msg_word}"
+    return f"{msgs:,} {msg_word} • {xp_val:,} XP"
 
 
 async def _fetch_leaderboard_page(
@@ -1343,17 +1379,22 @@ async def _fetch_leaderboard_page(
     if col is None:
         return False, "MongoDB is not connected right now."
 
-    xp_field, lvl_field, title = _LEADERBOARD_FIELDS.get(category, _LEADERBOARD_FIELDS["total"])
+    rank_field, xp_field, lvl_field, title = _LEADERBOARD_FIELDS.get(category, _LEADERBOARD_FIELDS["total"])
     present_ids = await ensure_guild_members_loaded(guild)
     member_filter = _in_server_query(guild, present_ids)
-    total_users = await col.count_documents({**member_filter, xp_field: {"$gt": 0}})
+    total_users = await col.count_documents({**member_filter, rank_field: {"$gt": 0}})
     if total_users == 0:
+        empty_body = (
+            "No one has earned XP in this category yet."
+            if category == "total"
+            else "No one has recorded activity in this category yet."
+        )
         return True, {
             "title": title,
             "total_users": 0,
             "page": 1,
             "max_page": 1,
-            "body": "No one has earned XP in this category yet.",
+            "body": empty_body,
             "entries": [],
         }
 
@@ -1362,32 +1403,33 @@ async def _fetch_leaderboard_page(
     skip = (page - 1) * per_page
 
     cursor = (
-        col.find({**member_filter, xp_field: {"$gt": 0}})
-        .sort([(xp_field, -1), ("user_id", 1)])
+        col.find({**member_filter, rank_field: {"$gt": 0}})
+        .sort([(rank_field, -1), ("user_id", 1)])
         .skip(skip)
         .limit(per_page)
     )
     rows = [doc async for doc in cursor]
 
-    # Tie-aware competition ranking anchored to exact count of higher-XP active members across all pages
-    first_xp = int(rows[0].get(xp_field, 0)) if rows else 0
-    prev_rank = (await col.count_documents({**member_filter, xp_field: {"$gt": first_xp}})) + 1 if rows else 1
-    prev_xp = first_xp
+    # Tie-aware competition ranking anchored to exact count of higher-ranked active members across all pages
+    first_score = int(rows[0].get(rank_field, 0)) if rows else 0
+    prev_rank = (await col.count_documents({**member_filter, rank_field: {"$gt": first_score}})) + 1 if rows else 1
+    prev_score = first_score
 
     medals = {1: "🥇", 2: "🥈", 3: "🥉"}
     lines = []
     entries = []
     for offset, doc in enumerate(rows):
         uid = int(doc["user_id"])
+        score_val = int(doc.get(rank_field, 0))
         xp_val = int(doc.get(xp_field, 0))
         if offset == 0:
             rank_num = prev_rank
-        elif xp_val == prev_xp:
+        elif score_val == prev_score:
             rank_num = prev_rank
         else:
             rank_num = skip + offset + 1
         prev_rank = rank_num
-        prev_xp = xp_val
+        prev_score = score_val
 
         name = await _resolve_leaderboard_name(guild, uid, bot=bot)
         plain_name = _resolve_plain_name(guild, uid, bot=bot)
@@ -1398,15 +1440,19 @@ async def _fetch_leaderboard_page(
         header = f"{prefix} {name} • **Level {lvl_val}**"
 
         if category == "voice":
-            total_mins = max(0, int(doc.get("voice_ms", 0)) // 60_000)
-            hrs, mins = divmod(total_mins, 60)
-            if hrs > 0 and mins > 0:
-                vc_str = f"{hrs:,} {'Hour' if hrs == 1 else 'Hours'} {mins} {'Minute' if mins == 1 else 'Minutes'}"
-            elif hrs > 0:
-                vc_str = f"{hrs:,} {'Hour' if hrs == 1 else 'Hours'}"
+            raw_vc_ms = max(0, int(doc.get("voice_ms", 0)))
+            if 0 < raw_vc_ms < 60_000:
+                vc_str = "<1 Minute"
             else:
-                vc_str = f"{mins} {'Minute' if mins == 1 else 'Minutes'}"
-            detail = f"-# {xp_val:,} Experience • {vc_str}"
+                total_mins = raw_vc_ms // 60_000
+                hrs, mins = divmod(total_mins, 60)
+                if hrs > 0 and mins > 0:
+                    vc_str = f"{hrs:,} {'Hour' if hrs == 1 else 'Hours'} {mins} {'Minute' if mins == 1 else 'Minutes'}"
+                elif hrs > 0:
+                    vc_str = f"{hrs:,} {'Hour' if hrs == 1 else 'Hours'}"
+                else:
+                    vc_str = f"{mins} {'Minute' if mins == 1 else 'Minutes'}"
+            detail = f"-# {vc_str} • {xp_val:,} Experience"
         elif category == "total":
             msgs = int(doc.get("total_messages", 0))
             msg_str = f"{msgs:,} {'Message' if msgs == 1 else 'Messages'}"
@@ -1422,7 +1468,7 @@ async def _fetch_leaderboard_page(
         else:
             msgs = int(doc.get("total_messages", 0))
             msg_str = f"{msgs:,} {'Message' if msgs == 1 else 'Messages'}"
-            detail = f"-# {xp_val:,} Experience • {msg_str}"
+            detail = f"-# {msg_str} • {xp_val:,} Experience"
 
         lines.append(f"{header}\n{detail}")
         entries.append(
@@ -1615,9 +1661,12 @@ class LeaderboardView(OwnedLayoutView):
                     new_file.close()
                 return  # Discard stale rendered attachment immediately
 
+        if not target_text_mode and result["total_users"] > 0 and new_filename is None:
+            print(f"[XP] Leaderboard image render failed for {target_cat} page {result['page']}, showing text fallback.")
+
         self.category = target_cat
         self.page_data = result
-        self.text_mode = target_text_mode or (result["total_users"] > 0 and new_filename is None)
+        self.text_mode = target_text_mode
         self.image_filename = new_filename
         self._render()
 
@@ -2082,31 +2131,46 @@ def _compute_reward_plan(guild: discord.Guild, member: discord.Member, levels: d
     return to_add, to_remove
 
 
-async def sync_member_rewards(member: discord.Member, user_doc: dict | None = None) -> tuple[list[int], list[int]]:
-    """Sync level reward roles for a single member. Returns (added_ids, removed_ids)."""
+async def _sync_member_rewards_detailed(
+    member: discord.Member,
+    user_doc: dict | None = None,
+) -> tuple[list[int], list[int], list[str]]:
+    """Sync level reward roles for a single member. Returns (added_ids, removed_ids, errors)."""
     if member.bot or not member.guild:
-        return [], []
+        return [], [], []
 
     if user_doc is None:
         col = _col()
         if col is None:
-            return [], []
+            return [], [], []
         user_doc = await col.find_one({"_id": _user_doc_id(member.id)}) or {}
 
     to_add, to_remove = _compute_reward_plan(member.guild, member, user_doc)
     added_ids: list[int] = []
     removed_ids: list[int] = []
+    errors: list[str] = []
 
-    try:
-        if to_add:
+    if to_add:
+        try:
             await member.add_roles(*to_add, reason="KAC Chan Level Role Reward")
             added_ids = [r.id for r in to_add]
-        if to_remove:
+        except Exception as e:
+            print(f"[XP] Failed adding reward roles for {member} ({member.id}): {e}")
+            errors.append(f"add {member.id}: {e}")
+    if to_remove:
+        try:
             await member.remove_roles(*to_remove, reason="KAC Chan Level Role Reward Sync")
             removed_ids = [r.id for r in to_remove]
-    except Exception as e:
-        print(f"[XP] Failed syncing reward roles for {member} ({member.id}): {e}")
+        except Exception as e:
+            print(f"[XP] Failed removing reward roles for {member} ({member.id}): {e}")
+            errors.append(f"remove {member.id}: {e}")
 
+    return added_ids, removed_ids, errors
+
+
+async def sync_member_rewards(member: discord.Member, user_doc: dict | None = None) -> tuple[list[int], list[int]]:
+    """Sync level reward roles for a single member. Returns (added_ids, removed_ids)."""
+    added_ids, removed_ids, _ = await _sync_member_rewards_detailed(member, user_doc)
     return added_ids, removed_ids
 
 
@@ -2209,6 +2273,7 @@ async def sync_all_rewards(guild: discord.Guild) -> tuple[bool, str]:
         docs_by_uid[int(doc["user_id"])] = doc
 
     updated_members = 0
+    failed_members = 0
     total_added = 0
     total_removed = 0
     non_bot_count = 0
@@ -2218,14 +2283,31 @@ async def sync_all_rewards(guild: discord.Guild) -> tuple[bool, str]:
             continue
         non_bot_count += 1
         user_doc = docs_by_uid.get(member.id, {"total_level": 0, "chat_level": 0, "voice_level": 0})
-        added, removed = await sync_member_rewards(member, user_doc)
+        added, removed, errs = await _sync_member_rewards_detailed(member, user_doc)
+        if errs:
+            failed_members += 1
         if added or removed:
             updated_members += 1
             total_added += len(added)
             total_removed += len(removed)
 
     checked_word = "member" if non_bot_count == 1 else "members"
-    if updated_members == 0:
+    if failed_members > 0:
+        failed_word = "member" if failed_members == 1 else "members"
+        if updated_members == 0:
+            summary = (
+                f"Checked **{non_bot_count:,}** {checked_word} — "
+                f"failed to update reward roles for **{failed_members:,}** {failed_word} "
+                f"(check bot permissions and role hierarchy)."
+            )
+        else:
+            updated_word = "member" if updated_members == 1 else "members"
+            summary = (
+                f"Synced level reward roles across **{non_bot_count:,}** {checked_word} — "
+                f"updated **{updated_members:,}** {updated_word} (+{total_added:,} added, -{total_removed:,} removed), "
+                f"but failed for **{failed_members:,}** {failed_word}."
+            )
+    elif updated_members == 0:
         summary = f"Checked **{non_bot_count:,}** {checked_word} — all level reward roles are already up to date."
     else:
         updated_word = "member" if updated_members == 1 else "members"
@@ -2235,7 +2317,7 @@ async def sync_all_rewards(guild: discord.Guild) -> tuple[bool, str]:
         )
     if warnings:
         summary += "\n\n⚠️ **Skipped unmanageable role(s):**\n" + "\n".join(warnings[:10])
-    return True, summary
+    return failed_members == 0, summary
 
 
 def _display_mode_label(mode: str) -> str:
@@ -2356,6 +2438,7 @@ class XpConfigView(OwnedLayoutView):
         self.draft.setdefault("display_mode", "chat_voice")
         self.draft.setdefault("chat", copy.deepcopy(DEFAULT_CONFIG["chat"]))
         self.draft.setdefault("voice", copy.deepcopy(DEFAULT_CONFIG["voice"]))
+        self._initial_draft = copy.deepcopy(self.draft)
         self.mul = multipliers_doc
         self.rew = rewards_doc
         self.now_ist = now_ist
@@ -2423,8 +2506,18 @@ class XpConfigView(OwnedLayoutView):
                     )
                     return
                 old_mode = get_display_mode()
-                self.draft["_id"] = "config"
-                await col.replace_one({"_id": "config"}, self.draft, upsert=True)
+                patch: dict[str, object] = {}
+                for top_k in ("display_mode", "retention_days"):
+                    if self.draft.get(top_k) != self._initial_draft.get(top_k):
+                        patch[top_k] = self.draft.get(top_k)
+                for section in ("chat", "voice"):
+                    cur_sec = self.draft.get(section) or {}
+                    init_sec = self._initial_draft.get(section) or {}
+                    for sub_k, sub_v in cur_sec.items():
+                        if sub_v != init_sec.get(sub_k):
+                            patch[f"{section}.{sub_k}"] = sub_v
+                if patch:
+                    await col.update_one({"_id": "config"}, {"$set": patch}, upsert=True)
                 await reload_leveling_cache()
                 new_mode = get_display_mode()
                 synced_note = ""
@@ -2981,6 +3074,7 @@ class XpModifyView(OwnedLayoutView):
                 return
             self._locked = True
             try:
+                await interaction.response.defer()
                 assert self.target_member is not None and self.category is not None
                 if self.action == "add":
                     assert self.amount is not None
@@ -2994,7 +3088,7 @@ class XpModifyView(OwnedLayoutView):
                 self.stop()
                 accent = discord.Color.green() if ok else discord.Color.red()
                 icon = "✅" if ok else "❌"
-                await interaction.response.edit_message(
+                await interaction.edit_original_response(
                     view=v2_card(f"{icon} {reply}", title=f"### {EMOJI_CONFIG} XP Updated" if ok else None, accent=accent)
                 )
             finally:

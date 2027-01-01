@@ -109,7 +109,11 @@ def apply_update(old_commit: str, new_commit: str) -> None:
             sys.executable, "-m", "pip", "install", *PIP_FLAGS, "-r", str(REPO_DIR / "requirements.txt")
         )
         if pip_code != 0:
-            print(f"[UPDATER] pip install warning/error:\n{pip_out}")
+            print(f"[UPDATER] pip install failed (exit {pip_code}) — aborting restart and rolling back:\n{pip_out}")
+            rb_code, rb_out = run_cmd("git", "reset", "--hard", old_commit)
+            if rb_code != 0:
+                print(f"[UPDATER] Rollback to {old_commit[:7]} failed:\n{rb_out}")
+            return
 
     restart_bot, restart_web, restart_updater = determine_affected_services(changed_files)
 

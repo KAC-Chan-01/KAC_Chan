@@ -54,8 +54,10 @@ async def check_db_on_startup(
             title="Database Alert",
         )
     else:
+        import re as _re
+        safe_reason = _re.sub(r"(mongodb(?:\+srv)?://)[^@\s]+@", r"\1***@", str(reason or "Unknown error"))
         alert_view = v2_error(
-            f"MongoDB connection is **down**.\n```{reason}```",
+            f"MongoDB connection is **down**.\n```{safe_reason[:400]}```",
             title="Database Alert",
         )
 

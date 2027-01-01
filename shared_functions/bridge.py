@@ -13,6 +13,7 @@ dicts so the dashboard continues working against MongoDB directly.
 
 from __future__ import annotations
 
+import hmac
 import os
 import time
 from typing import Any
@@ -21,7 +22,9 @@ import httpx
 
 BRIDGE_HOST = os.getenv("BRIDGE_HOST", "127.0.0.1").strip() or "127.0.0.1"
 BRIDGE_PORT = int(os.getenv("BRIDGE_PORT", "8765"))
+BRIDGE_SECRET = os.getenv("BRIDGE_SECRET", "").strip()
 BRIDGE_BASE_URL = f"http://{BRIDGE_HOST}:{BRIDGE_PORT}"
+_LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
 
 _runner = None
 _started_at: float = time.time()
@@ -56,6 +59,8 @@ async def start_bot_bridge(client) -> None:
     global _runner, _started_at
     if _runner is not None:
         return
+    if BRIDGE_HOST not in _LOCAL_HOSTS and not BRIDGE_SECRET:
+        raise RuntimeError("Refusing to bind bot bridge to a non-local address without BRIDGE_SECRET.")
 
     from aiohttp import web
     from bot_functions.auto_roles import (
@@ -365,7 +370,15 @@ async def start_bot_bridge(client) -> None:
             if hasattr(card_file, "close"):
                 card_file.close()
 
-    app = web.Application()
+    @web.middleware
+    async def _bridge_auth_middleware(request, handler):
+        if BRIDGE_SECRET:
+            supplied = request.headers.get("X-Bridge-Secret", "")
+            if not hmac.compare_digest(supplied, BRIDGE_SECRET):
+                return web.json_response({"ok": False, "message": "Unauthorized"}, status=401)
+        return await handler(request)
+
+    app = web.Application(middlewares=[_bridge_auth_middleware])
     app.router.add_get("/internal/health", handle_health)
     app.router.add_get("/internal/guild", handle_guild)
     app.router.add_post("/internal/reload", handle_reload)
@@ -404,8 +417,10 @@ _GUILD_CACHE_TTL = 10.0
 def _get_http_client() -> httpx.AsyncClient:
     global _http_client
     if _http_client is None or _http_client.is_closed:
+        headers = {"X-Bridge-Secret": BRIDGE_SECRET} if BRIDGE_SECRET else {}
         _http_client = httpx.AsyncClient(
             base_url=BRIDGE_BASE_URL,
+            headers=headers,
             limits=httpx.Limits(max_connections=10, max_keepalive_connections=4),
         )
     return _http_client
