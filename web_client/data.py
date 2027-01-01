@@ -2036,6 +2036,60 @@ WATCHER_EVENT_LABELS: dict[str, str] = {
 }
 
 
+_RE_CHANNEL_MENTION = re.compile(r"<#(\d+)>")
+_RE_USER_MENTION = re.compile(r"<@!?(\d+)>")
+_RE_ROLE_MENTION = re.compile(r"<@&(\d+)>")
+_RE_TIMESTAMP_TAG = re.compile(r"<t:(\d+)(?::[a-zA-Z])?>")
+_RE_BOLD_MD = re.compile(r"\*\*(.+?)\*\*")
+_RE_UNDERLINE_MD = re.compile(r"__(.+?)__")
+
+
+def _format_watcher_text(
+    text: str,
+    channel_map: dict[str, str],
+    role_map: dict[str, str],
+    people: dict[str, dict[str, str]],
+    fallback_uid: str = "",
+    fallback_user: str = "",
+) -> str:
+    """Resolve raw Discord mentions, timestamps, and markdown for Web UI logs."""
+    if not text:
+        return ""
+
+    def _sub_channel(m: re.Match[str]) -> str:
+        cid = m.group(1)
+        name = channel_map.get(cid)
+        return f"#{name}" if name else f"#deleted-channel ({cid[-4:]})"
+
+    def _sub_user(m: re.Match[str]) -> str:
+        uid = m.group(1)
+        person = people.get(uid)
+        if person and person.get("name"):
+            return person["name"]
+        if uid == fallback_uid and fallback_user:
+            return fallback_user
+        return f"@user-{uid[-4:]}"
+
+    def _sub_role(m: re.Match[str]) -> str:
+        rid = m.group(1)
+        name = role_map.get(rid)
+        return f"@{name}" if name else f"@role-{rid[-4:]}"
+
+    def _sub_ts(m: re.Match[str]) -> str:
+        try:
+            return datetime.fromtimestamp(int(m.group(1)), tz=IST).strftime("%d %b %Y, %I:%M %p IST")
+        except (ValueError, OSError, OverflowError):
+            return m.group(0)
+
+    out = _RE_CHANNEL_MENTION.sub(_sub_channel, text)
+    out = _RE_USER_MENTION.sub(_sub_user, out)
+    out = _RE_ROLE_MENTION.sub(_sub_role, out)
+    out = _RE_TIMESTAMP_TAG.sub(_sub_ts, out)
+    out = _RE_BOLD_MD.sub(r"\1", out)
+    out = _RE_UNDERLINE_MD.sub(r"\1", out)
+    return out
+
+
 async def get_watcher_bundle(event_filter: str = "all", limit: int = 200) -> dict[str, Any]:
     default_events = [k for k, _ in WATCHER_EVENT_OPTIONS]
     bundle: dict[str, Any] = {
@@ -2083,10 +2137,11 @@ async def get_watcher_bundle(event_filter: str = "all", limit: int = 200) -> dic
     async def _fetch_logs():
         return [doc async for doc in db["watcher_logs"].find(query).sort("timestamp", -1).limit(limit)]
 
-    cfg_raw, raw_logs, saved_roles_count = await asyncio.gather(
+    cfg_raw, raw_logs, saved_roles_count, directory = await asyncio.gather(
         db["watcher_config"].find_one({"_id": "config"}),
         _fetch_logs(),
         db["watcher_saved_roles"].count_documents({}),
+        get_guild_directory(),
     )
     cfg = cfg_raw or {}
     saved_events = cfg.get("events") if isinstance(cfg.get("events"), list) else default_events
@@ -2097,16 +2152,26 @@ async def get_watcher_bundle(event_filter: str = "all", limit: int = 200) -> dic
     }
     bundle["saved_roles_count"] = saved_roles_count
 
+    channel_map = {str(c["id"]): str(c["name"]) for c in directory.get("channels", []) if c.get("id") and c.get("name")}
+    role_map = {str(r["id"]): str(r["name"]) for r in directory.get("roles", []) if r.get("id") and r.get("name")}
+    people = directory.get("people", {})
+
     logs: list[dict[str, Any]] = []
     for doc in raw_logs:
         ts = float(doc.get("timestamp", 0))
         dt_str = datetime.fromtimestamp(ts, tz=IST).strftime("%d %b %Y, %I:%M:%S %p IST") if ts else ""
         ev = str(doc.get("event", ""))
-        subject_name = (
-            doc.get("user_name")
-            or doc.get("role_name")
-            or doc.get("channel_name")
-            or (str(doc["user_id"]) if doc.get("user_id") else "Server")
+        uid_str = str(doc.get("user_id") or "")
+        raw_user_name = str(doc.get("user_name") or "")
+        fmt = lambda s: _format_watcher_text(s, channel_map, role_map, people, uid_str, raw_user_name)
+
+        subject_name = fmt(
+            str(
+                doc.get("user_name")
+                or doc.get("role_name")
+                or doc.get("channel_name")
+                or (uid_str if uid_str else "Server")
+            )
         )
         before_val = str(doc.get("before") or "")
         after_val = str(doc.get("after") or "")
@@ -2126,20 +2191,23 @@ async def get_watcher_bundle(event_filter: str = "all", limit: int = 200) -> dic
                 after_src = after_val
             elif doc.get("after_url"):
                 after_src = str(doc.get("after_url"))
+        else:
+            before_val = fmt(before_val)
+            after_val = fmt(after_val)
 
         logs.append({
             "event": ev,
             "event_label": WATCHER_EVENT_LABELS.get(ev, ev),
             "action": str(doc.get("action", "")),
-            "user_name": str(subject_name),
-            "actor_name": str(doc.get("actor_name") or ""),
-            "channel_name": str(doc.get("channel_name") or ""),
-            "summary": str(doc.get("summary") or ""),
+            "user_name": subject_name,
+            "actor_name": fmt(str(doc.get("actor_name") or "")),
+            "channel_name": fmt(str(doc.get("channel_name") or "")),
+            "summary": fmt(str(doc.get("summary") or "")),
             "before": before_val,
             "after": after_val,
             "before_src": before_src,
             "after_src": after_src,
-            "roles": list(doc.get("roles") or []),
+            "roles": [fmt(str(r)) for r in (doc.get("roles") or [])],
             "formatted_time": dt_str,
         })
     bundle["logs"] = logs
