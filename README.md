@@ -46,10 +46,10 @@ Open the LXC console as `root` and install the required system packages and font
 
 ```bash
 apt update && apt upgrade -y
-apt install -y python3 python3-pip python3-venv git curl ca-certificates fonts-dejavu-core fonts-noto-core
+apt install -y python3 python3-pip python3-venv git curl ca-certificates fonts-dejavu-core fonts-noto-core fonts-noto-cjk
 ```
 
-> **Tip:** Installing `fonts-dejavu-core` and `fonts-noto-core` ensures crisp fallback typography on Linux for Rank Cards, Leaderboards, Birthday Cards, and Honeypot Warning Cards. See [Optional & Advanced Configuration](#optional--advanced-configuration) to bundle custom rounded fonts or enable SSH/WinSCP access.
+> **Tip:** Installing `fonts-dejavu-core`, `fonts-noto-core`, and `fonts-noto-cjk` ensures crisp Unicode fallback typography on Linux for Rank Cards, Leaderboards, Birthday Cards, and Honeypot Warning Cards. See [Optional & Advanced Configuration](#optional--advanced-configuration) to bundle custom rounded fonts or enable SSH/WinSCP access.
 
 ---
 
@@ -69,7 +69,7 @@ apt install -y python3 python3-pip python3-venv git curl ca-certificates fonts-d
      - `Embed Links`
      - `Attach Files`
      - `Read Message History`
-     - `View Audit Log` *(required for Server Watcher role modification logs to identify who added or removed a role)*
+     - `View Audit Log` *(required for Server Watcher ban/unban and role modification attribution)*
      - `Manage Channels` *(required for Honeypot creation, removal, and daily name rotation)*
      - `Manage Roles` *(required for Self Roles, Auto Roles, Server Watcher role restore, and XP Role Rewards)*
      - `Kick Members` *(required when Honeypot is set to Kick mode)*
@@ -348,7 +348,7 @@ Served by `kac-chan-web.service` (`kac_chan_web.py`) on `127.0.0.1:8080` using *
 | Command | Description |
 | --- | --- |
 | `/honeypot config` | Multi-category dropdown (retroactively ticked) to create/remove honeypot channels and toggle between Kick and Ban mode. |
-| `/honeypot action <kick|ban>` | Switch honeypot enforcement between **Kick** (delete trigger message + kick) and **Ban** (softban + escalating timed ban). |
+| `/honeypot action <kick\|ban>` | Switch honeypot enforcement between **Kick** (delete trigger message + kick) and **Ban** (softban + escalating timed ban). |
 | `/honeypot list` | List all assigned categories, active honeypot channels, and the active punishment mode. |
 | `/honeypot logs [page]` | Paginated text-only log viewer showing kicks, softbans, timed bans, auto-unbans, and channel activity. |
 

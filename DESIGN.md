@@ -86,7 +86,7 @@ Feature-specific emojis (such as custom emojis on Anniversary Role buttons and `
 - **Pagination** (`/leaderboard`): `◀ Previous` (Secondary), disabled `Page X / Y` indicator (Secondary), `Next ▶` (Secondary), updating the existing message in place.
 
 ### Confirmations
-- Require confirmation (`Exit` [Red] + `Confirm` [Green]) for consequential or destructive actions: posting public role menus (`/basic roles post`, `/anniversary roles post`), removing birthdays (`/birthday remove`), modifying role lists (`/basic roles modify`, `/anniversary roles modify`), and saving multi-field config panels (`/bday set`, `/birthday modify`).
+- Require confirmation (`Exit` [Red] + `Confirm` [Green]) for consequential or destructive actions: posting public role menus (`/basic roles post`, `/anniversary roles post`), removing birthdays (`/birthday remove`), modifying role lists (`/basic roles modify`, `/anniversary roles modify`), and saving multi-field config panels (`/bday config`, `/birthday modify`).
 - Do not add unnecessary confirmations for routine read-only or simple single-step operations.
 
 ---
