@@ -4,7 +4,7 @@
     KAC Chan
   </a>
 
-  <nav>
+  <nav :class="{ 'floating': navFloating }">
     <a href="/" hx-get="/" hx-target="#page-content" hx-push-url="true"
        class="{{ 'active' if page == 'dashboard' else '' }}">
       <svg class="icon" aria-hidden="true" width="16" height="16"><use href="/static/img/icons.svg#layout-dashboard"/></svg>

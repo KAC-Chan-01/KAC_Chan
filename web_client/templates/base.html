@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#12161f">
   <title>KAC Chan · {{ page_title }}</title>
   <link rel="icon" href="/static/img/kac_avatar.webp">
-  <link rel="stylesheet" href="/static/css/kac.css?v=7">
+  <link rel="stylesheet" href="/static/css/kac.css?v=8">
   <script defer src="https://unpkg.com/htmx.org@2.0.4"></script>
   <script defer src="https://unpkg.com/alpinejs@3.14.8/dist/cdn.min.js"></script>
 </head>
@@ -133,6 +133,7 @@
     function kacShell(initial) {
       return {
         openMenu: null,
+        navFloating: false,
         uptimeSec: initial.uptimeSec || 0,
         connected: initial.connected,
         latency: initial.latency,
@@ -181,9 +182,19 @@
             this.openMenu = null;
           });
 
+          // Float only the <nav> pill once the top header scrolls out of view
+          const updateNavFloat = () => {
+            const threshold = window.innerWidth <= 940 ? 125 : 75;
+            this.navFloating = window.scrollY > threshold;
+          };
+          updateNavFloat();
+          window.addEventListener("scroll", updateNavFloat, { passive: true });
+          window.addEventListener("resize", updateNavFloat, { passive: true });
+
           // Scroll to top when switching pages via the floating navbar
           document.body.addEventListener("htmx:pushedIntoHistory", () => {
             window.scrollTo({ top: 0, behavior: "instant" });
+            this.navFloating = false;
           });
 
           // Intercept hx-confirm to use the styled <dialog> instead of browser alert
