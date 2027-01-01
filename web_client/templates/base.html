@@ -6,7 +6,7 @@
   <meta name="theme-color" content="#12161f">
   <title>KAC Chan · {{ page_title }}</title>
   <link rel="icon" href="/static/img/kac_avatar.webp">
-  <link rel="stylesheet" href="/static/css/kac.css?v=5">
+  <link rel="stylesheet" href="/static/css/kac.css?v=6">
   <script defer src="https://unpkg.com/htmx.org@2.0.4"></script>
   <script defer src="https://unpkg.com/alpinejs@3.14.8/dist/cdn.min.js"></script>
 </head>
@@ -179,6 +179,11 @@
           // Close nav dropdowns after HTMX swap
           document.body.addEventListener("htmx:afterSwap", () => {
             this.openMenu = null;
+          });
+
+          // Scroll to top when switching pages via the floating navbar
+          document.body.addEventListener("htmx:pushedIntoHistory", () => {
+            window.scrollTo({ top: 0, behavior: "instant" });
           });
 
           // Intercept hx-confirm to use the styled <dialog> instead of browser alert
